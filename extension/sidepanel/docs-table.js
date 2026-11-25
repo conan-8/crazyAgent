@@ -52,7 +52,6 @@ function validateFormat(edit, index) {
   const attributes = DOCS_TABLE_FORMAT_ATTRIBUTES.filter(attribute => edit[attribute] !== undefined)
   const background = edit.cell_background !== undefined
   if (attributes.length === 0 && !background) throw tableFailure('DOCS_TABLE_BAD_FORMAT', `edits[${index}] requires at least one formatting attribute`)
-  if (background && attributes.length > 0) throw tableFailure('DOCS_TABLE_BAD_FORMAT', `edits[${index}].cell_background requires a dedicated format call without text attributes`)
   if (edit.paragraph_style !== undefined && !DOCS_TABLE_PARAGRAPH_STYLES.includes(edit.paragraph_style)) {
     throw tableFailure('DOCS_TABLE_BAD_FORMAT', `edits[${index}].paragraph_style is unsupported`)
   }
@@ -237,9 +236,6 @@ export function parseDocsTableArgs(args = {}) {
       if (Object.keys(args).some(key => !['action', 'table', 'edits'].includes(key))) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'format accepts only action, table, and edits')
       if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > DOCS_TABLE_MAX_FORMATS) throw tableFailure('DOCS_TABLE_BAD_EDITS', `format requires 1 to ${DOCS_TABLE_MAX_FORMATS} edits`)
       const edits = args.edits.map(validateFormat)
-      if (edits.some(edit => edit.cell_background !== undefined) && edits.some(edit => edit.cell_background === undefined)) {
-        throw tableFailure('DOCS_TABLE_BAD_FORMAT', 'cell_background requires a dedicated format call without text-formatting edits')
-      }
       return { action: 'format', table: args.table, edits }
     }
     case 'insert_rows':
@@ -549,6 +545,32 @@ export function docsTableNavigationPlan(blocks, table, row, column) {
 
 export function docsTableAnchor(blocks, table, kind, index) {
   return docsTableAnchorCandidates(blocks, table, kind, index)[0]
+}
+
+export function splitDocsTableFormatEdits(edits) {
+  const textEdits = []
+  const backgroundEdits = []
+  for (const edit of edits) {
+    const hasText = DOCS_TABLE_FORMAT_ATTRIBUTES.some(attribute => edit[attribute] !== undefined)
+    if (hasText) {
+      const textEdit = {
+        ...edit.row === undefined ? {} : { row: edit.row },
+        ...edit.column === undefined ? {} : { column: edit.column },
+      }
+      for (const attribute of DOCS_TABLE_FORMAT_ATTRIBUTES) {
+        if (edit[attribute] !== undefined) textEdit[attribute] = edit[attribute]
+      }
+      textEdits.push(textEdit)
+    }
+    if (edit.cell_background !== undefined) {
+      backgroundEdits.push({
+        ...edit.row === undefined ? {} : { row: edit.row },
+        ...edit.column === undefined ? {} : { column: edit.column },
+        cell_background: edit.cell_background,
+      })
+    }
+  }
+  return { textEdits, backgroundEdits }
 }
 
 export function docsTableFormatEdits(blocks, table, requests) {

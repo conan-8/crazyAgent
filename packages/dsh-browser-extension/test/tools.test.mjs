@@ -1407,6 +1407,46 @@ test('forwards DSH assistant-stream frames as live activity', async t => {
   assert.equal(activities[4].usage.inputTokens, 12)
 })
 
+test('logs tool.validation_error on pre-bridge failures and model.step.timings on stream end', async t => {
+  const { server, url, logEvents } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  await waitFor(() => server.clients.size > 0)
+  await assert.rejects(
+    () => fake.tools.get('browser_click').execute({ label: 'bad' }, { callId: 'val-err-1', signal: new AbortController().signal }),
+  )
+  await waitFor(() => logEvents.some(event => event.type === 'tool.validation_error'))
+  const valEvent = logEvents.find(event => event.type === 'tool.validation_error')
+  assert.equal(valEvent.data.tool, 'browser_click')
+  assert.equal(valEvent.data.callId, 'val-err-1')
+
+  const request = fake.listeners.get('agent/request')
+  const stream = fake.listeners.get('agent/assistant-stream')
+  await request({ agent: { session: { id: 'timings-session' } }, turn: 1, step: 1 }, async () => ({ reasoningEffort: 'low' }))
+  stream({ frame: { type: 'start', turn: 1, step: 1, attemptId: 'attempt-t1' } })
+  stream({ frame: { type: 'chunk', attemptId: 'attempt-t1', chunk: { type: 'reasoning-delta', index: 0, text: 'thinking' } } })
+  stream({ frame: { type: 'chunk', attemptId: 'attempt-t1', chunk: { type: 'text-delta', index: 1, text: 'ok' } } })
+  stream({ frame: { type: 'chunk', attemptId: 'attempt-t1', chunk: { type: 'tool-call-delta', index: 2, id: 'c1', name: 'browser_click', argumentsDelta: '{"label":1}' } } })
+  stream({ frame: { type: 'end', attemptId: 'attempt-t1', outcome: { kind: 'committed' } } })
+
+  await waitFor(() => logEvents.some(event => event.type === 'model.step.timings'))
+  const stepTiming = logEvents.find(event => event.type === 'model.step.timings')
+  assert.equal(stepTiming.data.turn, 1)
+  assert.equal(stepTiming.data.step, 1)
+  assert.equal(stepTiming.data.effort, 'low')
+  assert.equal(stepTiming.data.reasoningChars, 8)
+  assert.equal(stepTiming.data.textChars, 2)
+  assert.equal(stepTiming.data.toolArgChars, 11)
+  assert.equal(stepTiming.data.outcome, 'committed')
+  assert.ok(Number.isFinite(stepTiming.data.ttftMs) && stepTiming.data.ttftMs >= 0)
+})
+
 
 test('browser_table validates, routes semantic edits, and formats table readback without an image', async t => {
   const table = {
@@ -2877,6 +2917,14 @@ test('browser_docs_table validates, routes every action family, and formats expo
   assert.deepEqual(commands.at(-1).args, {
     action: 'table', tableAction: 'format', edits: [{ row: 1, cell_background: '#cccccc' }],
   })
+  await tool.execute({ action: 'format', edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }, exec)
+  assert.deepEqual(commands.at(-1).args, {
+    action: 'table', tableAction: 'format', edits: [{ row: 1, bold: true, cell_background: '#cccccc' }],
+  })
+  await tool.execute({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }, exec)
+  assert.deepEqual(commands.at(-1).args, {
+    action: 'table', tableAction: 'format', edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }],
+  })
   await tool.execute({ action: 'insert_rows', row: 1, count: 2 }, exec)
   assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'insert_rows', row: 1, position: 'after', count: 2 })
   await tool.execute({ action: 'insert_columns', column: 2, position: 'before' }, exec)
@@ -2902,8 +2950,6 @@ test('browser_docs_table validates, routes every action family, and formats expo
     { action: 'write', edits: [{ row: 1, column: 1, value: 'two\nlines' }] },
     { action: 'format', edits: [{ row: 1 }] },
     { action: 'format', edits: [{ row: 1, cell_background: '#fff' }] },
-    { action: 'format', edits: [{ row: 1, bold: true, cell_background: '#cccccc' }] },
-    { action: 'format', edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }] },
     { action: 'insert_rows', position: 'middle' },
     { action: 'delete_rows', rows: [1, 1] },
     { action: 'merge', row: 1, column: 1, count: 1 },
@@ -2917,6 +2963,46 @@ test('browser_docs_table validates, routes every action family, and formats expo
   await assert.rejects(() => tool.execute({ action: 'unmerge', row: 1, column: 1, count: 2 }, exec), /unmerge does not accept count/)
   assert.match(tool.parameters.properties.count.description, /unmerge rejects count/)
   assert.equal(commands.length, beforeInvalid)
+
+  // All-errors-at-once + concrete Example on browser_docs_table and browser_docs_write
+  await assert.rejects(
+    () => tool.execute({ action: 'write', edits: [{ row: 0, column: 1, value: 'a\nb' }, { row: 1, column: 21, value: 'ok' }] }, exec),
+    error => /3 argument errors/.test(error.message)
+      && /edits\[0\]\.row/.test(error.message)
+      && /edits\[0\]\.value/.test(error.message)
+      && /edits\[1\]\.column/.test(error.message)
+      && /Example:/.test(error.message),
+  )
+  await assert.rejects(
+    () => fake.tools.get('browser_docs_write').execute({ blocks: [{ text: 'two\nlines', font_size: 0 }, { blank: false }] }, exec),
+    error => /4 argument errors/.test(error.message)
+      && /blocks\[0\]\.font_size/.test(error.message)
+      && /blocks\[0\]\.text/.test(error.message)
+      && /blocks\[1\]\.blank/.test(error.message)
+      && /Example:/.test(error.message),
+  )
+
+  // Safe repair of redundant top-level row/column vs fail-closed when any edit omits it
+  const repaired = await tool.execute({ action: 'format', row: 1, edits: [{ row: 1, bold: true }] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'format', edits: [{ row: 1, bold: true }] })
+  assert.match(repaired.content[0].text, /note: ignored redundant top-level row/)
+  await assert.rejects(
+    () => tool.execute({ action: 'format', row: 1, edits: [{ bold: true }] }, exec),
+    /places "row"\/"column" inside edits\[\]/,
+  )
+
+  // Single-edit chain hint on the 3rd consecutive single-edit call, reset by a batched call
+  const sessionExec = { callId: 'c-chain', signal: new AbortController().signal, agent: { session: { id: 'table-hint-session' } } }
+  const r1 = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, column: 1, bold: true }] }, sessionExec)
+  const r2 = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, column: 2, italic: true }] }, sessionExec)
+  const r3 = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, column: 3, underline: true }] }, sessionExec)
+  assert.doesNotMatch(r1.content[0].text, /^hint:/m)
+  assert.doesNotMatch(r2.content[0].text, /^hint:/m)
+  assert.match(r3.content[0].text, /^hint: browser_docs_table batches up to 50 format edits/m)
+  const rBatched = await tool.execute({ action: 'format', table: 1, edits: [{ row: 2, column: 1, bold: true }, { row: 2, column: 2, bold: true }] }, sessionExec)
+  assert.doesNotMatch(rBatched.content[0].text, /^hint:/m)
+  const rAfter = await tool.execute({ action: 'format', table: 1, edits: [{ row: 3, column: 1, bold: true }] }, sessionExec)
+  assert.doesNotMatch(rAfter.content[0].text, /^hint:/m)
 })
 
 test('Docs tools reject invalid actions and unbounded inputs before the bridge', async t => {
@@ -3130,7 +3216,13 @@ test('wait_for validation requires a condition, bounded values, and timeout_ms a
   )
   await assert.rejects(() => definition.execute({ text: 'x', view: 'mid' }, exec), /view must be one of/)
   await assert.rejects(() => definition.execute({ text: 'x', surprise: true }, exec), /unknown argument/)
+  await assert.rejects(() => definition.execute({ ms: 5_001 }, exec), /require a non-empty reason/)
+  await assert.rejects(() => definition.execute({ ms: 6_000, reason: '   ' }, exec), /reason must be a non-empty string/)
+  await assert.rejects(() => definition.execute({ ms: 6_000, reason: 'r'.repeat(201) }, exec), /reason must be a non-empty string/)
   assert.equal(commands.length, 0, 'all invalid waits, including timeout_ms < ms, fail before bridge traffic')
+  await definition.execute({ ms: 5_000 }, exec)
+  await definition.execute({ ms: 15_000, reason: 'countdown timer' }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { ms: 15_000, reason: 'countdown timer' } })
 })
 
 test('view modes are forwarded only when the model provides them', async t => {
@@ -3807,9 +3899,9 @@ test('per-op timeouts cover navigate, wait_for, and delayed snapshots', async t 
   assert.ok(waited.content.length >= 1)
   // With no explicit timeout, the bridge deadline expands from the fixed wait
   // itself instead of cutting a valid long wait off at the configured default.
-  const fixedWait = await fake.tools.get('browser_wait_for').execute({ ms: 30_000 }, exec)
+  const fixedWait = await fake.tools.get('browser_wait_for').execute({ ms: 30_000, reason: 'slow external build' }, exec)
   assert.ok(fixedWait.content.length >= 1)
-  assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { ms: 30_000 } })
+  assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { ms: 30_000, reason: 'slow external build' } })
   // browser_screenshot sends the snapshot op, whose delay needs the same kind of
   // extended deadline rather than the 250ms base.
   const snapshot = await fake.tools.get('browser_screenshot').execute({ delay_ms: 5_000 }, exec)
@@ -5602,7 +5694,7 @@ test('Auto selects inspection and synthesis effort before request preparation', 
   assert.equal(synthConfig.reasoningEffort, 'medium')
 })
 
-test('Auto reasoning escalates minimal to low after three consecutive no-progress results', async t => {
+test('Auto reasoning escalates minimal to low during tool/result before next step prepareRequest', async t => {
   const { server, url, logEvents } = await startFakeBridge()
   t.after(() => {
     for (const client of server.clients) client.terminate()
@@ -5614,36 +5706,79 @@ test('Auto reasoning escalates minimal to low after three consecutive no-progres
 
   await waitFor(() => server.clients.size > 0)
   const selections = []
+  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'low' }
   const agent = {
     session: { id: 'session-escalate' },
     model: {
-      current: () => ({ provider: 'openrouter', model: 'model-x', reasoningEffort: 'minimal' }),
-      select: selection => selections.push(selection),
+      current: () => ({ ...activeModel }),
+      select: selection => {
+        activeModel = { ...selection }
+        selections.push(selection)
+      },
     },
   }
   const claimed = fake.listeners.get('agent/inbox/claimed')
   claimed({ agent, message: { content: [{ type: 'text', text: 'click the Bold button' }] }, turn: 1 })
   const request = fake.listeners.get('agent/request')
-  const next = async () => ({ reasoningEffort: 'medium' })
-  const payload = { agent, turn: 1 }
-  assert.equal((await request(payload, next)).reasoningEffort, 'minimal')
+  // Mirrors DSH preStep + prepareRequest invariant: selection is snapshotted before
+  // agent/request and throws if agent/request proposes a different reasoningEffort.
+  const prepareStepRequest = async () => {
+    const selection = agent.model.current()
+    const proposed = await request({ agent, turn: 1 }, async () => ({ ...selection }))
+    assert.equal(proposed.reasoningEffort, selection.reasoningEffort, 'prepareRequest rejects effort mismatch')
+    return proposed
+  }
+  assert.equal((await prepareStepRequest()).reasoningEffort, 'minimal')
 
   const session = { id: 'session-escalate', surface: { nodes: [] } }
   const result = data => fake.listeners.get('session/event')(session, { type: 'tool/result', data })
   result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: no such label' }], isError: true } })
   result({ turn: 1, message: { content: [{ type: 'text', text: 'result: NO VISIBLE CHANGE — the pixels did not change.' }] } })
-  assert.equal((await request(payload, next)).reasoningEffort, 'minimal')
+  assert.equal((await prepareStepRequest()).reasoningEffort, 'minimal')
   assert.ok(!logEvents.some(event => event.type === 'reasoning.escalated'))
 
+  // Escalation must happen during the 3rd tool/result so preStep reads 'low' before step 4.
   result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: still stuck' }], isError: true } })
-  assert.equal((await request(payload, next)).reasoningEffort, 'low')
+  assert.equal(agent.model.current().reasoningEffort, 'low')
   await waitFor(() => logEvents.some(event => event.type === 'reasoning.escalated'))
   const escalated = logEvents.find(event => event.type === 'reasoning.escalated')
   assert.deepEqual(escalated.data, { turn: 1, from: 'minimal', to: 'low', noProgress: 3 })
   assert.deepEqual(selections.at(-1), { provider: 'openrouter', model: 'model-x', reasoningEffort: 'low' })
+
+  assert.equal((await prepareStepRequest()).reasoningEffort, 'low')
   // Once escalated, subsequent steps stay at low without re-escalating.
-  assert.equal((await request(payload, next)).reasoningEffort, 'low')
+  assert.equal((await prepareStepRequest()).reasoningEffort, 'low')
   assert.equal(logEvents.filter(event => event.type === 'reasoning.escalated').length, 1)
+})
+
+test('agent/request never mutates reasoningEffort when agent.model.current is present', async t => {
+  const { server, url } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, reasoningPolicy: 'auto' })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'medium' }
+  const agent = {
+    session: { id: 'session-no-mutate' },
+    model: {
+      current: () => ({ ...activeModel }),
+      select: selection => { activeModel = { ...selection } },
+    },
+  }
+  const claimed = fake.listeners.get('agent/inbox/claimed')
+  claimed({ agent, message: { content: [{ type: 'text', text: 'click the Bold button' }] }, turn: 1 })
+  // Simulate preStep snapping a stale 'medium' selection before agent/request runs.
+  activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'medium' }
+  const request = fake.listeners.get('agent/request')
+  const selection = agent.model.current()
+  const proposed = await request({ agent, turn: 1 }, async () => ({ ...selection }))
+  assert.equal(proposed.reasoningEffort, 'medium', 'agent/request leaves fixed selection untouched on this step')
+  assert.equal(agent.model.current().reasoningEffort, 'minimal', 'next step selection is updated via model.select')
 })
 
 test('Auto reasoning resets consecutive no-progress counter on a progressing tool result', async t => {
@@ -6651,6 +6786,14 @@ test('browser_docs_table validates create merges/styles, builds styled HTML for 
           view: 'none',
         }
       }
+      if (reqArgs?.tableAction === 'write') {
+        return {
+          op: 'docs',
+          docs: { action: 'table', tableAction: 'write', status: 'completed', tableIndex: 1, verifiedCount: reqArgs.edits?.length ?? 1, cellCount: reqArgs.edits?.length ?? 1, verifiedBy: 'export' },
+          tables: [],
+          view: 'none',
+        }
+      }
       return undefined
     },
   })
@@ -6756,7 +6899,9 @@ test('browser_docs_table validates create merges/styles, builds styled HTML for 
   await assert.rejects(() => tool.execute({ action: 'create', row: 3, columns: 2 }, exec), /create uses "rows" \(row count\), not "row"/)
   await assert.rejects(() => tool.execute({ action: 'delete_rows', row: 2 }, exec), /delete_rows uses "rows"/)
   await assert.rejects(() => tool.execute({ action: 'delete_columns', column: 2 }, exec), /delete_columns uses "columns"/)
-  await assert.rejects(() => tool.execute({ action: 'write', row: 1, edits: [{ row: 1, column: 1, value: 'x' }] }, exec), /write places "row"\/"column" inside edits\[\] objects/)
+  await assert.rejects(() => tool.execute({ action: 'write', row: 1, edits: [{ column: 1, value: 'x' }] }, exec), /write places "row"\/"column" inside edits\[\] objects/)
+  const repairedWrite = await tool.execute({ action: 'write', row: 1, edits: [{ row: 1, column: 1, value: 'x' }] }, exec)
+  assert.match(repairedWrite.content[0].text, /note: ignored redundant top-level row/)
   await assert.rejects(() => tool.execute({ action: 'format', column: 1, edits: [{ row: 1, bold: true }] }, exec), /format places "row"\/"column" inside edits\[\] objects/)
 })
 

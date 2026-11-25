@@ -1266,6 +1266,25 @@ test('Docs replace_many applies ordered edits with one dialog session and one fi
   assert.equal(fake.snapshots(), 1)
 })
 
+test('Docs replace_many keeps a single Replace dialog and never opens Ctrl+F even when verification switches queries', async () => {
+  const fake = fakeReplaceDocs({
+    document: 'Benchmarks:\nThis Benchmarks and alpha',
+    findAfterReplace: true,
+  })
+  const result = await runReplaceManyDocs(fake, [
+    { text: 'This Benchmarks', replacement: 'Benchmarks' },
+    { text: 'alpha', replacement: 'beta' },
+  ])
+  assert.equal(fake.state.document, 'Benchmarks:\nBenchmarks and beta')
+  assert.equal(result.docs.status, 'completed')
+  assert.equal(result.docs.appliedCount, 2)
+  assert.equal(result.docs.results[0].matchCount, 2)
+  assert.equal(result.docs.results[1].matchCount, 1)
+  assert.equal(fake.events.filter(event => event === 'key:h:2').length, 1)
+  assert.equal(fake.events.filter(event => event === 'key:f:2').length, 0)
+  assert.equal(fake.events.filter(event => event === 'click:Close').length, 1)
+})
+
 test('Docs replace_many stops on ambiguity and reports partial completion precisely', async () => {
   const fake = fakeReplaceDocs({ document: 'alpha yea yea omega' })
   const result = await runReplaceManyDocs(fake, [
@@ -2541,6 +2560,52 @@ test('Docs format_many waits for a stable find counter instead of a stale zero a
   assert.deepEqual(fake.state.blocks[0].runs, [formatManyRun('alpha', { bold: true })])
   assert.deepEqual(fake.state.blocks[1].runs, [formatManyRun('beta', { bold: true })])
   assert.deepEqual(fake.state.blocks[2].runs, [formatManyRun('sentinel')])
+})
+
+test('Docs format_many caches the content frameId across edits and re-scans if it becomes stale', async t => {
+  const fake = fakeFormatManyDocs({
+    blocks: [formatManyPara('alpha'), formatManyPara('beta'), formatManyPara('gamma'), formatManyPara('sentinel')],
+  })
+  const prevChrome = globalThis.chrome
+  t.after(() => { globalThis.chrome = prevChrome })
+
+  let getAllFramesCalls = 0
+  let activeContentFrame = 10
+  const frameProbes = []
+  const baseRunInTab = fake.io.runInTab
+  fake.io.runInTab = async (tabId, func, payload) => {
+    if (payload[0] === 'setFind' && payload[1]?.value === 'gamma') activeContentFrame = 20
+    if (payload[0] === 'documentSelection' || payload[0] === 'documentContent') {
+      frameProbes.push(0)
+      return { ok: true, present: false }
+    }
+    return baseRunInTab(tabId, func, payload)
+  }
+  globalThis.chrome = {
+    webNavigation: {
+      getAllFrames: async () => {
+        getAllFramesCalls += 1
+        return [{ frameId: 0 }, { frameId: 10 }, { frameId: 20 }]
+      },
+    },
+    scripting: {
+      executeScript: async ({ target, args }) => {
+        const frameId = target.frameIds?.[0] ?? 0
+        frameProbes.push(frameId)
+        if (frameId !== activeContentFrame) return [{ result: { ok: true, present: false } }]
+        return [{ result: await baseRunInTab(target.tabId, args[0], args) }]
+      },
+    },
+  }
+
+  const result = await runFormatManyDocs(fake, [
+    { text: 'alpha', bold: true },
+    { text: 'beta', bold: true },
+    { text: 'gamma', bold: true },
+  ])
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(getAllFramesCalls, 2, 'only lists frames on initial miss and when cached frame turns stale')
+  assert.equal(frameProbes.filter(id => id === 0).length, 2, 'does not probe frame 0 while cache is valid')
 })
 
 test('Docs selection probe reads the editor mirror and fails closed on ambiguity', () => {

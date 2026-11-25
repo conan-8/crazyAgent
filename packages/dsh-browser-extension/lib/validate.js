@@ -213,7 +213,7 @@ function assertBatchArgumentNames(value, path) {
  */
 function normalizeWaitConditions(value, context, allowView = false) {
   if (!isRecord(value)) throw new Error(`${context} must be an object`)
-  const allowed = ['text', 'url', 'idle', 'ms', 'timeout_ms', ...allowView ? ['view'] : []]
+  const allowed = ['text', 'url', 'idle', 'ms', 'timeout_ms', 'reason', ...allowView ? ['view'] : []]
   const unknown = Object.keys(value).find(key => !allowed.includes(key))
   if (unknown !== undefined) {
     if (unknown === 'view') throw new Error(`${context} does not accept a view field`)
@@ -247,6 +247,15 @@ function normalizeWaitConditions(value, context, allowView = false) {
     if (timeout < (forward.ms ?? 0)) throw new Error(`${context} timeout_ms must be greater than or equal to ms`)
     forward.timeout_ms = timeout
   }
+  if (value.reason !== undefined) {
+    if (typeof value.reason !== 'string' || !value.reason.trim() || value.reason.trim().length > 200) {
+      throw new Error(`${context} reason must be a non-empty string up to 200 characters`)
+    }
+    forward.reason = value.reason.trim()
+  }
+  if (Number(forward.ms ?? 0) > 5000 && typeof forward.reason !== 'string') {
+    throw new Error(`${context} fixed waits longer than 5000ms require a non-empty reason (e.g. timer, animation, rate-limit)`)
+  }
   if (allowView) {
     const view = checkedView(value.view)
     if (view !== undefined) forward.view = view
@@ -254,8 +263,36 @@ function normalizeWaitConditions(value, context, allowView = false) {
   return forward
 }
 
+const DOCS_TABLE_EXAMPLES = {
+  read: '{"action":"read"}',
+  create: '{"action":"create","rows":2,"columns":2,"values":[["H1","H2"],["A","B"]]}',
+  write: '{"action":"write","edits":[{"row":1,"column":1,"value":"cell text"}]}',
+  format: '{"action":"format","edits":[{"row":1,"bold":true,"cell_background":"#d9d9d9"}]}',
+  insert_rows: '{"action":"insert_rows","row":1,"position":"after","count":1}',
+  insert_columns: '{"action":"insert_columns","column":1,"position":"after","count":1}',
+  delete_rows: '{"action":"delete_rows","rows":[2]}',
+  delete_columns: '{"action":"delete_columns","columns":[2]}',
+  merge: '{"action":"merge","row":1,"column":1}',
+  unmerge: '{"action":"unmerge","row":1,"column":1}',
+  delete_table: '{"action":"delete_table","table":1}',
+}
+
+function formatValidationErrors(toolName, errors, example) {
+  const cap = 12
+  const shown = errors.slice(0, cap)
+  const extra = errors.length > cap ? `\n(+${errors.length - cap} more error${errors.length - cap === 1 ? '' : 's'})` : ''
+  const body = errors.length === 1
+    ? errors[0]
+    : `${toolName} found ${errors.length} argument errors:\n- ${shown.join('\n- ')}${extra}`
+  return example ? `${body}\nExample: ${example}` : body
+}
+
+function isValidDocsWriteColor(value, allowNone) {
+  return (allowNone && value === 'none') || (typeof value === 'string' && /^#[0-9a-f]{6}$/iu.test(value))
+}
+
 function validateDocsWriteColor(value, allowNone, path) {
-  if (!(allowNone && value === 'none') && (typeof value !== 'string' || !/^#[0-9a-f]{6}$/iu.test(value))) {
+  if (!isValidDocsWriteColor(value, allowNone)) {
     throw new Error(`${path} must be ${allowNone ? '"none" or ' : ''}a six-digit hex color`)
   }
 }
@@ -266,21 +303,38 @@ function checkedDocsOccurrence(value, path) {
   throw new Error(`${path} occurrence must be "first", "last", or a positive integer`)
 }
 
-function normalizeDocsFormatAttributes(entry, path, requested) {
-  if (entry.paragraph_style !== undefined && !DOCS_PARAGRAPH_STYLES.includes(entry.paragraph_style)) {
-    throw new Error(`${path} paragraph_style must be one of: ${DOCS_PARAGRAPH_STYLES.join(', ')}`)
+function collectDocsFormatAttributes(entry, path, requested, errors, options = {}) {
+  const maxFontChars = options.maxFontChars ?? DOCS_FONT_MAX_CHARS
+  const allowParagraph = options.allowParagraph !== false
+  const sep = options.dotSeparator === true ? '.' : ' '
+  let ok = true
+  if (allowParagraph && entry.paragraph_style !== undefined && !DOCS_PARAGRAPH_STYLES.includes(entry.paragraph_style)) {
+    errors.push(`${path}${sep}paragraph_style must be one of: ${DOCS_PARAGRAPH_STYLES.join(', ')}`)
+    ok = false
   }
   if (entry.font_size !== undefined && (!Number.isInteger(entry.font_size) || entry.font_size < 1 || entry.font_size > 400)) {
-    throw new Error(`${path} font_size must be an integer from 1 to 400`)
+    errors.push(`${path}${sep}font_size must be an integer from 1 to 400`)
+    ok = false
   }
   for (const attribute of ['bold', 'italic', 'underline']) {
-    if (entry[attribute] !== undefined && typeof entry[attribute] !== 'boolean') throw new Error(`${path} ${attribute} must be a boolean`)
+    if (entry[attribute] !== undefined && typeof entry[attribute] !== 'boolean') {
+      errors.push(`${path}${sep}${attribute} must be a boolean`)
+      ok = false
+    }
   }
-  if (entry.font !== undefined && (typeof entry.font !== 'string' || entry.font.trim().length === 0 || entry.font.length > DOCS_FONT_MAX_CHARS)) {
-    throw new Error(`${path} font must be a non-empty string of at most ${DOCS_FONT_MAX_CHARS} characters`)
+  if (entry.font !== undefined && (typeof entry.font !== 'string' || entry.font.trim().length === 0 || entry.font.length > maxFontChars)) {
+    errors.push(`${path}${sep}font must be a non-empty string of at most ${maxFontChars} characters`)
+    ok = false
   }
-  if (entry.color !== undefined) validateDocsWriteColor(entry.color, false, `${path} color`)
-  if (entry.highlight !== undefined) validateDocsWriteColor(entry.highlight, true, `${path} highlight`)
+  if (entry.color !== undefined && !isValidDocsWriteColor(entry.color, false)) {
+    errors.push(`${path}${sep}color must be a six-digit hex color`)
+    ok = false
+  }
+  if (entry.highlight !== undefined && !isValidDocsWriteColor(entry.highlight, true)) {
+    errors.push(`${path}${sep}highlight must be "none" or a six-digit hex color`)
+    ok = false
+  }
+  if (!ok) return undefined
   const normalized = {}
   for (const attribute of requested) {
     normalized[attribute] = attribute === 'font' ? entry.font.trim()
@@ -290,279 +344,452 @@ function normalizeDocsFormatAttributes(entry, path, requested) {
   return normalized
 }
 
-function normalizeDocsTableArgs(args) {
-  if (!isRecord(args)) throw new Error('browser_docs_table arguments must be an object')
+function normalizeDocsFormatAttributes(entry, path, requested) {
+  const errors = []
+  const normalized = collectDocsFormatAttributes(entry, path, requested, errors)
+  if (errors.length > 0) throw new Error(errors[0])
+  return normalized
+}
+
+function normalizeDocsTableArgs(args, warnings = undefined) {
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_docs_table', ['browser_docs_table arguments must be an object'], DOCS_TABLE_EXAMPLES.read))
+  }
   const actions = ['read', 'create', 'write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table']
-  if (!actions.includes(args.action)) throw new Error(`browser_docs_table action must be one of ${actions.join(', ')}`)
-  const allowed = new Set(['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'])
-  rejectUnknownArguments('browser_docs_table', args, allowed)
+  if (!actions.includes(args.action)) {
+    throw new Error(formatValidationErrors('browser_docs_table', [`browser_docs_table action must be one of ${actions.join(', ')}`], DOCS_TABLE_EXAMPLES.read))
+  }
+  const example = DOCS_TABLE_EXAMPLES[args.action]
+  const errors = []
+  const allowedTop = new Set(['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'])
+  const unknownTop = new Set()
+  for (const key of Object.keys(args)) {
+    if (!allowedTop.has(key)) {
+      unknownTop.add(key)
+      errors.push(unknownArgumentMessage('browser_docs_table', key, allowedTop))
+    }
+  }
   const forward = { action: 'table', tableAction: args.action }
   const positive = (value, label, maximum = 1_000) => {
-    if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${label} must be a positive one-based index no greater than ${maximum}`)
+    if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
+      errors.push(`${label} must be a positive one-based index no greater than ${maximum}`)
+      return undefined
+    }
     return value
   }
   const indexList = (list, maximum, label) => {
     if (!Array.isArray(list) || list.length === 0 || list.length > maximum) {
-      throw new Error(`${label} must be an array of 1 to ${maximum} unique indexes`)
+      errors.push(`${label} must be an array of 1 to ${maximum} unique indexes`)
+      return undefined
     }
     const seen = new Set()
-    return list.map((item, idx) => {
+    const resolvedList = []
+    for (const [idx, item] of list.entries()) {
       const resolved = positive(item, `${label}[${idx}]`, maximum)
-      if (seen.has(resolved)) throw new Error(`${label} contains duplicate index ${resolved}`)
+      if (resolved === undefined) continue
+      if (seen.has(resolved)) {
+        errors.push(`${label} contains duplicate index ${resolved}`)
+        continue
+      }
       seen.add(resolved)
-      return resolved
-    })
+      resolvedList.push(resolved)
+    }
+    return errors.length === 0 ? resolvedList : undefined
   }
-  if (args.table !== undefined) forward.table = positive(args.table, 'browser_docs_table table')
-  const only = keys => {
-    rejectUnknownArguments(`browser_docs_table ${args.action}`, args, ['action', ...keys])
+  const collectUnknown = (context, value, allowedKeys, skipKeys = undefined) => {
+    const list = [...allowedKeys]
+    for (const key of Object.keys(value)) {
+      if (skipKeys?.has(key)) continue
+      if (!list.includes(key)) errors.push(unknownArgumentMessage(context, key, list))
+    }
+  }
+  if (args.table !== undefined) {
+    const tableIndex = positive(args.table, 'browser_docs_table table')
+    if (tableIndex !== undefined) forward.table = tableIndex
+  }
+  const only = (keys, skipKeys = undefined) => {
+    const mergedSkip = skipKeys === undefined ? unknownTop : new Set([...unknownTop, ...skipKeys])
+    collectUnknown(`browser_docs_table ${args.action}`, args, ['action', ...keys], mergedSkip)
   }
   const value = (entry, path) => {
-    if (typeof entry !== 'string' || entry.length > 2_000 || /[\r\n\t]/u.test(entry)) throw new Error(`${path} must be a single-line string of at most 2000 characters without tabs`)
+    if (typeof entry !== 'string' || entry.length > 2_000 || /[\r\n\t]/u.test(entry)) {
+      errors.push(`${path} must be a single-line string of at most 2000 characters without tabs`)
+      return undefined
+    }
     return entry
   }
+
   if (args.action === 'merge' || args.action === 'unmerge') {
+    const skip = new Set()
     if (args.action === 'unmerge' && args.count !== undefined) {
-      throw new Error('browser_docs_table unmerge does not accept count: it splits one merged cell and verifies exactly two horizontal cells')
+      errors.push('browser_docs_table unmerge does not accept count: it splits one merged cell and verifies exactly two horizontal cells')
+      skip.add('count')
     }
-    only(['table', 'row', 'column', ...args.action === 'merge' ? ['count'] : []])
+    only(['table', 'row', 'column', ...args.action === 'merge' ? ['count'] : []], skip)
     if (args.row === undefined || args.column === undefined) {
-      throw new Error(`browser_docs_table ${args.action} requires row and column: the one-based row and the left cell's one-based column of the two horizontal cells`)
+      errors.push(`browser_docs_table ${args.action} requires row and column: the one-based row and the left cell's one-based column of the two horizontal cells`)
+    } else {
+      const row = positive(args.row, 'browser_docs_table row', 100)
+      const column = positive(args.column, 'browser_docs_table column', 20)
+      if (row !== undefined) forward.row = row
+      if (column !== undefined) forward.column = column
     }
-    forward.row = positive(args.row, 'browser_docs_table row', 100)
-    forward.column = positive(args.column, 'browser_docs_table column', 20)
     if (args.action === 'merge') {
-      if (args.count !== undefined && args.count !== 2) throw new Error('browser_docs_table merge currently requires exactly two horizontal cells')
+      if (args.count !== undefined && args.count !== 2) errors.push('browser_docs_table merge currently requires exactly two horizontal cells')
       forward.count = 2
     }
-    return forward
-  }
-  if (args.action === 'read' || args.action === 'delete_table') {
+  } else if (args.action === 'read' || args.action === 'delete_table') {
     only(['table'])
-    return forward
-  }
-  if (args.action === 'create') {
+  } else if (args.action === 'create') {
+    const skip = new Set()
     if (args.rows === undefined && args.row !== undefined) {
-      throw new Error('browser_docs_table create uses "rows" (row count), not "row". Allowed: action, rows, columns, values, merges, styles')
+      errors.push('browser_docs_table create uses "rows" (row count), not "row". Allowed: action, rows, columns, values, merges, styles')
+      skip.add('row')
     }
-    only(['rows', 'columns', 'values', 'merges', 'styles'])
-    forward.rows = positive(args.rows, 'browser_docs_table rows', 100)
-    forward.columns = positive(args.columns, 'browser_docs_table columns', 20)
+    if (args.columns === undefined && args.column !== undefined) {
+      errors.push('browser_docs_table create uses "columns" (column count), not "column". Allowed: action, rows, columns, values, merges, styles')
+      skip.add('column')
+    }
+    only(['rows', 'columns', 'values', 'merges', 'styles'], skip)
+    const rows = positive(args.rows, 'browser_docs_table rows', 100)
+    const columns = positive(args.columns, 'browser_docs_table columns', 20)
+    if (rows !== undefined) forward.rows = rows
+    if (columns !== undefined) forward.columns = columns
+    const maxRows = rows ?? 100
+    const maxColumns = columns ?? 20
     let total = 0
     if (args.values !== undefined) {
-      if (!Array.isArray(args.values) || args.values.length !== forward.rows || args.values.some(row => !Array.isArray(row) || row.length !== forward.columns)) {
-        throw new Error(`browser_docs_table values must be a ${forward.rows} by ${forward.columns} matrix`)
-      }
-      forward.values = args.values.map((row, rowIndex) => row.map((entry, columnIndex) => {
-        const checked = value(entry, `browser_docs_table values[${rowIndex}][${columnIndex}]`)
-        total += checked.length
-        return checked
-      }))
-    }
-    if (total > 20_000) throw new Error('browser_docs_table values may contain at most 20000 characters in total')
-    if (args.merges !== undefined) {
-      if (!Array.isArray(args.merges) || args.merges.length === 0 || args.merges.length > DOCS_TABLE_MAX_CREATE_RULES) {
-        throw new Error(`browser_docs_table merges must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} merge regions`)
-      }
-      const occupied = new Set()
-      forward.merges = args.merges.map((merge, index) => {
-        const label = `browser_docs_table merges[${index}]`
-        if (!isRecord(merge)) throw new Error(`${label} must be an object`)
-        rejectUnknownArguments(label, merge, ['row', 'column', 'rowspan', 'colspan'])
-        const row = positive(merge.row, `${label}.row`, forward.rows)
-        const column = positive(merge.column, `${label}.column`, forward.columns)
-        const rowspan = merge.rowspan === undefined ? 1 : positive(merge.rowspan, `${label}.rowspan`, forward.rows)
-        const colspan = merge.colspan === undefined ? 1 : positive(merge.colspan, `${label}.colspan`, forward.columns)
-        if (rowspan === 1 && colspan === 1) throw new Error(`${label} requires rowspan > 1 or colspan > 1`)
-        if (row + rowspan - 1 > forward.rows || column + colspan - 1 > forward.columns) {
-          throw new Error(`${label} extends outside the ${forward.rows} by ${forward.columns} table`)
+      if (!Array.isArray(args.values)) {
+        errors.push(`browser_docs_table values must be a ${rows ?? '?'} by ${columns ?? '?'} matrix`)
+      } else {
+        if ((rows !== undefined && args.values.length !== rows) || (columns !== undefined && args.values.some(row => !Array.isArray(row) || row.length !== columns))) {
+          errors.push(`browser_docs_table values must be a ${rows ?? '?'} by ${columns ?? '?'} matrix`)
         }
-        if (colspan === forward.columns && rowspan > 1) {
-          throw new Error(`${label} cannot span every column across multiple rows`)
-        }
-        for (let r = row; r < row + rowspan; r += 1) {
-          for (let c = column; c < column + colspan; c += 1) {
-            const key = `${r}:${c}`
-            if (occupied.has(key)) throw new Error(`${label} overlaps an earlier merge region at row ${r}, column ${c}`)
-            occupied.add(key)
-            if ((r !== row || c !== column) && forward.values?.[r - 1]?.[c - 1]) {
-              throw new Error(`${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+        const checkedValues = []
+        for (const [rowIndex, row] of args.values.entries()) {
+          if (!Array.isArray(row)) continue
+          const checkedRow = []
+          for (const [columnIndex, entry] of row.entries()) {
+            const checked = value(entry, `browser_docs_table values[${rowIndex}][${columnIndex}]`)
+            if (checked !== undefined) {
+              total += checked.length
+              checkedRow.push(checked)
             }
           }
+          checkedValues.push(checkedRow)
         }
-        return { row, column, rowspan, colspan }
-      })
+        forward.values = checkedValues
+      }
+    }
+    if (total > 20_000) errors.push('browser_docs_table values may contain at most 20000 characters in total')
+    if (args.merges !== undefined) {
+      if (!Array.isArray(args.merges) || args.merges.length === 0 || args.merges.length > DOCS_TABLE_MAX_CREATE_RULES) {
+        errors.push(`browser_docs_table merges must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} merge regions`)
+      } else {
+        const occupied = new Set()
+        const normalizedMerges = []
+        for (const [index, merge] of args.merges.entries()) {
+          const label = `browser_docs_table merges[${index}]`
+          if (!isRecord(merge)) {
+            errors.push(`${label} must be an object`)
+            continue
+          }
+          collectUnknown(label, merge, ['row', 'column', 'rowspan', 'colspan'])
+          const row = positive(merge.row, `${label}.row`, maxRows)
+          const column = positive(merge.column, `${label}.column`, maxColumns)
+          const rowspan = merge.rowspan === undefined ? 1 : positive(merge.rowspan, `${label}.rowspan`, maxRows)
+          const colspan = merge.colspan === undefined ? 1 : positive(merge.colspan, `${label}.colspan`, maxColumns)
+          if (row === undefined || column === undefined || rowspan === undefined || colspan === undefined) continue
+          if (rowspan === 1 && colspan === 1) errors.push(`${label} requires rowspan > 1 or colspan > 1`)
+          if (row + rowspan - 1 > maxRows || column + colspan - 1 > maxColumns) {
+            errors.push(`${label} extends outside the ${maxRows} by ${maxColumns} table`)
+          }
+          if (columns !== undefined && colspan === columns && rowspan > 1) {
+            errors.push(`${label} cannot span every column across multiple rows`)
+          }
+          for (let r = row; r < row + rowspan; r += 1) {
+            for (let c = column; c < column + colspan; c += 1) {
+              const key = `${r}:${c}`
+              if (occupied.has(key)) errors.push(`${label} overlaps an earlier merge region at row ${r}, column ${c}`)
+              occupied.add(key)
+              if ((r !== row || c !== column) && forward.values?.[r - 1]?.[c - 1]) {
+                errors.push(`${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+              }
+            }
+          }
+          normalizedMerges.push({ row, column, rowspan, colspan })
+        }
+        forward.merges = normalizedMerges
+      }
     }
     if (args.styles !== undefined) {
       if (!Array.isArray(args.styles) || args.styles.length === 0 || args.styles.length > DOCS_TABLE_MAX_CREATE_RULES) {
-        throw new Error(`browser_docs_table styles must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} style rules`)
+        errors.push(`browser_docs_table styles must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} style rules`)
+      } else {
+        const normalizedStyles = []
+        for (const [index, rule] of args.styles.entries()) {
+          const label = `browser_docs_table styles[${index}]`
+          if (!isRecord(rule)) {
+            errors.push(`${label} must be an object`)
+            continue
+          }
+          collectUnknown(label, rule, ['row', 'rows', 'column', 'columns', ...DOCS_TABLE_CREATE_STYLE_ATTRIBUTES])
+          if (rule.row !== undefined && rule.rows !== undefined) errors.push(`${label} cannot specify both row and rows`)
+          if (rule.column !== undefined && rule.columns !== undefined) errors.push(`${label} cannot specify both column and columns`)
+          const normalized = {}
+          if (rule.row !== undefined) normalized.row = positive(rule.row, `${label}.row`, maxRows)
+          if (rule.rows !== undefined) normalized.rows = indexList(rule.rows, maxRows, `${label}.rows`)
+          if (rule.column !== undefined) normalized.column = positive(rule.column, `${label}.column`, maxColumns)
+          if (rule.columns !== undefined) normalized.columns = indexList(rule.columns, maxColumns, `${label}.columns`)
+          const requested = DOCS_TABLE_CREATE_STYLE_ATTRIBUTES.filter(attribute => rule[attribute] !== undefined)
+          if (requested.length === 0) errors.push(`${label} requires at least one style attribute`)
+          const textRequested = requested.filter(attribute => attribute !== 'cell_background')
+          const textAttrs = collectDocsFormatAttributes(rule, label, textRequested, errors, { maxFontChars: DOCS_TABLE_CREATE_MAX_FONT_CHARS })
+          if (textAttrs !== undefined) Object.assign(normalized, textAttrs)
+          if (rule.cell_background !== undefined) {
+            if (!isValidDocsWriteColor(rule.cell_background, false)) {
+              errors.push(`${label} cell_background must be a six-digit hex color`)
+            } else {
+              normalized.cell_background = rule.cell_background.toLowerCase()
+            }
+          }
+          normalizedStyles.push(normalized)
+        }
+        forward.styles = normalizedStyles
       }
-      forward.styles = args.styles.map((rule, index) => {
-        const label = `browser_docs_table styles[${index}]`
-        if (!isRecord(rule)) throw new Error(`${label} must be an object`)
-        rejectUnknownArguments(label, rule, ['row', 'rows', 'column', 'columns', ...DOCS_TABLE_CREATE_STYLE_ATTRIBUTES])
-        if (rule.row !== undefined && rule.rows !== undefined) throw new Error(`${label} cannot specify both row and rows`)
-        if (rule.column !== undefined && rule.columns !== undefined) throw new Error(`${label} cannot specify both column and columns`)
-        const normalized = {}
-        if (rule.row !== undefined) normalized.row = positive(rule.row, `${label}.row`, forward.rows)
-        if (rule.rows !== undefined) normalized.rows = indexList(rule.rows, forward.rows, `${label}.rows`)
-        if (rule.column !== undefined) normalized.column = positive(rule.column, `${label}.column`, forward.columns)
-        if (rule.columns !== undefined) normalized.columns = indexList(rule.columns, forward.columns, `${label}.columns`)
-        const requested = DOCS_TABLE_CREATE_STYLE_ATTRIBUTES.filter(attribute => rule[attribute] !== undefined)
-        if (requested.length === 0) throw new Error(`${label} requires at least one style attribute`)
-        const textRequested = requested.filter(attribute => attribute !== 'cell_background')
-        if (rule.font !== undefined && (typeof rule.font !== 'string' || rule.font.trim().length === 0 || rule.font.length > DOCS_TABLE_CREATE_MAX_FONT_CHARS)) {
-          throw new Error(`${label} font must be a non-empty string of at most ${DOCS_TABLE_CREATE_MAX_FONT_CHARS} characters`)
-        }
-        Object.assign(normalized, normalizeDocsFormatAttributes(rule, label, textRequested))
-        if (rule.cell_background !== undefined) {
-          validateDocsWriteColor(rule.cell_background, false, `${label} cell_background`)
-          normalized.cell_background = rule.cell_background.toLowerCase()
-        }
-        return normalized
-      })
     }
-    return forward
-  }
-  if (args.action === 'write' || args.action === 'format') {
-    if (args.row !== undefined || args.column !== undefined) {
-      throw new Error(`browser_docs_table ${args.action} places "row"/"column" inside edits[] objects, not at the top level. Allowed: action, table, edits`)
+  } else if (args.action === 'write' || args.action === 'format') {
+    const skip = new Set()
+    const topHasRow = args.row !== undefined
+    const topHasColumn = args.column !== undefined
+    if (topHasRow || topHasColumn) {
+      // Safe repair: ignore top-level row/column ONLY when every edit already carries its own.
+      const allEditsCover = Array.isArray(args.edits) && args.edits.length > 0 && args.edits.every(edit => (
+        isRecord(edit)
+        && (!topHasRow || edit.row !== undefined)
+        && (!topHasColumn || edit.column !== undefined)
+      ))
+      if (allEditsCover) {
+        if (topHasRow) skip.add('row')
+        if (topHasColumn) skip.add('column')
+        if (Array.isArray(warnings)) {
+          const ignored = [topHasRow ? 'row' : null, topHasColumn ? 'column' : null].filter(Boolean)
+          warnings.push(`ignored redundant top-level ${ignored.join('/')} because every edit already specified its own`)
+        }
+      } else {
+        errors.push(`browser_docs_table ${args.action} places "row"/"column" inside edits[] objects, not at the top level. Allowed: action, table, edits`)
+        if (topHasRow) skip.add('row')
+        if (topHasColumn) skip.add('column')
+      }
     }
-    only(['table', 'edits'])
+    only(['table', 'edits'], skip)
     const maximum = args.action === 'write' ? 100 : 50
-    if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > maximum) throw new Error(`browser_docs_table ${args.action} requires 1 to ${maximum} edits`)
-    let total = 0
-    forward.edits = args.edits.map((edit, index) => {
-      if (!isRecord(edit)) throw new Error(`browser_docs_table edits[${index}] must be an object`)
-      const path = `browser_docs_table edits[${index}]`
-      if (args.action === 'write') {
-        rejectUnknownArguments(path, edit, ['row', 'column', 'value'])
-        const checked = value(edit.value, `${path}.value`)
-        total += checked.length
-        return { row: positive(edit.row, `${path}.row`, 100), column: positive(edit.column, `${path}.column`, 20), value: checked }
+    if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > maximum) {
+      errors.push(`browser_docs_table ${args.action} requires 1 to ${maximum} edits`)
+    } else {
+      let total = 0
+      const normalizedEdits = []
+      for (const [index, edit] of args.edits.entries()) {
+        if (!isRecord(edit)) {
+          errors.push(`browser_docs_table edits[${index}] must be an object`)
+          continue
+        }
+        const path = `browser_docs_table edits[${index}]`
+        if (args.action === 'write') {
+          collectUnknown(path, edit, ['row', 'column', 'value'])
+          const row = positive(edit.row, `${path}.row`, 100)
+          const column = positive(edit.column, `${path}.column`, 20)
+          const checked = value(edit.value, `${path}.value`)
+          if (checked !== undefined) total += checked.length
+          if (row !== undefined && column !== undefined && checked !== undefined) {
+            normalizedEdits.push({ row, column, value: checked })
+          }
+          continue
+        }
+        const editAllowed = new Set(['row', 'column', ...DOCS_FORMAT_MANY_ATTRIBUTES, 'cell_background'])
+        collectUnknown(path, edit, editAllowed)
+        const requested = DOCS_FORMAT_MANY_ATTRIBUTES.filter(attribute => edit[attribute] !== undefined)
+        const background = edit.cell_background !== undefined
+        if (requested.length === 0 && !background) errors.push(`${path} requires at least one formatting attribute`)
+        const row = edit.row === undefined ? undefined : positive(edit.row, `${path}.row`, 100)
+        const column = edit.column === undefined ? undefined : positive(edit.column, `${path}.column`, 20)
+        const textAttrs = collectDocsFormatAttributes(edit, path, requested, errors)
+        if (background && !isValidDocsWriteColor(edit.cell_background, false)) {
+          errors.push(`${path}.cell_background must be a six-digit hex color`)
+        }
+        if (errors.length === 0) {
+          normalizedEdits.push({
+            ...row === undefined ? {} : { row },
+            ...column === undefined ? {} : { column },
+            ...textAttrs,
+            ...background ? { cell_background: edit.cell_background.toLowerCase() } : {},
+          })
+        }
       }
-      const editAllowed = new Set(['row', 'column', ...DOCS_FORMAT_MANY_ATTRIBUTES, 'cell_background'])
-      rejectUnknownArguments(path, edit, editAllowed)
-      const requested = DOCS_FORMAT_MANY_ATTRIBUTES.filter(attribute => edit[attribute] !== undefined)
-      const background = edit.cell_background !== undefined
-      if (requested.length === 0 && !background) throw new Error(`${path} requires at least one formatting attribute`)
-      if (background && requested.length > 0) throw new Error(`${path}.cell_background requires a dedicated format call without text attributes`)
-      if (background && (typeof edit.cell_background !== 'string' || !/^#[0-9a-f]{6}$/iu.test(edit.cell_background))) throw new Error(`${path}.cell_background must be a six-digit hex color`)
-      return {
-        ...edit.row === undefined ? {} : { row: positive(edit.row, `${path}.row`, 100) },
-        ...edit.column === undefined ? {} : { column: positive(edit.column, `${path}.column`, 20) },
-        ...normalizeDocsFormatAttributes(edit, path, requested),
-        ...background ? { cell_background: edit.cell_background.toLowerCase() } : {},
-      }
-    })
-    if (args.action === 'format' && forward.edits.some(edit => edit.cell_background !== undefined) && forward.edits.some(edit => edit.cell_background === undefined)) {
-      throw new Error('browser_docs_table cell_background requires a dedicated format call without text-formatting edits')
+      if (total > 20_000) errors.push('browser_docs_table write values may contain at most 20000 characters in total')
+      forward.edits = normalizedEdits
     }
-    if (total > 20_000) throw new Error('browser_docs_table write values may contain at most 20000 characters in total')
-    return forward
-  }
-  if (args.action === 'insert_rows' || args.action === 'insert_columns') {
+  } else if (args.action === 'insert_rows' || args.action === 'insert_columns') {
     const key = args.action === 'insert_rows' ? 'row' : 'column'
     only(['table', key, 'position', 'count'])
-    if (args[key] !== undefined) forward[key] = positive(args[key], `browser_docs_table ${key}`, key === 'row' ? 100 : 20)
-    if (args.position !== undefined && !['before', 'after'].includes(args.position)) throw new Error('browser_docs_table position must be before or after')
+    if (args[key] !== undefined) {
+      const idx = positive(args[key], `browser_docs_table ${key}`, key === 'row' ? 100 : 20)
+      if (idx !== undefined) forward[key] = idx
+    }
+    if (args.position !== undefined && !['before', 'after'].includes(args.position)) {
+      errors.push('browser_docs_table position must be before or after')
+    }
     forward.position = args.position ?? 'after'
-    forward.count = args.count === undefined ? 1 : positive(args.count, 'browser_docs_table count', 20)
-    return forward
+    if (args.count === undefined) {
+      forward.count = 1
+    } else {
+      const count = positive(args.count, 'browser_docs_table count', 20)
+      if (count !== undefined) forward.count = count
+    }
+  } else {
+    const key = args.action === 'delete_rows' ? 'rows' : 'columns'
+    const skip = new Set()
+    if (args.action === 'delete_rows' && args.rows === undefined && args.row !== undefined) {
+      errors.push('browser_docs_table delete_rows uses "rows" (array of 1-based indexes, e.g. [12]), not "row". Allowed: action, table, rows')
+      skip.add('row')
+    }
+    if (args.action === 'delete_columns' && args.columns === undefined && args.column !== undefined) {
+      errors.push('browser_docs_table delete_columns uses "columns" (array of 1-based indexes, e.g. [2]), not "column". Allowed: action, table, columns')
+      skip.add('column')
+    }
+    only(['table', key], skip)
+    const maximum = key === 'rows' ? 100 : 20
+    if (!Array.isArray(args[key]) || args[key].length < 1 || args[key].length > maximum) {
+      errors.push(`browser_docs_table ${key} must be a non-empty array`)
+    } else {
+      const seen = new Set()
+      const indexes = []
+      for (const [index, entry] of args[key].entries()) {
+        const idx = positive(entry, `browser_docs_table ${key}[${index}]`, maximum)
+        if (idx === undefined) continue
+        if (seen.has(idx)) errors.push(`browser_docs_table ${key} contains a duplicate index`)
+        seen.add(idx)
+        indexes.push(idx)
+      }
+      forward[key] = indexes
+    }
   }
-  const key = args.action === 'delete_rows' ? 'rows' : 'columns'
-  if (args.action === 'delete_rows' && args.rows === undefined && args.row !== undefined) {
-    throw new Error('browser_docs_table delete_rows uses "rows" (array of 1-based indexes, e.g. [12]), not "row". Allowed: action, table, rows')
+
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_docs_table', errors, example))
   }
-  if (args.action === 'delete_columns' && args.columns === undefined && args.column !== undefined) {
-    throw new Error('browser_docs_table delete_columns uses "columns" (array of 1-based indexes, e.g. [2]), not "column". Allowed: action, table, columns')
-  }
-  only(['table', key])
-  const maximum = key === 'rows' ? 100 : 20
-  if (!Array.isArray(args[key]) || args[key].length < 1 || args[key].length > maximum) throw new Error(`browser_docs_table ${key} must be a non-empty array`)
-  forward[key] = args[key].map((entry, index) => positive(entry, `browser_docs_table ${key}[${index}]`, maximum))
-  if (new Set(forward[key]).size !== forward[key].length) throw new Error(`browser_docs_table ${key} contains a duplicate index`)
   return forward
 }
 
 function validateDocsWriteBlocks(blocks) {
-  if (!Array.isArray(blocks) || blocks.length === 0 || blocks.length > 50) throw new Error('browser_docs_write blocks must be an array of 1 to 50 blocks')
+  const example = '{"text":"Section One","paragraph_style":"Heading 1"}'
+  if (!Array.isArray(blocks) || blocks.length === 0 || blocks.length > 50) {
+    throw new Error(formatValidationErrors('browser_docs_write', ['browser_docs_write blocks must be an array of 1 to 50 blocks'], example))
+  }
   const formatFields = ['paragraph_style', 'font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight']
+  const errors = []
+  const collectUnknown = (context, value, allowedKeys) => {
+    const list = [...allowedKeys]
+    for (const key of Object.keys(value)) {
+      if (!list.includes(key)) errors.push(unknownArgumentMessage(context, key, list))
+    }
+  }
   const validateFormat = (entry, path, allowParagraph = true) => {
     if (entry.font !== undefined && (typeof entry.font !== 'string' || entry.font.trim().length === 0 || entry.font.length > DOCS_FONT_MAX_CHARS)) {
-      throw new Error(`${path}.font must be a non-empty string of at most ${DOCS_FONT_MAX_CHARS} characters`)
+      errors.push(`${path}.font must be a non-empty string of at most ${DOCS_FONT_MAX_CHARS} characters`)
     }
     if (entry.font_size !== undefined && (!Number.isInteger(entry.font_size) || entry.font_size < 1 || entry.font_size > 400)) {
-      throw new Error(`${path}.font_size must be an integer from 1 to 400`)
+      errors.push(`${path}.font_size must be an integer from 1 to 400`)
     }
     for (const attribute of ['bold', 'italic', 'underline']) {
-      if (entry[attribute] !== undefined && typeof entry[attribute] !== 'boolean') throw new Error(`${path}.${attribute} must be a boolean`)
+      if (entry[attribute] !== undefined && typeof entry[attribute] !== 'boolean') errors.push(`${path}.${attribute} must be a boolean`)
     }
     if (allowParagraph && entry.paragraph_style !== undefined && !DOCS_PARAGRAPH_STYLES.includes(entry.paragraph_style)) {
-      throw new Error(`${path}.paragraph_style is unsupported`)
+      errors.push(`${path}.paragraph_style is unsupported`)
     }
-    if (entry.color !== undefined) validateDocsWriteColor(entry.color, false, `${path}.color`)
-    if (entry.highlight !== undefined) validateDocsWriteColor(entry.highlight, true, `${path}.highlight`)
+    if (entry.color !== undefined && !isValidDocsWriteColor(entry.color, false)) {
+      errors.push(`${path}.color must be a six-digit hex color`)
+    }
+    if (entry.highlight !== undefined && !isValidDocsWriteColor(entry.highlight, true)) {
+      errors.push(`${path}.highlight must be "none" or a six-digit hex color`)
+    }
   }
   let totalChars = 0
   for (const [index, block] of blocks.entries()) {
-    if (!isRecord(block)) throw new Error(`browser_docs_write blocks[${index}] must be an object`)
+    if (!isRecord(block)) {
+      errors.push(`browser_docs_write blocks[${index}] must be an object`)
+      continue
+    }
     const allowed = new Set(['text', 'runs', 'items', 'list', 'blank', 'page_break', ...formatFields])
-    rejectUnknownArguments(`browser_docs_write blocks[${index}]`, block, allowed)
-    if (block.blank !== undefined && block.blank !== true) throw new Error(`browser_docs_write blocks[${index}].blank must be true when present`)
-    if (block.page_break !== undefined && block.page_break !== true) throw new Error(`browser_docs_write blocks[${index}].page_break must be true when present`)
+    collectUnknown(`browser_docs_write blocks[${index}]`, block, allowed)
+    if (block.blank !== undefined && block.blank !== true) errors.push(`browser_docs_write blocks[${index}].blank must be true when present`)
+    if (block.page_break !== undefined && block.page_break !== true) errors.push(`browser_docs_write blocks[${index}].page_break must be true when present`)
     const kinds = [block.text !== undefined, block.runs !== undefined, block.items !== undefined, block.blank === true, block.page_break === true].filter(Boolean).length
-    if (kinds !== 1) throw new Error(`browser_docs_write blocks[${index}] must contain exactly one of text, runs, items, blank:true, or page_break:true. Put paragraph_style and other defaults in the SAME block as runs: {"paragraph_style":"Subtitle","runs":[{"text":"date"}]}; a formatting-only block is invalid. Other examples: {"text":"Section One","paragraph_style":"Heading 1"} or {"blank":true}`)
+    if (kinds !== 1) {
+      errors.push(`browser_docs_write blocks[${index}] must contain exactly one of text, runs, items, blank:true, or page_break:true. Put paragraph_style and other defaults in the SAME block as runs: {"paragraph_style":"Subtitle","runs":[{"text":"date"}]}; a formatting-only block is invalid. Other examples: {"text":"Section One","paragraph_style":"Heading 1"} or {"blank":true}`)
+      continue
+    }
     if (block.blank === true || block.page_break === true) {
       const kind = block.blank === true ? 'blank' : 'page_break'
-      if (Object.keys(block).some(key => key !== kind)) throw new Error(`browser_docs_write blocks[${index}] ${kind} cannot have text, list, or formatting attributes`)
+      if (Object.keys(block).some(key => key !== kind)) errors.push(`browser_docs_write blocks[${index}] ${kind} cannot have text, list, or formatting attributes`)
       continue
     }
     validateFormat(block, `browser_docs_write blocks[${index}]`)
     if (block.text !== undefined) {
       if (typeof block.text !== 'string' || block.text.trim().length === 0 || /[\r\n]/u.test(block.text)) {
-        throw new Error(`browser_docs_write blocks[${index}].text must be one non-empty single-line paragraph`)
+        errors.push(`browser_docs_write blocks[${index}].text must be one non-empty single-line paragraph`)
+      } else {
+        totalChars += block.text.length
       }
-      if (block.list !== undefined) throw new Error(`browser_docs_write blocks[${index}] paragraph text cannot have a list type`)
-      totalChars += block.text.length
+      if (block.list !== undefined) errors.push(`browser_docs_write blocks[${index}] paragraph text cannot have a list type`)
     } else if (block.runs !== undefined) {
-      if (block.list !== undefined) throw new Error(`browser_docs_write blocks[${index}] inline runs cannot have a list type`)
+      if (block.list !== undefined) errors.push(`browser_docs_write blocks[${index}] inline runs cannot have a list type`)
       if (!Array.isArray(block.runs) || block.runs.length === 0 || block.runs.length > 100) {
-        throw new Error(`browser_docs_write blocks[${index}].runs must contain 1 to 100 runs`)
-      }
-      for (const [runIndex, run] of block.runs.entries()) {
-        const path = `browser_docs_write blocks[${index}].runs[${runIndex}]`
-        if (!isRecord(run)) throw new Error(`${path} must be an object`)
-        const runAllowed = new Set(['text', 'font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight'])
-        rejectUnknownArguments(path, run, runAllowed)
-        if (typeof run.text !== 'string' || run.text.trim().length === 0 || /[\r\n]/u.test(run.text)) {
-          throw new Error(`${path}.text must be one non-empty single-line string`)
+        errors.push(`browser_docs_write blocks[${index}].runs must contain 1 to 100 runs`)
+      } else {
+        for (const [runIndex, run] of block.runs.entries()) {
+          const path = `browser_docs_write blocks[${index}].runs[${runIndex}]`
+          if (!isRecord(run)) {
+            errors.push(`${path} must be an object`)
+            continue
+          }
+          const runAllowed = new Set(['text', 'font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight'])
+          collectUnknown(path, run, runAllowed)
+          if (typeof run.text !== 'string' || run.text.trim().length === 0 || /[\r\n]/u.test(run.text)) {
+            errors.push(`${path}.text must be one non-empty single-line string`)
+          } else {
+            totalChars += run.text.length
+          }
+          validateFormat(run, path, false)
         }
-        validateFormat(run, path, false)
-        totalChars += run.text.length
       }
     } else {
-      if (!['numbered', 'bulleted', 'checklist'].includes(block.list)) throw new Error(`browser_docs_write blocks[${index}].list must be numbered, bulleted, or checklist`)
-      if (block.paragraph_style !== undefined) throw new Error(`browser_docs_write blocks[${index}] list groups cannot set paragraph_style`)
+      if (!['numbered', 'bulleted', 'checklist'].includes(block.list)) errors.push(`browser_docs_write blocks[${index}].list must be numbered, bulleted, or checklist`)
+      if (block.paragraph_style !== undefined) errors.push(`browser_docs_write blocks[${index}] list groups cannot set paragraph_style`)
       if (!Array.isArray(block.items) || block.items.length === 0 || block.items.length > 100) {
-        throw new Error(`browser_docs_write blocks[${index}].items must contain 1 to 100 items`)
-      }
-      for (const [itemIndex, item] of block.items.entries()) {
-        const path = `browser_docs_write blocks[${index}].items[${itemIndex}]`
-        const structured = block.list === 'checklist' && isRecord(item)
-        if (structured && (Object.keys(item).some(key => !['text', 'checked'].includes(key)) || (item.checked !== undefined && typeof item.checked !== 'boolean'))) {
-          throw new Error(`${path} accepts only text and an optional boolean checked state`)
+        errors.push(`browser_docs_write blocks[${index}].items must contain 1 to 100 items`)
+      } else {
+        for (const [itemIndex, item] of block.items.entries()) {
+          const path = `browser_docs_write blocks[${index}].items[${itemIndex}]`
+          const structured = block.list === 'checklist' && isRecord(item)
+          if (structured && (Object.keys(item).some(key => !['text', 'checked'].includes(key)) || (item.checked !== undefined && typeof item.checked !== 'boolean'))) {
+            errors.push(`${path} accepts only text and an optional boolean checked state`)
+          }
+          const text = structured ? item.text : item
+          if (typeof text !== 'string' || text.trim().length === 0 || text.length > 1000 || /[\r\n]/u.test(text)) {
+            errors.push(`${path} must be one non-empty single-line string of at most 1000 characters${block.list === 'checklist' ? ' or a {text,checked} object' : ''}`)
+          } else {
+            totalChars += text.length
+          }
         }
-        const text = structured ? item.text : item
-        if (typeof text !== 'string' || text.trim().length === 0 || text.length > 1000 || /[\r\n]/u.test(text)) {
-          throw new Error(`${path} must be one non-empty single-line string of at most 1000 characters${block.list === 'checklist' ? ' or a {text,checked} object' : ''}`)
-        }
-        totalChars += text.length
+        totalChars += block.items.length - 1
       }
-      totalChars += block.items.length - 1
     }
   }
-  if (totalChars > 20_000) throw new Error('browser_docs_write blocks contain more than 20000 characters')
+  if (totalChars > 20_000) errors.push('browser_docs_write blocks contain more than 20000 characters')
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_docs_write', errors, example))
+  }
 }
 
 function escapeTableHtml(value) {

@@ -97,7 +97,8 @@ const WAIT_CONDITION_PROPERTIES = {
   text: { type: 'string', minLength: 1, description: 'Wait until this text appears in the rendered page.' },
   url: { type: 'string', minLength: 1, description: 'Wait until the tab URL contains this string.' },
   idle: { type: 'boolean', description: 'Wait until the page is quiet (no recent DOM mutations or network activity).' },
-  ms: { type: 'integer', minimum: 0, maximum: 30000, description: 'Wait a fixed number of milliseconds.' },
+  ms: { type: 'integer', minimum: 0, maximum: 30000, description: 'Wait a fixed number of milliseconds. Values above 5000 require reason.' },
+  reason: { type: 'string', minLength: 1, maxLength: 200, description: 'Required when ms exceeds 5000: why a fixed delay is genuinely needed (e.g. countdown timer, animation, rate-limit).' },
   timeout_ms: { type: 'integer', minimum: 1000, maximum: 30000, description: 'Overall timeout for the wait. Default 10000; an explicit value must be at least ms.' },
 }
 const WAIT_CONDITION_SCHEMA = { type: 'object', additionalProperties: false, properties: WAIT_CONDITION_PROPERTIES }
@@ -647,6 +648,12 @@ function summarizeResult(value) {
     } : undefined,
     captureMs: result.captureMs,
     encodeMs: result.encodeMs,
+    docs: isRecord(result.docs) ? {
+      action: result.docs.action,
+      tableAction: result.docs.tableAction,
+      status: result.docs.status,
+      ...(isRecord(result.docs.stageTimings) ? { stageTimings: result.docs.stageTimings } : {}),
+    } : undefined,
   }
 }
 
@@ -1848,10 +1855,13 @@ function docsSelectTextContent(result) {
   return { content: [{ type: 'text', text: lines.join('\n') }] }
 }
 
-function docsTableContent(result) {
+function docsTableContent(result, options = {}) {
   const docs = isRecord(result?.docs) ? result.docs : {}
   const action = docs.tableAction ?? '?'
   const lines = [`docs.table.${action}: ${docs.status ?? 'unknown'} · verifiedBy=${docs.verifiedBy ?? '?'}`]
+  if (Array.isArray(options.warnings)) {
+    for (const warning of options.warnings) lines.push(`note: ${warning}`)
+  }
   if (action === 'write') lines.push(`cells: ${docs.verifiedCount ?? 0}/${docs.editCount ?? 0} verified · ${docs.appliedCount ?? 0} applied · ${docs.alreadyAppliedCount ?? 0} already correct`)
   if (['insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table'].includes(action)) lines.push(`operations: ${docs.completedCount ?? 0}/${docs.operationCount ?? 0} verified`)
   if (action === 'create') lines.push(`cells: ${docs.verifiedCount ?? 0}/${docs.cellCount ?? 0} verified · table ${docs.tableIndex ?? '?'}`)
@@ -1872,6 +1882,9 @@ function docsTableContent(result) {
     }
   }
   if (action === 'read' && tables.length === 0) lines.push('No tables found in the document.')
+  if (typeof options.batchHint === 'string' && options.batchHint.length > 0) {
+    lines.push(`hint: ${options.batchHint}`)
+  }
   if (resultView(result) === 'none' && docs.status === 'completed' && docs.verifiedBy === 'export') {
     lines.push('view: skipped — table structure and content verified by document export.')
     return { content: [{ type: 'text', text: lines.join('\n') }] }
@@ -2397,7 +2410,7 @@ const NO_OP_VIEW_TOOLS = new Set(['browser_switch_tab', 'browser_screenshot', 'b
  * @param {ImageDedupe} [imageDedupe]
  * @param {ReturnType<typeof createDownloadsFolder>} downloadsFolder
  */
-function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined) {
+function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map()) {
   const names = []
   let virtualClipboardIsImage = false
   /**
@@ -2489,6 +2502,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           // so when the model repeats it, instead of the same text a second time.
           if (error instanceof Error && bridge.commandsSent === sentBefore && typeof error.code !== 'string') {
             const message = error.message
+            bridge.logEvent(
+              'tool.validation_error',
+              { tool: definition.name, callId: exec?.callId, message: message.slice(0, 400) },
+              'info',
+              typeof exec?.callId === 'string' ? { callId: exec.callId } : {},
+            )
             if (bridge.lastRejection?.tool === definition.name && bridge.lastRejection.message === message) {
               error.message = `${message} This exact call was just rejected for the same reason: change the arguments instead of sending it again.`
             }
@@ -3910,7 +3929,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
-    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in one call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes, or use a dedicated format call with only cell_background edits for native cell shading; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
+    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in one call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3955,7 +3974,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         },
         edits: {
           type: 'array', minItems: 1, maxItems: 100,
-          description: 'For write: {row,column,value}. For text format: optional row/column (omit both for the whole table) plus at least one text-formatting attribute. For native shading, use a dedicated cell_background-only call and one edit per region: {row:1,cell_background:"#d9d9d9"} shades the header; omit row/column for the whole table. Never repeat overlapping regions.',
+          description: 'For write: {row,column,value}. For format: optional row/column (omit both for the whole table) plus text attributes and/or cell_background (e.g. {row:1,bold:true,cell_background:"#d9d9d9"} or {row:1,cell_background:"#d9d9d9"}). Never repeat overlapping regions.',
           items: {
             type: 'object', additionalProperties: false,
             properties: {
@@ -3968,7 +3987,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
               bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
               color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
               highlight: { type: 'string', description: 'Six-digit hex highlight or none.' },
-              cell_background: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Table-format-only native cell background; requires a dedicated format call without text attributes.' },
+              cell_background: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Table-format-only native cell background; may be combined with text formatting in the same format call.' },
             },
           },
         },
@@ -3979,7 +3998,27 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       },
     },
     async call(args, exec) {
-      const forward = normalizeDocsTableArgs(args)
+      const warnings = []
+      const forward = normalizeDocsTableArgs(args, warnings)
+      const sessionKey = exec?.agent?.session?.id === undefined || exec?.agent?.session?.id === null ? 'default' : String(exec.agent.session.id)
+      const trackSingleChain = res => {
+        if ((forward.tableAction !== 'write' && forward.tableAction !== 'format') || forward.edits.length !== 1) {
+          singleTableEditBySession.delete(sessionKey)
+          return undefined
+        }
+        const tableId = Number.isSafeInteger(res?.docs?.tableIndex) ? res.docs.tableIndex : (forward.table ?? 1)
+        const tableKey = `${forward.tableAction}:${tableId}`
+        const prev = singleTableEditBySession.get(sessionKey)
+        const count = prev && prev.tableKey === tableKey ? prev.count + 1 : 1
+        singleTableEditBySession.set(sessionKey, { tableKey, count })
+        if (singleTableEditBySession.size > 50) {
+          const oldest = singleTableEditBySession.keys().next().value
+          if (oldest !== undefined) singleTableEditBySession.delete(oldest)
+        }
+        return count >= 3
+          ? 'browser_docs_table batches up to 50 format edits (including mixed text + cell_background) or 100 write edits in one call — combine remaining cells.'
+          : undefined
+      }
       const timeoutMs = args.action === 'read' ? 60_000 : args.action === 'create' ? 120_000 : 660_000
       const canOsStage = args.action === 'create' && osClipboard?.isAvailable?.() === true && typeof osClipboard.stageHtml === 'function'
       const buildTableHtml = req => buildDocsTableCreateHtml(req)
@@ -4034,12 +4073,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         if (!isUnfocusedPreserveError) throw error
         const content = buildTableHtml(forward)
         result = await stageAndCreateViaOsClipboard(content.html, content.text)
-        return docsTableContent(result)
+        return docsTableContent(result, { warnings, batchHint: trackSingleChain(result) })
       }
       if (result?.osTableStageNeeded === true && typeof result.tableHtml === 'string' && canOsStage) {
         result = await stageAndCreateViaOsClipboard(result.tableHtml, typeof result.tableText === 'string' ? result.tableText : '')
       }
-      return docsTableContent(result)
+      return docsTableContent(result, { warnings, batchHint: trackSingleChain(result) })
     },
   }))
 
@@ -4192,13 +4231,13 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_wait_for',
     rawName: 'browser_wait_for',
-    description: 'Wait for the page to reach a condition instead of taking repeated screenshots: text appears, the URL changes, the page goes idle, or a fixed time passes. Give at least one condition; timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. Optional view is forwarded when supplied; the executor default remains a full fresh view.',
+    description: 'Wait for the page to reach a condition instead of taking repeated screenshots: text appears, the URL changes, the page goes idle, or a fixed time passes. Give at least one condition; fixed ms waits longer than 5000ms require reason. timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. Optional view is forwarded when supplied; the executor defaults to compact (or full after navigation or on canvas editors).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         ...WAIT_CONDITION_PROPERTIES,
-        view: { type: 'string', enum: VIEW_MODES, description: 'Optional result view. Omit for the executor default full view; compact/none return text only.' },
+        view: { type: 'string', enum: VIEW_MODES, description: 'Optional result view. Omit for compact (full after navigation or on canvas editors); none returns text only.' },
       },
     },
     async call(args, exec) {
@@ -4462,11 +4501,22 @@ export function apply(ctx, config = {}) {
     bridge.start()
     const helpRuntime = createHelpRuntime({ bridge })
     const osClipboard = config.osClipboard ?? createOsClipboard()
-    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime)
-    /** @type {Map<number, number>} consecutive no-progress tool results per turn */
+    const singleTableEditBySession = new Map()
+    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession)
+    /** @type {Map<string, number>} consecutive no-progress tool results per session:turn */
     const noProgressByTurn = new Map()
-    const resolveTurnEffort = (agent, turn) => {
-      const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
+    /** @type {Map<string, any>} live agent handle by session id for pre-step model selection */
+    const agentBySession = new Map()
+    const rememberSessionAgent = (sessionId, agent) => {
+      if (sessionId === undefined || agent === undefined || agent === null) return
+      agentBySession.set(sessionId, agent)
+      if (agentBySession.size > 50) {
+        const oldest = agentBySession.keys().next().value
+        if (oldest !== undefined) agentBySession.delete(oldest)
+      }
+    }
+    const resolveTurnEffort = (agent, turn, explicitSessionId = undefined) => {
+      const sessionId = explicitSessionId ?? (agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id))
       if (!Number.isSafeInteger(turn) || sessionId === undefined) return undefined
       const key = `${sessionId}:${turn}`
       let effort = effortByTurn.get(key)
@@ -4490,6 +4540,30 @@ export function apply(ctx, config = {}) {
       }
       return effort
     }
+    const maybeEscalateTurnEffort = (sessionId, turn, agent) => {
+      if (!Number.isSafeInteger(turn) || sessionId === undefined) return undefined
+      const key = `${sessionId}:${turn}`
+      let effort = effortByTurn.get(key) ?? resolveTurnEffort(agent, turn, sessionId)
+      if (reasoningPolicy === 'auto' && (effort === 'off' || effort === 'minimal')) {
+        // The turn started with reasoning off or minimal for direct browser
+        // work, but the page keeps refusing to move. Switch to `low` for
+        // the rest of the turn: the effort cache makes this fire once, and
+        // a manual operator policy is never overridden.
+        const noProgress = noProgressByTurn.get(key) ?? 0
+        if (shouldEscalate(noProgress)) {
+          const from = effort
+          effort = escalateEffort(effort)
+          effortByTurn.set(key, effort)
+          const current = agent?.model?.current?.()
+          if (current !== undefined) {
+            try { agent.model.select({ ...current, reasoningEffort: effort }) } catch {}
+          }
+          bridge.logEvent('reasoning.escalated', { turn, from, to: effort, noProgress }, 'info')
+          bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification: 'escalated', effort })
+        }
+      }
+      return effort
+    }
     // Transient live model activity: reasoning/thinking deltas, visible text,
     // partial tool calls, usage, and finish reasons. The durable session events
     // still drive the committed transcript.
@@ -4499,18 +4573,28 @@ export function apply(ctx, config = {}) {
       try {
         planRuntime.claim(agent, turn)
         confirmRuntime.claim(agent, turn)
+        const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
+        rememberSessionAgent(sessionId, agent)
         if (!isRecord(message)) return
         // An internal continuation or retry notice stays inside the current
         // turn: it must not reset the repeat guard, the executor circuit, or
         // the no-progress count, and it is not the turn's user prompt.
         if (isInternalNotice(message.source)) return
         watchSteerRuntime.claim(agent, turn)
+        singleTableEditBySession.delete(sessionId ?? 'default')
         if (Number.isSafeInteger(turn)) {
           const messageId = typeof message.id === 'string' ? message.id : undefined
           guard.setTurn(messageId ? `message:${messageId}` : `turn:${turn}`)
           bridge.resetExecutorCircuit()
           bridge.lastRejection = undefined
-          noProgressByTurn.delete(turn)
+          if (sessionId !== undefined) {
+            noProgressByTurn.delete(`${sessionId}:${turn}`)
+          } else {
+            const suffix = `:${turn}`
+            for (const key of noProgressByTurn.keys()) {
+              if (key.endsWith(suffix)) noProgressByTurn.delete(key)
+            }
+          }
         }
         const blocks = Array.isArray(message.content) ? message.content : []
         const text = blocks
@@ -4519,15 +4603,14 @@ export function apply(ctx, config = {}) {
           .join('\n')
         if (text.trim().length === 0) return
         claimedPrompt = { turn, text }
-        const sessionId = agent?.session?.id
-        if (sessionId !== undefined && sessionId !== null) {
-          docsBlockBySession.set(String(sessionId), text.includes('<docs_mode>'))
+        if (sessionId !== undefined) {
+          docsBlockBySession.set(sessionId, text.includes('<docs_mode>'))
           if (docsBlockBySession.size > 50) docsBlockBySession.delete(docsBlockBySession.keys().next().value)
         }
-        if (reasoningPolicy === 'auto') {
-          const effort = resolveTurnEffort(agent, turn)
-          const current = agent?.model?.current?.()
-          if (effort !== undefined && current !== undefined) {
+        const effort = resolveTurnEffort(agent, turn)
+        const current = agent?.model?.current?.()
+        if (effort !== undefined && current !== undefined) {
+          if (reasoningPolicy === 'auto' || (current.reasoningEffort !== undefined && current.reasoningEffort !== effort)) {
             // DSH fixes the route during step preparation, before agent/request.
             agent.model.select({ ...current, reasoningEffort: effort })
           }
@@ -4681,15 +4764,18 @@ export function apply(ctx, config = {}) {
           const data = isRecord(event.data) ? event.data : {}
           docsFinalCheck.observeToolResult(session?.id, data)
           planRuntime.observeToolResult(session, data)
+          const sessionId = session?.id === undefined || session?.id === null ? undefined : String(session.id)
           const turn = Number.isSafeInteger(data.turn) ? data.turn : undefined
-          if (turn !== undefined) {
+          if (turn !== undefined && sessionId !== undefined) {
+            const key = `${sessionId}:${turn}`
             // Consecutive results without visible progress count toward
             // escalation; any other tool result resets the run to zero.
-            noProgressByTurn.set(turn, toolResultNoProgress(data) ? (noProgressByTurn.get(turn) ?? 0) + 1 : 0)
+            noProgressByTurn.set(key, toolResultNoProgress(data) ? (noProgressByTurn.get(key) ?? 0) + 1 : 0)
             if (noProgressByTurn.size > 200) {
               const oldest = noProgressByTurn.keys().next().value
               if (oldest !== undefined) noProgressByTurn.delete(oldest)
             }
+            maybeEscalateTurnEffort(sessionId, turn, agentBySession.get(sessionId))
           }
           scheduleImagePrune(session, 'mid')
           return
@@ -4852,45 +4938,135 @@ export function apply(ctx, config = {}) {
       }
     })
 
+    /** @type {Map<number, {at: number, step: unknown, effort?: string}>} */
+    const lastRequestPreparedByTurn = new Map()
+    /** @type {Map<string, Record<string, any>>} */
+    const attemptTimings = new Map()
+    let lastAttemptId = ''
+
     // Reasoning policy: classify the turn once and hold that effort for every
     // step of the turn. Only routes that declare reasoning efforts participate.
-    ctx.on('agent/request', async ({ agent, turn }, next) => {
+    ctx.on('agent/request', async ({ agent, turn, step }, next) => {
       planRuntime.claim(agent, turn)
       confirmRuntime.claim(agent, turn)
       const config = await next()
+      let resolved = config
       try {
         // Session identity prevents separate chats from sharing turn-1 fingerprints.
-        const sessionId = agent?.session?.id === undefined ? undefined : String(agent.session.id)
+        const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
+        rememberSessionAgent(sessionId, agent)
         if (Number.isSafeInteger(turn)) guard.setTurn(`${sessionId ?? 'unknown'}:${turn}`)
-        if (!config.reasoningEffort || sessionId === undefined) return config
-        const key = `${sessionId}:${turn}`
-        let effort = resolveTurnEffort(agent, turn)
-        if (reasoningPolicy === 'auto' && (effort === 'off' || effort === 'minimal')) {
-          // The turn started with reasoning off or minimal for direct browser
-          // work, but the page keeps refusing to move. Switch to `low` for
-          // the rest of the turn: the effort cache makes this fire once, and
-          // a manual operator policy is never overridden.
-          const noProgress = Number.isSafeInteger(turn) ? noProgressByTurn.get(turn) ?? 0 : 0
-          if (shouldEscalate(noProgress)) {
-            const from = effort
-            effort = escalateEffort(effort)
-            effortByTurn.set(key, effort)
-            const current = agent?.model?.current?.()
-            if (current !== undefined) {
-              try { agent.model.select({ ...current, reasoningEffort: effort }) } catch {}
+        if (config.reasoningEffort && sessionId !== undefined) {
+          const effort = maybeEscalateTurnEffort(sessionId, turn, agent)
+          if (effort !== undefined && effort !== config.reasoningEffort) {
+            // DSH's prepareRequest throws if agent/request proposes a different
+            // reasoningEffort after preStep fixed selection. Queue any mismatch via
+            // model.select() for the next step rather than crashing this step.
+            if (typeof agent?.model?.current === 'function' && typeof agent?.model?.select === 'function') {
+              const current = agent.model.current()
+              if (current !== undefined && current.reasoningEffort !== effort) {
+                try { agent.model.select({ ...current, reasoningEffort: effort }) } catch {}
+              }
+            } else {
+              resolved = { ...config, reasoningEffort: effort }
             }
-            bridge.logEvent('reasoning.escalated', { turn, from, to: effort, noProgress }, 'info')
-            bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification: 'escalated', effort })
           }
         }
-        if (effort === config.reasoningEffort) return config
-        return { ...config, reasoningEffort: effort }
       } catch {
-        return config
+        resolved = config
       }
+      if (Number.isSafeInteger(turn)) {
+        lastRequestPreparedByTurn.set(turn, {
+          at: performance.now(),
+          step,
+          effort: typeof resolved?.reasoningEffort === 'string' ? resolved.reasoningEffort : undefined,
+        })
+        if (lastRequestPreparedByTurn.size > 50) {
+          const oldest = lastRequestPreparedByTurn.keys().next().value
+          if (oldest !== undefined) lastRequestPreparedByTurn.delete(oldest)
+        }
+      }
+      return resolved
     })
 
     ctx.on('agent/assistant-stream', ({ frame }) => {
+      try {
+        if (isRecord(frame)) {
+          const explicitAttemptId = frame.attemptId === undefined || frame.attemptId === null ? '' : String(frame.attemptId)
+          const attemptId = explicitAttemptId || lastAttemptId
+          const now = performance.now()
+          if (frame.type === 'start') {
+            const key = explicitAttemptId || '__default__'
+            lastAttemptId = key
+            const prep = Number.isSafeInteger(frame.turn) ? lastRequestPreparedByTurn.get(frame.turn) : undefined
+            const matchedPrep = prep && (prep.step === undefined || prep.step === frame.step) ? prep : undefined
+            attemptTimings.set(key, {
+              turn: frame.turn,
+              step: frame.step,
+              attemptId: explicitAttemptId || key,
+              effort: matchedPrep?.effort,
+              requestPreparedAt: matchedPrep?.at,
+              startedAt: now,
+              firstChunkAt: null,
+              firstTokenAt: null,
+              reasoningStartAt: null,
+              reasoningEndAt: null,
+              reasoningChars: 0,
+              textChars: 0,
+              toolArgChars: 0,
+            })
+            if (attemptTimings.size > 50) {
+              const oldest = attemptTimings.keys().next().value
+              if (oldest !== undefined) attemptTimings.delete(oldest)
+            }
+          } else if (frame.type === 'chunk' && attemptId && isRecord(frame.chunk)) {
+            const state = attemptTimings.get(attemptId)
+            if (state !== undefined) {
+              if (state.firstChunkAt === null) state.firstChunkAt = now
+              const chunk = frame.chunk
+              if (chunk.type === 'reasoning-delta' || chunk.type === 'text-delta' || chunk.type === 'tool-call-delta') {
+                if (state.firstTokenAt === null) state.firstTokenAt = now
+              }
+              if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+                if (state.reasoningStartAt === null) state.reasoningStartAt = now
+                state.reasoningEndAt = now
+                state.reasoningChars += chunk.text.length
+              } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+                state.textChars += chunk.text.length
+              } else if (chunk.type === 'tool-call-delta' && typeof chunk.argumentsDelta === 'string') {
+                state.toolArgChars += chunk.argumentsDelta.length
+              }
+            }
+          } else if (frame.type === 'end' && attemptId) {
+            const state = attemptTimings.get(attemptId)
+            if (state !== undefined) {
+              attemptTimings.delete(attemptId)
+              if (attemptId === lastAttemptId) lastAttemptId = ''
+              const base = state.requestPreparedAt ?? state.startedAt
+              const payload = {
+                turn: state.turn,
+                step: state.step,
+                attemptId: state.attemptId,
+                ...(state.effort !== undefined ? { effort: state.effort } : {}),
+                ...(state.requestPreparedAt !== undefined ? { requestToStartMs: Math.max(0, Math.round(state.startedAt - state.requestPreparedAt)) } : {}),
+                ...(state.firstChunkAt !== null ? { firstChunkMs: Math.max(0, Math.round(state.firstChunkAt - state.startedAt)) } : {}),
+                ...(state.firstTokenAt !== null ? { ttftMs: Math.max(0, Math.round(state.firstTokenAt - base)) } : {}),
+                totalMs: Math.max(0, Math.round(now - base)),
+                reasoningChars: state.reasoningChars,
+                ...(state.reasoningStartAt !== null && state.reasoningEndAt !== null
+                  ? { reasoningMs: Math.max(0, Math.round(state.reasoningEndAt - state.reasoningStartAt)) }
+                  : {}),
+                textChars: state.textChars,
+                toolArgChars: state.toolArgChars,
+                ...(isRecord(frame.outcome) && typeof frame.outcome.kind === 'string' ? { outcome: frame.outcome.kind } : {}),
+              }
+              bridge.logEvent('model.step.timings', payload, 'info')
+            }
+          }
+        }
+      } catch {
+        // Step telemetry must never interfere with streaming.
+      }
       const activity = activityFromFrame(frame)
       if (activity !== undefined) bridge.activity(activity)
     })

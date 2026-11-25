@@ -1009,3 +1009,36 @@ test('Docs write gates initial verify settle on live saveStatus and degrades cle
   assert.equal(unavailable.exports.length, 2)
   assert.equal(unavailable.io.now() - startUnavail, 350)
 })
+
+test('Docs write tolerates slow saveStatus plus delayed write-position convergence within 6500ms', async () => {
+  let savePolls = 0
+  const slow = fakeWrite({
+    stalePositionReads: 2,
+    saveStatus: () => {
+      savePolls += 1
+      // ~2.25s saving indicator (15 * 150ms), previously leaving <1.5s before 4000ms expiry.
+      if (savePolls <= 15) return { ok: true, available: true, label: 'Document status: Saving...', saving: true, saved: false }
+      return { ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }
+    },
+  })
+  const result = await runWrite(slow, [{ text: 'Landed after slow Drive sync' }])
+  assert.equal(result.docs.status, 'completed')
+  assert.equal(result.docs.verifiedCount, 1)
+  assert.ok(savePolls >= 16)
+})
+
+test('Docs write skips post-save settle sleep when saveStatus already reads saved on first probe', async () => {
+  let savePolls = 0
+  const alreadySaved = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => {
+      savePolls += 1
+      return { ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }
+    },
+  })
+  const startMs = alreadySaved.io.now()
+  const res = await runWrite(alreadySaved, [{ text: 'Already saved' }])
+  assert.equal(res.docs.status, 'completed')
+  assert.equal(savePolls, 1)
+  assert.equal(alreadySaved.io.now() - startMs, 250)
+})

@@ -506,6 +506,8 @@ test('Docs table arguments validate every action before browser access', () => {
   assert.deepEqual(parseDocsTableArgs({ action: 'delete_columns', columns: [3, 1] }), { action: 'delete_columns', table: undefined, columns: [3, 1] })
   assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, bold: true, highlight: '#FFFF00' }] }), { action: 'format', table: undefined, edits: [{ row: 1, bold: true, highlight: '#ffff00' }] })
   assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }] }), { action: 'format', table: undefined, edits: [{ row: 1, cell_background: '#cccccc' }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }), { action: 'format', table: undefined, edits: [{ row: 1, bold: true, cell_background: '#cccccc' }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }), { action: 'format', table: undefined, edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }] })
   const invalid = [
     {}, { action: 'unknown' }, { action: 'create', rows: 0, columns: 2 },
     { action: 'create', rows: 2, columns: 2, values: [['only one']] },
@@ -513,8 +515,6 @@ test('Docs table arguments validate every action before browser access', () => {
     { action: 'write', edits: [{ row: 1, column: 1, value: 'x' }, { row: 1, column: 1, value: 'y' }], surprise: true },
     { action: 'format', edits: [{ row: 1 }] },
     { action: 'format', edits: [{ row: 1, cell_background: '#fff' }] },
-    { action: 'format', edits: [{ row: 1, bold: true, cell_background: '#cccccc' }] },
-    { action: 'format', edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }] },
     { action: 'insert_rows', position: 'middle' },
     { action: 'delete_rows', rows: [1, 1] },
     { action: 'delete_columns', columns: [] },
@@ -1567,4 +1567,48 @@ test('Docs table format and cell_background allow up to 200 expanded cells while
   assert.throws(() => docsTableFormatEdits(over200, selectDocsTable(over200), [{ font_size: 8 }]), e => e.code === 'DOCS_TABLE_BAD_EDITS')
   assert.throws(() => docsTableCellBackgroundEdits(over200, selectDocsTable(over200), [{ cell_background: '#d9d9d9' }]), e => e.code === 'DOCS_TABLE_BAD_EDITS')
   assert.throws(() => validateDocsFormatEdits(Array.from({ length: 51 }, () => ({ text: 'x', bold: true }))), e => e.code === 'DOCS_FORMAT_INVALID_EDITS')
+})
+
+test('Docs table format supports mixed text attributes and cell_background in one call and fails closed before mutating on invalid background plans', async () => {
+  // 1) Single edit carrying both bold and cell_background applies and verifies both.
+  const single = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
+  const singleRes = await docsTable({}, {
+    action: 'format',
+    edits: [{ row: 1, bold: true, cell_background: '#D9D9D9' }],
+  }, single.io)
+  assert.equal(singleRes.docs.status, 'completed', JSON.stringify(singleRes.docs))
+  assert.equal(singleRes.docs.verifiedCount, 4)
+  assert.equal(singleRes.docs.editCount, 4)
+  const singleTable = selectDocsTable(single.state.blocks)
+  assert.ok(singleTable.rows[0].every(c => c.paragraphs[0].runs.every(r => r.bold === true)))
+  assert.deepEqual(singleTable.rows.map(r => r.map(c => c.background)), [['#d9d9d9', '#d9d9d9'], ['none', 'none']])
+
+  // 2) Mixed edits[] array applies shading and text formatting together.
+  const multi = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
+  const multiRes = await docsTable({}, {
+    action: 'format',
+    edits: [{ row: 1, cell_background: '#D9D9D9' }, { row: 2, bold: true }],
+  }, multi.io)
+  assert.equal(multiRes.docs.status, 'completed', JSON.stringify(multiRes.docs))
+  assert.equal(multiRes.docs.verifiedCount, 4)
+  const multiTable = selectDocsTable(multi.state.blocks)
+  assert.ok(multiTable.rows[1].every(c => c.paragraphs[0].runs.every(r => r.bold === true)))
+  assert.ok(multiTable.rows[0].every(c => c.paragraphs[0].runs.every(r => r.bold === false)))
+  assert.deepEqual(multiTable.rows.map(r => r.map(c => c.background)), [['#d9d9d9', '#d9d9d9'], ['none', 'none']])
+
+  // 3) Fail-closed pre-validation: overlapping cell_background aborts BEFORE any text mutation.
+  const bad = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
+  await assert.rejects(
+    () => docsTable({}, {
+      action: 'format',
+      edits: [
+        { row: 1, bold: true, cell_background: '#D9D9D9' },
+        { row: 1, column: 1, cell_background: '#CCCCCC' },
+      ],
+    }, bad.io),
+    error => error.code === 'DOCS_TABLE_DUPLICATE_TARGET',
+  )
+  const badTable = selectDocsTable(bad.state.blocks)
+  assert.ok(badTable.rows[0].every(c => c.paragraphs[0].runs.every(r => r.bold === false)), 'no text mutation ran before overlap rejection')
+  assert.deepEqual(badTable.rows.map(r => r.map(c => c.background)), [['none', 'none'], ['none', 'none']])
 })
