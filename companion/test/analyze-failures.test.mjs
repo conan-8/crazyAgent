@@ -819,3 +819,112 @@ test('readTurnMetrics counts dead steps, retries and the dead-turn verdict per t
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('M5: analyzeLogs, formatReport, and readTurnMetrics aggregate captureMs, encodeMs, toolMs, nonToolMs, and firstEventMs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'crazyagent-latency-'))
+  try {
+    const lines = [
+      { type: 'turn.start', turnId: 't-fast', data: {} },
+      call('t-fast', 'c1', 'browser_screenshot'),
+      // Duplicate resultRef + duplicate commandId must be ignored so capture/encode aren't double-counted.
+      { type: 'browser.result', turnId: 't-fast', data: { commandId: 'cmd-1', result: { captureMs: 40, encodeMs: 25 } } },
+      { type: 'browser.result', turnId: 't-fast', data: { commandId: 'cmd-1', result: { captureMs: 999, encodeMs: 999 } } },
+      { type: 'browser.result', turnId: 't-fast', data: { commandId: 'cmd-2', resultRef: 'cmd-1' } },
+      result('t-fast', 'c1', true, { durationMs: 120 }),
+      call('t-fast', 'c2', 'browser_click'),
+      { type: 'browser.result', turnId: 't-fast', data: { commandId: 'cmd-3', result: { captureMs: 60, encodeMs: 35 } } },
+      result('t-fast', 'c2', true, { durationMs: 180 }),
+      turnEnd('t-fast', { ok: true, label: 'done', timings: { totalMs: 1_000, firstEventMs: 420, toolCalls: 2, failedCalls: 0 } }),
+    ]
+    writeRun(root, 'run-2026-11-25T10-00-00-000Z-fast', lines)
+    const eventsPath = join(root, 'run-2026-11-25T10-00-00-000Z-fast', 'events.jsonl')
+
+    const report = await analyzeLogs({ logsDir: root })
+    assert.equal(report.latency.captureMs.count, 2)
+    assert.equal(report.latency.captureMs.sum, 100)
+    assert.equal(report.latency.encodeMs.count, 2)
+    assert.equal(report.latency.encodeMs.sum, 60)
+    assert.equal(report.latency.toolDurationMs.count, 2)
+    assert.equal(report.latency.toolDurationMs.sum, 300)
+    assert.equal(report.latency.turnToolMs.p50, 300)
+    assert.equal(report.latency.turnNonToolMs.p50, 700)
+    assert.equal(report.latency.firstEventMs.p50, 420)
+
+    const formatted = formatReport(report)
+    assert.match(formatted, /== Latency breakdown ==/)
+    assert.match(formatted, /encodeMs:/)
+
+    const turn = readTurnMetrics(eventsPath, 't-fast')
+    assert.equal(turn.toolMs, 300)
+    assert.equal(turn.captureMs, 100)
+    assert.equal(turn.encodeMs, 60)
+    assert.equal(turn.captureCount, 2)
+    assert.equal(turn.encodeCount, 2)
+    assert.equal(turn.firstEventMs, 420)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('blind-spot telemetry: analyzeLogs, formatReport, and readTurnMetrics aggregate stepTtftMs, stepReasoningChars, sleepMs, and validationFailures', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'crazyagent-blindspot-'))
+  try {
+    const lines = [
+      { type: 'turn.start', turnId: 't-tele', data: {} },
+      { type: 'model.step.timings', turnId: 't-tele', data: { turn: 1, step: 1, ttftMs: 1200, reasoningChars: 20 } },
+      { type: 'model.step.timings', turnId: 't-tele', data: { turn: 1, step: 2, ttftMs: 1600, reasoningChars: 5000 } },
+      {
+        type: 'notification',
+        turnId: 't-tele',
+        data: { params: { event: { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'a'.repeat(120) }] } } } } },
+      },
+      {
+        type: 'notification',
+        turnId: 't-tele',
+        data: { params: { event: { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'b'.repeat(4500) }] } } } } },
+      },
+      // Explicit validation error event
+      { type: 'tool.call', turnId: 't-tele', data: { callId: 'c-val-1', name: 'browser_docs_table', args: { action: 'create' } } },
+      { type: 'tool.validation_error', turnId: 't-tele', callId: 'c-val-1', data: { tool: 'browser_docs_table', callId: 'c-val-1', message: 'missing rows' } },
+      result('t-tele', 'c-val-1', false, { durationMs: 2 }),
+      // Legacy pre-bridge failure without tool.validation_error (inferred)
+      { type: 'tool.call', turnId: 't-tele', data: { callId: 'c-val-2', name: 'browser_docs_write', args: { blocks: [] } } },
+      result('t-tele', 'c-val-2', false, { durationMs: 1 }),
+      // Bridge failure must NOT be counted as validation failure
+      { type: 'tool.call', turnId: 't-tele', data: { callId: 'c-bridge', name: 'browser_click', args: { label: 9 } } },
+      { type: 'browser.command.send', turnId: 't-tele', data: { callId: 'c-bridge', op: 'click' } },
+      bridgeError('t-tele', 'c-bridge', 'click', 'UNKNOWN_LABEL'),
+      result('t-tele', 'c-bridge', false, { durationMs: 40 }),
+      // wait_for sleep call
+      { type: 'tool.call', turnId: 't-tele', data: { callId: 'c-sleep', name: 'browser_wait_for', args: { ms: 15000 } } },
+      { type: 'browser.command.send', turnId: 't-tele', data: { callId: 'c-sleep', op: 'wait_for' } },
+      result('t-tele', 'c-sleep', true, { durationMs: 15050 }),
+      turnEnd('t-tele', { ok: true, label: 'done', timings: { totalMs: 20000, firstEventMs: 1200, toolCalls: 4, failedCalls: 3 } }),
+    ]
+    writeRun(root, 'run-2026-11-25T11-00-00-000Z-tele', lines)
+    const eventsPath = join(root, 'run-2026-11-25T11-00-00-000Z-tele', 'events.jsonl')
+
+    const report = await analyzeLogs({ logsDir: root })
+    assert.equal(report.totals.validationFailures, 2)
+    assert.equal(report.latency.stepTtftMs.count, 2)
+    assert.equal(report.latency.stepTtftMs.p50, 1200)
+    assert.equal(report.latency.stepReasoningChars.count, 2)
+    assert.equal(report.latency.stepReasoningChars.p90, 4500)
+    assert.equal(report.latency.sleepMs.sum, 15050)
+
+    const formatted = formatReport(report)
+    assert.match(formatted, /step TTFT:/)
+    assert.match(formatted, /step reasoning:/)
+    assert.match(formatted, /wait_for sleep:/)
+    assert.match(formatted, /validation fails:\s+2/)
+
+    const turn = readTurnMetrics(eventsPath, 't-tele')
+    assert.equal(turn.validationFailures, 2)
+    assert.equal(turn.sleepMs, 15050)
+    assert.equal(turn.reasoningChars, 4620)
+    assert.equal(turn.reasoningP90Chars, 4500)
+    assert.equal(turn.stepTtftP50Ms, 1200)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

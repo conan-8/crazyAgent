@@ -213,6 +213,7 @@ function createBucket() {
     stoppedFailedCalls: [],
     toolCalls: 0,
     failedToolCalls: 0,
+    validationFailures: 0,
     tools: new Map(),
     messages: new Map(),
     codes: new Map(),
@@ -268,6 +269,17 @@ function createBucket() {
       deadTurnsWithoutEvents: 0, // dead turns with no retry event: detection miss
       malformedNoCallTurns: 0, // runtime-rejected reply, 0 calls, not a dead-turn string
     },
+    latency: {
+      captureMs: [],
+      encodeMs: [],
+      toolDurationMs: [],
+      turnToolMs: [],
+      turnNonToolMs: [],
+      firstEventMs: [],
+      stepTtftMs: [],
+      stepReasoningChars: [],
+      sleepMs: [],
+    },
     malformedLines: 0,
     missingEventFiles: 0,
   }
@@ -280,6 +292,14 @@ function createRunAggregate() {
     failedCallIds: new Set(),
     deadEventTurns: new Set(), // turnIds with a model.leaked_tool_call/turn.retry
     deadEndedTurns: 0,
+    toolMsByTurn: new Map(),
+    seenCaptureCommands: new Set(),
+    validationErrorCallIds: new Set(),
+    bridgeCallIds: new Set(),
+    waitSleepArgs: new Map(),
+    failedBrowserCalls: [],
+    stepReasoningMessagesByTurn: new Map(),
+    stepReasoningTimingsByTurn: new Map(),
   }
 }
 
@@ -313,31 +333,101 @@ async function scanRun(runDir, runName) {
           const name = typeof data.name === 'string' && data.name.length > 0 ? data.name : '(unknown)'
           addCount(agg.tools, name, 'calls')
           const callId = data.callId ?? event.callId
-          if (typeof callId === 'string') toolNamesByCall.set(callId, name)
+          if (typeof callId === 'string') {
+            toolNamesByCall.set(callId, name)
+            if (name === 'browser_wait_for' && Number(data.args?.ms) > 0) {
+              agg.waitSleepArgs.set(callId, Number(data.args.ms))
+            }
+          }
+          break
+        }
+        case 'tool.validation_error': {
+          const callId = event.callId ?? data.callId
+          if (typeof callId === 'string') agg.validationErrorCallIds.add(callId)
+          break
+        }
+        case 'browser.command.send':
+        case 'browser.command.in':
+        case 'browser.command.out': {
+          const callId = data.callId ?? event.callId
+          if (typeof callId === 'string') agg.bridgeCallIds.add(callId)
           break
         }
         case 'tool.result': {
           const callId = data.callId ?? event.callId
           const name = toolNamesByCall.get(callId) ?? '(unknown)'
+          const rawText = String(data.text ?? '')
           // A coordinate refusal that carries a fresh view arrives as an ok
           // result whose text starts "refused <CODE>:"; it is still a failed call.
-          if (data.ok === false || /^refused [A-Z_]+:/u.test(String(data.text ?? ''))) {
+          if (data.ok === false || /^refused [A-Z_]+:/u.test(rawText)) {
             agg.failedToolCalls++
             addCount(agg.tools, name, 'failed')
-            if (typeof callId === 'string') agg.failedCallIds.add(callId)
+            if (typeof callId === 'string') {
+              agg.failedCallIds.add(callId)
+              if (data.ok === false) agg.failedBrowserCalls.push({ callId, name, text: rawText })
+            }
           }
-          if (name === 'browser_drag' && String(data.text ?? '').includes('DRAG_NO_EFFECT')) {
+          if (name === 'browser_drag' && rawText.includes('DRAG_NO_EFFECT')) {
             agg.classes.dragNoEffect++
           }
           const durationMs = Number(data.durationMs)
+          if (typeof callId === 'string' && agg.waitSleepArgs.has(callId)) {
+            const slept = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : agg.waitSleepArgs.get(callId)
+            agg.latency.sleepMs.push(slept)
+          }
           if (Number.isFinite(durationMs) && durationMs >= 0) {
             const entry = getEntry(agg.tools, name, () => ({ calls: 0, failed: 0, durationMs: 0, durationCount: 0 }))
             entry.durationMs = int(entry.durationMs) + durationMs
             entry.durationCount = int(entry.durationCount) + 1
+            agg.latency.toolDurationMs.push(durationMs)
+            const turnId = typeof event.turnId === 'string' ? event.turnId : ''
+            if (turnId) agg.toolMsByTurn.set(turnId, (agg.toolMsByTurn.get(turnId) ?? 0) + durationMs)
+          }
+          break
+        }
+        case 'model.step.timings': {
+          const ttftMs = Number(data.ttftMs)
+          if (Number.isFinite(ttftMs) && ttftMs >= 0) agg.latency.stepTtftMs.push(ttftMs)
+          const rChars = Number(data.reasoningChars)
+          if (Number.isFinite(rChars) && rChars >= 0) {
+            const key = typeof event.turnId === 'string' ? event.turnId : ''
+            const list = getEntry(agg.stepReasoningTimingsByTurn, key, () => [])
+            list.push(rChars)
+          }
+          break
+        }
+        case 'notification': {
+          if (data.params?.event?.type === 'assistant/message') {
+            const content = data.params.event.data?.message?.content
+            if (Array.isArray(content)) {
+              let chars = 0
+              for (const block of content) {
+                if (block && typeof block === 'object' && block.type === 'reasoning' && typeof block.text === 'string') {
+                  chars += block.text.length
+                }
+              }
+              const key = typeof event.turnId === 'string' ? event.turnId : ''
+              const list = getEntry(agg.stepReasoningMessagesByTurn, key, () => [])
+              list.push(chars)
+            }
+          }
+          break
+        }
+        case 'browser.result': {
+          if (data.result && !data.resultRef && typeof data.result === 'object') {
+            const commandId = typeof data.commandId === 'string' && data.commandId ? data.commandId : null
+            if (commandId && agg.seenCaptureCommands.has(commandId)) break
+            if (commandId) agg.seenCaptureCommands.add(commandId)
+            const captureMs = Number(data.result.captureMs)
+            if (Number.isFinite(captureMs) && captureMs >= 0) agg.latency.captureMs.push(captureMs)
+            const encodeMs = Number(data.result.encodeMs)
+            if (Number.isFinite(encodeMs) && encodeMs >= 0) agg.latency.encodeMs.push(encodeMs)
           }
           break
         }
         case 'bridge.command.error': {
+          const callId = data.callId ?? event.callId
+          if (typeof callId === 'string') agg.bridgeCallIds.add(callId)
           // The browser side emits a duplicate browser.command.error for the
           // same failed call; parsing only the bridge event avoids double counts.
           const op = typeof data.op === 'string' && data.op ? data.op : '(unknown)'
@@ -350,9 +440,12 @@ async function scanRun(runDir, runName) {
           if (code === 'SIDE_PANEL_CLOSED') agg.sidePanelCallKeys.add(callKey)
           break
         }
-        case 'tool.loop.detected':
+        case 'tool.loop.detected': {
+          const callId = data.callId ?? event.callId
+          if (typeof callId === 'string') agg.bridgeCallIds.add(callId)
           agg.classes.loopDetected++
           break
+        }
         case 'model.leaked_tool_call': {
           // One dead model step: the call arrived as DSML text (markup) or the
           // step was empty before any tool call. The outcome says what the
@@ -426,10 +519,16 @@ async function scanRun(runDir, runName) {
               agg.stoppedFailedCalls.push(stoppedFailedCalls)
             }
           }
+          const endTurnId = typeof event.turnId === 'string' ? event.turnId : ''
+          const firstEventMs = Number(data.timings?.firstEventMs)
+          if (Number.isFinite(firstEventMs) && firstEventMs >= 0) agg.latency.firstEventMs.push(firstEventMs)
           const totalMs = Number(data.timings?.totalMs)
           if (Number.isFinite(totalMs) && totalMs >= 0) {
             agg.durations.push(totalMs)
             if (ok) agg.completedDurations.push(totalMs)
+            const turnToolMs = (endTurnId ? agg.toolMsByTurn.get(endTurnId) : undefined) ?? 0
+            agg.latency.turnToolMs.push(turnToolMs)
+            agg.latency.turnNonToolMs.push(Math.max(0, totalMs - turnToolMs))
           }
           const toolCalls = Number(data.timings?.toolCalls)
           if (Number.isFinite(toolCalls) && toolCalls >= 0) {
@@ -458,7 +557,6 @@ async function scanRun(runDir, runName) {
             }
           }
           // Q4: dead-turn verdicts and retry recovery, joined on turnId.
-          const endTurnId = typeof event.turnId === 'string' ? event.turnId : ''
           const errorText = typeof data.error === 'string' ? data.error : ''
           const deadKind =
             errorText === DEAD_TURN_ERRORS.empty ? 'empty'
@@ -527,6 +625,25 @@ async function scanRun(runDir, runName) {
     if (turnRepeats > 0) agg.repeats.turnsWithRepeats++
   }
 
+  for (const [turnKey, list] of agg.stepReasoningMessagesByTurn) {
+    agg.latency.stepReasoningChars.push(...list)
+  }
+  for (const [turnKey, list] of agg.stepReasoningTimingsByTurn) {
+    if (!agg.stepReasoningMessagesByTurn.has(turnKey)) agg.latency.stepReasoningChars.push(...list)
+  }
+  for (const item of agg.failedBrowserCalls) {
+    if (agg.validationErrorCallIds.has(item.callId)) {
+      agg.validationFailures++
+    } else if (
+      !agg.bridgeCallIds.has(item.callId)
+      && item.name.startsWith('browser_')
+      && item.name !== 'browser_plan'
+      && !/^(?:refused [A-Z_]+:|Error: (?:SIDE_PANEL_CLOSED|LOOP_DETECTED|browser executor unavailable|Screenshots? are paused|Chrome did not return))/iu.test(item.text)
+    ) {
+      agg.validationFailures++
+    }
+  }
+
   // Affected turns include ones whose turn.end never reached the log.
   agg.dead.affectedTurns = agg.deadEventTurns.size
   agg.dead.unendedAffectedTurns = agg.deadEventTurns.size - agg.deadEndedTurns
@@ -548,6 +665,7 @@ function mergeRun(bucket, run) {
   bucket.stoppedFailedCalls.push(...run.stoppedFailedCalls)
   bucket.toolCalls += run.toolCalls
   bucket.failedToolCalls += run.failedToolCalls
+  bucket.validationFailures += run.validationFailures
   bucket.malformedLines += run.malformedLines
   bucket.missingEventFiles += run.missingEventFiles
   bucket.unknownTabActivations += run.unknownTabActivations
@@ -606,6 +724,9 @@ function mergeRun(bucket, run) {
   }
   for (const kind of ['markup', 'empty', 'unknown']) bucket.dead.kinds[kind] += run.dead.kinds[kind]
   for (const [reason, entry] of run.dead.retryReasons) addCount(bucket.dead.retryReasons, reason, 'count', int(entry.count))
+  for (const field of ['captureMs', 'encodeMs', 'toolDurationMs', 'turnToolMs', 'turnNonToolMs', 'firstEventMs', 'stepTtftMs', 'stepReasoningChars', 'sleepMs']) {
+    bucket.latency[field].push(...run.latency[field])
+  }
 }
 
 function rate(part, whole) {
@@ -704,6 +825,7 @@ function bucketSummary(bucket) {
     stoppedRate: round(rate(bucket.stoppedTurns, bucket.turns)),
     toolCalls: bucket.toolCalls,
     failedToolCalls: bucket.failedToolCalls,
+    validationFailures: bucket.validationFailures,
     failureRate: round(rate(bucket.failedToolCalls, bucket.toolCalls)),
     classes: { ...bucket.classes, sidePanelClosed: bucket.sidePanelCallKeys.size || bucket.classes.sidePanelClosed },
     dead: deadSummary(bucket),
@@ -758,6 +880,17 @@ function createReport(months, overall, scope) {
         toolCalls: summarizeValues(overall.callCounts),
         durationMs: summarizeValues(overall.durations),
       },
+    },
+    latency: {
+      captureMs: summarizeValues(overall.latency.captureMs),
+      encodeMs: summarizeValues(overall.latency.encodeMs),
+      toolDurationMs: summarizeValues(overall.latency.toolDurationMs),
+      turnToolMs: summarizeValues(overall.latency.turnToolMs),
+      turnNonToolMs: summarizeValues(overall.latency.turnNonToolMs),
+      firstEventMs: summarizeValues(overall.latency.firstEventMs),
+      stepTtftMs: summarizeValues(overall.latency.stepTtftMs),
+      stepReasoningChars: summarizeValues(overall.latency.stepReasoningChars),
+      sleepMs: summarizeValues(overall.latency.sleepMs),
     },
     tokens: {
       turnsWithUsage: overall.tokens.turns,
@@ -1079,6 +1212,21 @@ export function formatReport(report) {
   lines.push(`all ended turns: ${fmtInt(all.turns)}`)
   lines.push(`  tool calls:  ${fmtCallStat(all.toolCalls)}`)
   lines.push(`  duration:    ${fmtDurationStat(all.durationMs)}`)
+
+  // --- Latency breakdown ---------------------------------------------------
+  const latency = report.latency
+  lines.push('')
+  lines.push('== Latency breakdown ==')
+  lines.push(`  first DSH event:  ${fmtDurationStat(latency.firstEventMs)}`)
+  lines.push(`  step TTFT:        ${fmtDurationStat(latency.stepTtftMs)}`)
+  lines.push(`  step reasoning:   ${fmtDurationStat(latency.stepReasoningChars, fmtInt)} chars`)
+  lines.push(`  wait_for sleep:   ${fmtDurationStat(latency.sleepMs)} (total ${fmtMs(latency.sleepMs?.sum ?? 0)})`)
+  lines.push(`  validation fails: ${fmtInt(totals.validationFailures)}`)
+  lines.push(`  turn tool time:   ${fmtDurationStat(latency.turnToolMs)}`)
+  lines.push(`  turn model/other: ${fmtDurationStat(latency.turnNonToolMs)}`)
+  lines.push(`  per tool call:    ${fmtDurationStat(latency.toolDurationMs)}`)
+  lines.push(`  captureMs:        ${fmtDurationStat(latency.captureMs)}`)
+  lines.push(`  encodeMs:         ${fmtDurationStat(latency.encodeMs)}`)
 
   // --- Tokens --------------------------------------------------------------
   lines.push('')

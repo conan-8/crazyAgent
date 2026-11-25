@@ -312,9 +312,19 @@ function printSummary(results) {
     const dead = allTurns.filter(turn => turn.deadTurn === true).length
     const retries = allTurns.reduce((sum, turn) => sum + (turn.retries ?? 0), 0)
     const recovered = runs.filter(run => run.turn.recovered === true).length
+    const toolSum = allTurns.reduce((sum, turn) => sum + (turn.toolMs ?? 0), 0)
+    const encodeSum = allTurns.reduce((sum, turn) => sum + (turn.encodeMs ?? 0), 0)
+    const sleepSum = allTurns.reduce((sum, turn) => sum + (turn.sleepMs ?? 0), 0)
+    const valFailSum = allTurns.reduce((sum, turn) => sum + (turn.validationFailures ?? 0), 0)
+    const reasP90s = allTurns.map(turn => turn.reasoningP90Chars).filter(value => typeof value === 'number')
+    const reasP90 = reasP90s.length > 0 ? Math.max(...reasP90s) : null
+    const ttfts = allTurns.map(turn => turn.stepTtftP50Ms).filter(value => typeof value === 'number').sort((a, b) => a - b)
+    const ttftMed = ttfts.length > 0 ? ttfts[Math.floor(ttfts.length / 2)] : null
     process.stdout.write(
       `${pad(scenario.name, 22)} pass ${counts.pass}/${runs.length}  partial ${counts.partial}  fail ${counts.fail}  `
-      + `median ${fmtMs(median)}  calls ${calls}  failed ${failed}  dead ${dead}  retries ${retries}  recovered ${recovered}\n`,
+      + `median ${fmtMs(median)}  calls ${calls}  failed ${failed}  valFail ${valFailSum}  dead ${dead}  retries ${retries}  recovered ${recovered}  `
+      + `tool ${fmtMs(toolSum)}  sleep ${fmtMs(sleepSum)}  enc ${fmtMs(encodeSum)}  reasP90 ${reasP90 ?? '-'}`
+      + `${ttftMed === null ? '' : `  ttft ${fmtMs(ttftMed)}`}\n`,
     )
   }
 }
@@ -864,6 +874,19 @@ export async function waitForTurnEndInLog(eventsPath, turnId, timeoutMs = 10_000
  * @param {string} eventsPath
  * @param {string} turnId
  */
+function percentileValue(values, p) {
+  if (!values || values.length === 0) return null
+  const sorted = [...values].sort((a, b) => a - b)
+  const rank = Math.max(1, Math.ceil(p * sorted.length))
+  return sorted[Math.min(sorted.length - 1, rank - 1)]
+}
+
+/**
+ * Summarize a turn's `events.jsonl` lines without recording raw page content.
+ * Counts steps/calls/failures/usage plus dead-step and latency metrics.
+ * @param {string} eventsPath
+ * @param {string} turnId
+ */
 export function readTurnMetrics(eventsPath, turnId) {
   const metrics = {
     steps: 0,
@@ -893,9 +916,30 @@ export function readTurnMetrics(eventsPath, turnId) {
     planNudges: 0,
     planStaleReminders: 0,
     planFinalReason: null,
+    // M5 latency telemetry (additive).
+    toolMs: 0,
+    captureMs: 0,
+    encodeMs: 0,
+    captureCount: 0,
+    encodeCount: 0,
+    firstEventMs: null,
+    // Blind-spot telemetry (additive).
+    reasoningChars: 0,
+    reasoningP90Chars: null,
+    sleepMs: 0,
+    validationFailures: 0,
+    stepTtftP50Ms: null,
   }
   if (!existsSync(eventsPath)) return metrics
   const names = new Map()
+  const seenCaptureCommands = new Set()
+  const waitSleepArgs = new Map()
+  const validationErrorCallIds = new Set()
+  const bridgeReachedCallIds = new Set()
+  const failedToolCalls = []
+  const stepReasoningFromMessages = []
+  const stepReasoningFromTimings = []
+  const stepTtfts = []
   for (const line of readFileSync(eventsPath, 'utf8').split('\n')) {
     if (!line.includes(turnId)) continue
     let event
@@ -904,24 +948,67 @@ export function readTurnMetrics(eventsPath, turnId) {
     if (event.type === 'tool.call') {
       metrics.toolCalls += 1
       const name = event.data?.name ?? 'unknown'
-      names.set(event.data?.callId, name)
+      const callId = event.data?.callId
+      names.set(callId, name)
       metrics.toolCounts[name] = (metrics.toolCounts[name] ?? 0) + 1
+      if (name === 'browser_wait_for' && typeof callId === 'string' && Number(event.data?.args?.ms) > 0) {
+        waitSleepArgs.set(callId, Number(event.data.args.ms))
+      }
+    } else if (event.type === 'tool.validation_error') {
+      const callId = event.callId ?? event.data?.callId
+      if (typeof callId === 'string') validationErrorCallIds.add(callId)
+    } else if (event.type === 'browser.command.send' || event.type === 'browser.command.in' || event.type === 'browser.command.out' || event.type === 'tool.loop.detected') {
+      const callId = event.data?.callId ?? event.callId
+      if (typeof callId === 'string') bridgeReachedCallIds.add(callId)
     } else if (event.type === 'tool.result') {
-      if (event.data?.ok === false || /^refused [A-Z_]+:/u.test(String(event.data?.text ?? ''))) {
+      const callId = event.data?.callId ?? event.callId
+      const durationMs = Number(event.data?.durationMs)
+      if (Number.isFinite(durationMs) && durationMs >= 0) metrics.toolMs += durationMs
+      if (typeof callId === 'string' && waitSleepArgs.has(callId)) {
+        metrics.sleepMs += Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : waitSleepArgs.get(callId)
+      }
+      const text = String(event.data?.text ?? '')
+      if (event.data?.ok === false || /^refused [A-Z_]+:/u.test(text)) {
         metrics.failedCalls += 1
         metrics.failed.push({
           kind: 'tool',
-          tool: names.get(event.data?.callId) ?? null,
-          message: clip(event.data?.text ?? ''),
+          tool: names.get(callId) ?? null,
+          message: clip(text),
         })
+        if (event.data?.ok === false) {
+          failedToolCalls.push({ callId, name: names.get(callId) ?? null, text })
+        }
+      }
+    } else if (event.type === 'browser.result') {
+      const res = event.data?.result
+      const commandId = typeof event.data?.commandId === 'string' && event.data.commandId ? event.data.commandId : null
+      if (res && typeof res === 'object' && !event.data?.resultRef && (!commandId || !seenCaptureCommands.has(commandId))) {
+        if (commandId) seenCaptureCommands.add(commandId)
+        const captureMs = Number(res.captureMs)
+        if (Number.isFinite(captureMs) && captureMs >= 0) {
+          metrics.captureMs += captureMs
+          metrics.captureCount += 1
+        }
+        const encodeMs = Number(res.encodeMs)
+        if (Number.isFinite(encodeMs) && encodeMs >= 0) {
+          metrics.encodeMs += encodeMs
+          metrics.encodeCount += 1
+        }
       }
     } else if (event.type === 'bridge.command.error') {
+      const callId = event.data?.callId ?? event.callId
+      if (typeof callId === 'string') bridgeReachedCallIds.add(callId)
       metrics.failed.push({
         kind: 'command',
         tool: event.data?.op ?? null,
         code: event.data?.code ?? null,
         message: clip(event.data?.error ?? ''),
       })
+    } else if (event.type === 'model.step.timings') {
+      const ttftMs = Number(event.data?.ttftMs)
+      if (Number.isFinite(ttftMs) && ttftMs >= 0) stepTtfts.push(ttftMs)
+      const rChars = Number(event.data?.reasoningChars)
+      if (Number.isFinite(rChars) && rChars >= 0) stepReasoningFromTimings.push(rChars)
     } else if (event.type === 'model.leaked_tool_call') {
       metrics.deadSteps += 1
       const outcome = event.data?.outcome
@@ -937,6 +1024,17 @@ export function readTurnMetrics(eventsPath, turnId) {
       metrics.turnRetries += 1
     } else if (event.type === 'notification' && event.data?.params?.event?.type === 'step/start') {
       metrics.steps += 1
+    } else if (event.type === 'notification' && event.data?.params?.event?.type === 'assistant/message') {
+      const content = event.data.params.event.data?.message?.content
+      if (Array.isArray(content)) {
+        let chars = 0
+        for (const block of content) {
+          if (block && typeof block === 'object' && block.type === 'reasoning' && typeof block.text === 'string') {
+            chars += block.text.length
+          }
+        }
+        stepReasoningFromMessages.push(chars)
+      }
     } else if (event.type === 'plan.mode.started') {
       metrics.planSeeded = event.data?.seeded === true
     } else if (event.type === 'plan.stale') {
@@ -955,11 +1053,34 @@ export function readTurnMetrics(eventsPath, turnId) {
       metrics.loggedFailedCalls = Number.isFinite(Number(event.data?.timings?.failedCalls))
         ? Number(event.data.timings.failedCalls)
         : null
+      metrics.firstEventMs = Number.isFinite(Number(event.data?.timings?.firstEventMs))
+        ? Number(event.data.timings.firstEventMs)
+        : null
       const errorText = typeof event.data?.error === 'string' ? event.data.error : ''
       metrics.deadTurnKind = errorText === DEAD_TURN_ERRORS.empty ? 'empty'
         : errorText === DEAD_TURN_ERRORS.markup ? 'markup'
           : null
       metrics.deadTurn = metrics.deadTurnKind !== null
+    }
+  }
+  const reasoningSteps = stepReasoningFromMessages.length > 0 ? stepReasoningFromMessages : stepReasoningFromTimings
+  if (reasoningSteps.length > 0) {
+    metrics.reasoningChars = reasoningSteps.reduce((sum, n) => sum + n, 0)
+    metrics.reasoningP90Chars = percentileValue(reasoningSteps, 0.9)
+  }
+  metrics.stepTtftP50Ms = percentileValue(stepTtfts, 0.5)
+  for (const item of failedToolCalls) {
+    if (typeof item.callId === 'string' && validationErrorCallIds.has(item.callId)) {
+      metrics.validationFailures += 1
+    } else if (
+      typeof item.callId === 'string'
+      && !bridgeReachedCallIds.has(item.callId)
+      && typeof item.name === 'string'
+      && item.name.startsWith('browser_')
+      && item.name !== 'browser_plan'
+      && !/^(?:refused [A-Z_]+:|Error: (?:SIDE_PANEL_CLOSED|LOOP_DETECTED|browser executor unavailable|Screenshots? are paused|Chrome did not return))/iu.test(item.text)
+    ) {
+      metrics.validationFailures += 1
     }
   }
   if (metrics.failed.length > 20) metrics.failed.length = 20
@@ -1063,6 +1184,18 @@ export const EMPTY_TURN = Object.freeze({
   planNudges: 0,
   planStaleReminders: 0,
   planFinalReason: null,
+  toolMs: 0,
+  nonToolMs: null,
+  captureMs: 0,
+  encodeMs: 0,
+  captureCount: 0,
+  encodeCount: 0,
+  firstEventMs: null,
+  reasoningChars: 0,
+  reasoningP90Chars: null,
+  sleepMs: 0,
+  validationFailures: 0,
+  stepTtftP50Ms: null,
 })
 
 /**
@@ -1431,6 +1564,18 @@ function assembleTurn(baseTurn, metrics, timedOut, state) {
   turn.planStaleReminders = metrics.planStaleReminders
   turn.planFinalReason = metrics.planFinalReason
   if (turn.wallMs === null || turn.wallMs === 0) turn.wallMs = metrics.logWallMs
+  turn.toolMs = metrics.toolMs
+  turn.captureMs = metrics.captureMs
+  turn.encodeMs = metrics.encodeMs
+  turn.captureCount = metrics.captureCount
+  turn.encodeCount = metrics.encodeCount
+  turn.firstEventMs = metrics.firstEventMs
+  turn.reasoningChars = metrics.reasoningChars
+  turn.reasoningP90Chars = metrics.reasoningP90Chars
+  turn.sleepMs = metrics.sleepMs
+  turn.validationFailures = metrics.validationFailures
+  turn.stepTtftP50Ms = metrics.stepTtftP50Ms
+  turn.nonToolMs = typeof turn.wallMs === 'number' && turn.wallMs >= 0 ? Math.max(0, turn.wallMs - metrics.toolMs) : null
   if (timedOut && turn.status !== 'timeout') turn.status = 'timeout'
   // The hub projection after the turn shows what panel/phone clients get
   // (label, usage, failedCalls) without scraping private logs.
