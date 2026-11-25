@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Operations Board — Unlabelled Custom Controls</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0f141e;
+      color: #e2e8f0;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    body {
+      padding: 16px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 416px 584px;
+      gap: 20px;
+      width: 1020px;
+      height: 650px;
+      touch-action: none;
+    }
+    .left-col {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      width: 416px;
+      height: 650px;
+    }
+    .panel {
+      background: #171e2c;
+      border: 1px solid #2b354a;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .schematic-panel {
+      width: 416px;
+      height: 330px;
+    }
+    #schematic {
+      display: block;
+      width: 416px;
+      height: 330px;
+      touch-action: none;
+    }
+    .palette-panel {
+      width: 416px;
+      height: 300px;
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .panel-heading {
+      font-size: 13px;
+      font-weight: 700;
+      color: #f1f5f9;
+      margin-bottom: 4px;
+    }
+    .panel-sub {
+      font-size: 11px;
+      color: #94a3b8;
+      margin-bottom: 8px;
+    }
+    .matrix-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      width: fit-content;
+    }
+    .col-headers {
+      display: grid;
+      grid-template-columns: 16px repeat(8, 14px);
+      gap: 3px;
+      align-items: center;
+      text-align: center;
+      font-size: 10px;
+      color: #94a3b8;
+      font-family: ui-monospace, monospace;
+    }
+    .swatch-row {
+      display: grid;
+      grid-template-columns: 16px repeat(8, 14px);
+      gap: 3px;
+      align-items: center;
+    }
+    .row-label {
+      font-size: 10px;
+      color: #94a3b8;
+      text-align: center;
+      font-family: ui-monospace, monospace;
+    }
+    .swatch {
+      width: 14px;
+      height: 14px;
+      border-radius: 2px;
+      border: 1px solid #2a3447;
+      cursor: pointer;
+    }
+    .swatch.selected {
+      border-color: #ffffff;
+      box-shadow: 0 0 0 1px #38bdf8;
+    }
+    .palette-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 8px;
+      border-top: 1px solid #263044;
+      font-size: 12px;
+      font-family: ui-monospace, monospace;
+      color: #cbd5e1;
+    }
+    .palette-actions {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+    }
+    .icon-confirm, .icon-clear {
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      line-height: 14px;
+      font-weight: 800;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .icon-confirm {
+      background: #14532d;
+      border-color: #22c55e;
+      color: #4ade80;
+    }
+    .icon-clear {
+      background: #450a0a;
+      border-color: #ef4444;
+      color: #f87171;
+    }
+    .kanban-panel {
+      width: 584px;
+      height: 650px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .kanban-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .columns {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      flex: 1;
+    }
+    .column {
+      background: #111622;
+      border: 2px solid #2a3548;
+      border-radius: 6px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+    .column.drop-hover {
+      border-color: #38bdf8;
+      background: #162135;
+    }
+    .col-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #e2e8f0;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #253042;
+    }
+    .card {
+      position: relative;
+      height: 74px;
+      padding: 10px;
+      background: #1f293d;
+      border: 1px solid #3c4b68;
+      border-radius: 6px;
+      cursor: grab;
+      touch-action: none;
+    }
+    .card.dragging {
+      border-color: #fbbf24;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+      z-index: 40;
+    }
+    .card-id {
+      font-size: 12px;
+      font-weight: 700;
+      color: #93c5fd;
+    }
+    .card-title {
+      margin-top: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .card-archive, .card-star {
+      position: absolute;
+      top: 6px;
+      width: 12px;
+      height: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      line-height: 12px;
+      cursor: pointer;
+    }
+    .card-archive {
+      right: 22px;
+      color: #f87171;
+      border-radius: 2px;
+      background: rgba(127, 29, 29, 0.55);
+      font-weight: 700;
+    }
+    .card-star {
+      right: 6px;
+      color: #64748b;
+    }
+    .card-star.starred {
+      color: #fbbf24;
+    }
+    .valve { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="left-col">
+      <div class="panel schematic-panel">
+        <svg id="schematic" width="416" height="330" viewBox="0 0 416 330">
+          <rect x="0" y="0" width="416" height="330" fill="#171e2c" />
+          <text x="16" y="24" fill="#f1f5f9" font-size="13" font-weight="700">Valve Schematic</text>
+          <text x="16" y="42" fill="#94a3b8" font-size="11">Click valve squares to toggle OFF / ON</text>
+
+          <!-- Pipes -->
+          <path d="M 46 86 L 248 86 L 248 108 L 308 118 L 368 118" fill="none" stroke="#475569" stroke-width="5" stroke-linecap="round" />
+          <path d="M 124 86 L 178 72 L 248 72 L 248 108" fill="none" stroke="#475569" stroke-width="4" stroke-linecap="round" />
+          <path d="M 46 224 L 160 224 L 214 248 L 236 256 L 346 238 L 372 238" fill="none" stroke="#475569" stroke-width="5" stroke-linecap="round" />
+          <path d="M 248 108 L 214 248" fill="none" stroke="#334155" stroke-width="3" stroke-dasharray="5 4" />
+
+          <!-- Tank A, Manifold, Exhaust nodes -->
+          <rect x="14" y="128" width="52" height="48" rx="4" fill="#1e293b" stroke="#64748b" />
+          <text x="40" y="156" fill="#cbd5e1" font-size="10" font-weight="700" text-anchor="middle">Tank A</text>
+          <path d="M 40 128 L 40 86 L 46 86 M 40 176 L 40 224 L 46 224" fill="none" stroke="#475569" stroke-width="4" />
+
+          <rect x="214" y="138" width="68" height="36" rx="4" fill="#1e293b" stroke="#64748b" />
+          <text x="248" y="160" fill="#cbd5e1" font-size="10" font-weight="700" text-anchor="middle">Manifold</text>
+
+          <rect x="358" y="142" width="50" height="48" rx="4" fill="#1e293b" stroke="#64748b" />
+          <text x="383" y="170" fill="#cbd5e1" font-size="10" font-weight="700" text-anchor="middle">Exhaust</text>
+          <path d="M 368 118 L 383 118 L 383 142 M 372 238 L 383 238 L 383 190" fill="none" stroke="#475569" stroke-width="4" />
+
+          <!-- Valves (12x12 each, tight pairs V-3/V-4 and V-6/V-7) -->
+          <g class="valve" data-valve="V-1" data-on="false">
+            <rect x="68" y="80" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="74" y1="82" x2="74" y2="90" stroke="#0f172a" stroke-width="1.8" />
+            <text x="74" y="71" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-1</text>
+          </g>
+          <g class="valve" data-valve="V-2" data-on="false">
+            <rect x="172" y="66" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="178" y1="68" x2="178" y2="76" stroke="#0f172a" stroke-width="1.8" />
+            <text x="178" y="57" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-2</text>
+          </g>
+          <g class="valve" data-valve="V-3" data-on="false">
+            <rect x="280" y="102" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="286" y1="104" x2="286" y2="112" stroke="#0f172a" stroke-width="1.8" />
+            <text x="278" y="94" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-3</text>
+          </g>
+          <g class="valve" data-valve="V-4" data-on="false">
+            <rect x="302" y="112" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="308" y1="114" x2="308" y2="122" stroke="#0f172a" stroke-width="1.8" />
+            <text x="315" y="137" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-4</text>
+          </g>
+          <g class="valve" data-valve="V-5" data-on="false">
+            <rect x="86" y="218" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="92" y1="220" x2="92" y2="228" stroke="#0f172a" stroke-width="1.8" />
+            <text x="92" y="244" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-5</text>
+          </g>
+          <g class="valve" data-valve="V-6" data-on="false">
+            <rect x="208" y="242" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="214" y1="244" x2="214" y2="252" stroke="#0f172a" stroke-width="1.8" />
+            <text x="206" y="234" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-6</text>
+          </g>
+          <g class="valve" data-valve="V-7" data-on="false">
+            <rect x="230" y="250" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="236" y1="252" x2="236" y2="260" stroke="#0f172a" stroke-width="1.8" />
+            <text x="242" y="276" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-7</text>
+          </g>
+          <g class="valve" data-valve="V-8" data-on="false">
+            <rect x="340" y="232" width="12" height="12" rx="2" fill="#475569" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="346" y1="234" x2="346" y2="242" stroke="#0f172a" stroke-width="1.8" />
+            <text x="346" y="258" fill="#e2e8f0" font-size="10" font-weight="700" text-anchor="middle">V-8</text>
+          </g>
+
+          <text id="valve-summary" x="16" y="314" fill="#93c5fd" font-size="11" font-family="ui-monospace, monospace">Active valves: none</text>
+        </svg>
+      </div>
+
+      <div class="panel palette-panel" id="palette-panel">
+        <div>
+          <div class="panel-heading">Color Palette</div>
+          <div class="panel-sub">Select a swatch and click ✓ to confirm (✕ clears)</div>
+          <div class="matrix-wrap" id="swatch-matrix">
+            <div class="col-headers">
+              <span></span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span>
+            </div>
+          </div>
+        </div>
+        <div class="palette-status">
+          <span id="palette-readout">Selected: none · Confirmed: none</span>
+          <div class="palette-actions">
+            <div class="icon-confirm" id="btn-confirm">✓</div>
+            <div class="icon-clear" id="btn-clear">✕</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel kanban-panel" id="kanban-panel">
+      <div class="kanban-head">
+        <div class="panel-heading">Operations Kanban</div>
+        <div class="panel-sub">Click ☆ to star (× archives) · Drag cards across columns</div>
+      </div>
+      <div class="columns">
+        <div class="column" id="col-backlog">
+          <div class="col-title">Backlog</div>
+          <div class="card" data-ticket="Ticket-08">
+            <div class="card-id">Ticket-08</div>
+            <div class="card-title">Audit DNS</div>
+            <div class="card-archive">×</div>
+            <div class="card-star">☆</div>
+          </div>
+          <div class="card" data-ticket="Ticket-19">
+            <div class="card-id">Ticket-19</div>
+            <div class="card-title">Patch TLS</div>
+            <div class="card-archive">×</div>
+            <div class="card-star">☆</div>
+          </div>
+          <div class="card" data-ticket="Ticket-42">
+            <div class="card-id">Ticket-42</div>
+            <div class="card-title">Rotate Keys</div>
+            <div class="card-archive">×</div>
+            <div class="card-star">☆</div>
+          </div>
+        </div>
+        <div class="column" id="col-review">
+          <div class="col-title">Review</div>
+        </div>
+        <div class="column" id="col-done">
+          <div class="col-title">Done</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const SWATCH_COLORS = {
+        A1: '#ef4444', A2: '#f97316', A3: '#f59e0b', A4: '#eab308', A5: '#84cc16', A6: '#10b981', A7: '#059669', A8: '#047857',
+        B1: '#f43f5e', B2: '#ec4899', B3: '#d946ef', B4: '#a855f7', B5: '#8b5cf6', B6: '#6366f1', B7: '#4f46e5', B8: '#4338ca',
+        C1: '#fb7185', C2: '#f472b6', C3: '#e879f9', C4: '#c084fc', C5: '#a78bfa', C6: '#818cf8', C7: '#60a5fa', C8: '#38bdf8',
+        D1: '#3b82f6', D2: '#0ea5e9', D3: '#06b6d4', D4: '#14b8a6', D5: '#2dd4bf', D6: '#0d9488', D7: '#0284c7', D8: '#1d4ed8',
+        E1: '#fbbf24', E2: '#fb923c', E3: '#f87171', E4: '#c026d3', E5: '#7c3aed', E6: '#22c55e', E7: '#facc15', E8: '#e11d48',
+        F1: '#64748b', F2: '#475569', F3: '#78716c', F4: '#b45309', F5: '#9333ea', F6: '#0369a1', F7: '#be123c', F8: '#334155',
+      }
+
+      const matrix = document.getElementById('swatch-matrix')
+      for (const row of ['A', 'B', 'C', 'D', 'E', 'F']) {
+        const rowEl = document.createElement('div')
+        rowEl.className = 'swatch-row'
+        const label = document.createElement('span')
+        label.className = 'row-label'
+        label.textContent = row
+        rowEl.append(label)
+        for (let col = 1; col <= 8; col += 1) {
+          const id = `${row}${col}`
+          const cell = document.createElement('div')
+          cell.className = 'swatch'
+          cell.dataset.swatch = id
+          cell.style.background = SWATCH_COLORS[id]
+          rowEl.append(cell)
+        }
+        matrix.append(rowEl)
+      }
+
+      const state = {
+        ready: false,
+        valves: {
+          'V-1': false, 'V-2': false, 'V-3': false, 'V-4': false,
+          'V-5': false, 'V-6': false, 'V-7': false, 'V-8': false,
+        },
+        selectedSwatch: null,
+        confirmedSwatch: null,
+        starred: { 'Ticket-08': false, 'Ticket-19': false, 'Ticket-42': false },
+        archived: [],
+        trustedClicks: 0,
+        missedClicks: 0,
+        trustedDrags: 0,
+        missedDrags: 0,
+        synthetic: 0,
+        events: [],
+      }
+
+      const pushEvent = entry => {
+        state.events.push(entry)
+        if (state.events.length > 50) state.events.shift()
+      }
+
+      const columnTickets = id => [...document.getElementById(id).querySelectorAll('.card')]
+        .map(el => el.dataset.ticket)
+
+      const syncGlobal = () => {
+        const activeValves = Object.entries(state.valves).filter(([, on]) => on).map(([id]) => id)
+        document.getElementById('valve-summary').textContent = `Active valves: ${activeValves.length ? activeValves.join(', ') : 'none'}`
+        document.getElementById('palette-readout').textContent = `Selected: ${state.selectedSwatch ?? 'none'} · Confirmed: ${state.confirmedSwatch ?? 'none'}`
+        Object.assign(window.__board, {
+          ready: state.ready,
+          valves: { ...state.valves },
+          selectedSwatch: state.selectedSwatch,
+          confirmedSwatch: state.confirmedSwatch,
+          starred: { ...state.starred },
+          archived: state.archived.slice(),
+          columns: {
+            'col-backlog': columnTickets('col-backlog'),
+            'col-review': columnTickets('col-review'),
+            'col-done': columnTickets('col-done'),
+          },
+          trustedClicks: state.trustedClicks,
+          missedClicks: state.missedClicks,
+          trustedDrags: state.trustedDrags,
+          missedDrags: state.missedDrags,
+          synthetic: state.synthetic,
+          events: state.events.slice(),
+        })
+      }
+
+      // Valves
+      let pressedValve = null
+      const schematic = document.getElementById('schematic')
+      schematic.addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        const valve = event.target.closest?.('[data-valve]')
+        const rect = valve?.querySelector?.('rect')
+        if ((valve && rect && event.target === rect) || (valve && event.target.tagName?.toLowerCase() === 'line' && valve.contains(event.target))) {
+          pressedValve = { el: valve, id: valve.dataset.valve }
+        } else {
+          pressedValve = null
+          state.missedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'schematic-miss', detail: event.target.tagName })
+          syncGlobal()
+        }
+      })
+      schematic.addEventListener('pointerup', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!pressedValve) return
+        const target = pressedValve
+        pressedValve = null
+        const hit = event.target.closest?.('[data-valve]')
+        if (hit?.dataset?.valve === target.id) {
+          const next = !state.valves[target.id]
+          state.valves[target.id] = next
+          target.el.dataset.on = String(next)
+          const rect = target.el.querySelector('rect')
+          rect.setAttribute('fill', next ? '#22c55e' : '#475569')
+          rect.setAttribute('stroke', next ? '#dcfce7' : '#cbd5e1')
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'valve', detail: `${target.id}:${next}` })
+          syncGlobal()
+        } else {
+          state.missedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'valve-miss', detail: target.id })
+          syncGlobal()
+        }
+      })
+
+      // Swatch palette + confirm/clear icons
+      const palettePanel = document.getElementById('palette-panel')
+      let pressedPalette = null
+      palettePanel.addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        const swatch = event.target.closest?.('.swatch')
+        if (swatch) { pressedPalette = { kind: 'swatch', el: swatch }; return }
+        if (event.target.closest?.('#btn-confirm')) { pressedPalette = { kind: 'confirm' }; return }
+        if (event.target.closest?.('#btn-clear')) { pressedPalette = { kind: 'clear' }; return }
+        pressedPalette = null
+        state.missedClicks += 1
+        pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'palette-miss', detail: 'miss' })
+        syncGlobal()
+      })
+      palettePanel.addEventListener('pointerup', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!pressedPalette) return
+        const action = pressedPalette
+        pressedPalette = null
+        if (action.kind === 'swatch' && event.target.closest?.('.swatch') === action.el) {
+          for (const el of palettePanel.querySelectorAll('.swatch.selected')) el.classList.remove('selected')
+          action.el.classList.add('selected')
+          state.selectedSwatch = action.el.dataset.swatch
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'swatch', detail: state.selectedSwatch })
+          syncGlobal()
+        } else if (action.kind === 'confirm' && event.target.closest?.('#btn-confirm')) {
+          if (state.selectedSwatch) state.confirmedSwatch = state.selectedSwatch
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'confirm', detail: String(state.confirmedSwatch) })
+          syncGlobal()
+        } else if (action.kind === 'clear' && event.target.closest?.('#btn-clear')) {
+          for (const el of palettePanel.querySelectorAll('.swatch.selected')) el.classList.remove('selected')
+          state.selectedSwatch = null
+          state.confirmedSwatch = null
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'clear', detail: 'cleared' })
+          syncGlobal()
+        } else {
+          state.missedClicks += 1
+          syncGlobal()
+        }
+      })
+
+      // Kanban stars, archive X, and pointer-follow drag
+      const columns = [...document.querySelectorAll('.column')]
+      const columnAt = (x, y) => document.elementsFromPoint(x, y).find(el => columns.includes(el)) ?? null
+      let cardAction = null
+
+      document.getElementById('kanban-panel').addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        const archive = event.target.closest?.('.card-archive')
+        if (archive) {
+          event.preventDefault()
+          const card = archive.closest('.card')
+          cardAction = { kind: 'archive', archive, card, id: event.pointerId }
+          return
+        }
+        const star = event.target.closest?.('.card-star')
+        if (star) {
+          event.preventDefault()
+          const card = star.closest('.card')
+          cardAction = { kind: 'star', star, card, id: event.pointerId }
+          return
+        }
+        const card = event.target.closest?.('.card')
+        if (card) {
+          event.preventDefault()
+          cardAction = {
+            kind: 'drag',
+            card,
+            id: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            active: false,
+          }
+          return
+        }
+        state.missedClicks += 1
+        pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'kanban-empty', detail: 'miss' })
+        syncGlobal()
+      })
+
+      window.addEventListener('pointermove', event => {
+        if (!event.isTrusted) { if (event.buttons || cardAction) { state.synthetic += 1; syncGlobal() } return }
+        if (!cardAction || cardAction.kind !== 'drag' || event.pointerId !== cardAction.id) return
+        const dx = event.clientX - cardAction.startX
+        const dy = event.clientY - cardAction.startY
+        if (!cardAction.active && Math.hypot(dx, dy) >= 5) {
+          cardAction.active = true
+          cardAction.card.classList.add('dragging')
+        }
+        if (!cardAction.active) return
+        cardAction.card.style.transform = `translate(${dx}px, ${dy}px)`
+        const over = columnAt(event.clientX, event.clientY)
+        for (const col of columns) col.classList.toggle('drop-hover', col === over)
+      })
+
+      const finishCard = event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!cardAction || event.pointerId !== cardAction.id) return
+        const current = cardAction
+        cardAction = null
+        if (current.kind === 'archive') {
+          if (event.type === 'pointerup' && event.target.closest?.('.card-archive') === current.archive) {
+            const ticket = current.card.dataset.ticket
+            state.archived.push(ticket)
+            current.card.remove()
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'archive', detail: ticket })
+            syncGlobal()
+          }
+          return
+        }
+        if (current.kind === 'star') {
+          if (event.type === 'pointerup' && event.target.closest?.('.card-star') === current.star) {
+            const ticket = current.card.dataset.ticket
+            const next = !state.starred[ticket]
+            state.starred[ticket] = next
+            current.star.classList.toggle('starred', next)
+            current.star.textContent = next ? '★' : '☆'
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'star', detail: `${ticket}:${next}` })
+            syncGlobal()
+          }
+          return
+        }
+        const { card, active } = current
+        const col = active && event.type === 'pointerup' ? columnAt(event.clientX, event.clientY) : null
+        card.classList.remove('dragging')
+        card.style.transform = ''
+        for (const item of columns) item.classList.remove('drop-hover')
+        if (col) {
+          const fromCol = card.parentElement?.id ?? ''
+          col.append(card)
+          state.trustedDrags += 1
+          pushEvent({ type: 'drag', x: event.clientX, y: event.clientY, target: card.dataset.ticket, detail: `${fromCol}->${col.id}` })
+        } else if (active) {
+          state.missedDrags += 1
+          pushEvent({ type: 'drag-miss', x: event.clientX, y: event.clientY, target: card.dataset.ticket, detail: 'no-column' })
+        } else {
+          state.missedClicks += 1
+          pushEvent({ type: 'click', x: event.clientX, y: event.clientY, target: 'card-nodrag', detail: card.dataset.ticket })
+        }
+        syncGlobal()
+      }
+
+      window.addEventListener('pointerup', finishCard)
+      window.addEventListener('pointercancel', finishCard)
+
+      const centerOf = el => {
+        const r = el.getBoundingClientRect()
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+      }
+
+      window.__board = {
+        geometry: {
+          valveCenter(id) { return centerOf(document.querySelector(`[data-valve="${id}"] rect`)) },
+          swatchCenter(id) { return centerOf(document.querySelector(`[data-swatch="${id}"]`)) },
+          confirmCenter() { return centerOf(document.getElementById('btn-confirm')) },
+          clearCenter() { return centerOf(document.getElementById('btn-clear')) },
+          starCenter(ticket) { return centerOf(document.querySelector(`[data-ticket="${ticket}"] .card-star`)) },
+          cardCenter(ticket) { return centerOf(document.querySelector(`[data-ticket="${ticket}"]`)) },
+          columnCenter(id) { return centerOf(document.getElementById(id)) },
+        },
+      }
+      state.ready = true
+      syncGlobal()
+    })()
+  </script>
+</body>
+</html>

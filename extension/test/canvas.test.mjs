@@ -609,6 +609,40 @@ test('findCoordinateBasisMismatch stays quiet without a second basis', () => {
   assert.deepEqual(findCoordinateBasisMismatch([{ x: 1, y: 2 }], undefined, [current]), { stale: [], ambiguous: [] })
 })
 
+test('findCoordinateBasisMismatch uses all points and context (scroll/layout) to avoid false AMBIGUOUS_VIEW', () => {
+  // Drag from high-res right edge (1450, 450) -> (850, 450): only fits 2048x1357, NOT 1280x848,
+  // so destination fitting both must not falsely flag ambiguity.
+  const highRes = viewBasis(24, 2048, 1357, 1046, 693)
+  const normalRes = viewBasis(23, 1280, 848, 1046, 693)
+  const dragMismatch = findCoordinateBasisMismatch([{ x: 1450, y: 450 }, { x: 850, y: 450 }], highRes, [highRes, normalRes])
+  assert.deepEqual(dragMismatch, { stale: [], ambiguous: [] })
+
+  // Cross-task SPA views on the same URL with different scroll or structural layout must not compete.
+  const task4 = {
+    ...viewBasis(30, 1280, 848, 1046, 693),
+    scroll: { x: 0, y: 154 },
+    fingerprint: { layout: [{ tag: 'button', text: 'Zoom in +', x: 500, y: 200, w: 80, h: 30 }] },
+  }
+  const task3High = {
+    ...viewBasis(24, 2048, 1357, 1046, 693),
+    scroll: { x: 0, y: 80 },
+    fingerprint: { layout: [{ tag: 'button', text: 'Count shapes', x: 500, y: 200, w: 90, h: 30 }] },
+  }
+  assert.deepEqual(
+    findCoordinateBasisMismatch([{ x: 586, y: 610 }, { x: 862, y: 465 }], task4, [task4, task3High]),
+    { stale: [], ambiguous: [] },
+  )
+
+  // Identical context with two scales where both points fit both scales STILL reports ambiguity.
+  const task4High = {
+    ...viewBasis(31, 2048, 1357, 1046, 693),
+    scroll: { x: 0, y: 154 },
+    fingerprint: { layout: [{ tag: 'button', text: 'Zoom in +', x: 500, y: 200, w: 80, h: 30 }] },
+  }
+  const sameContext = findCoordinateBasisMismatch([{ x: 586, y: 610 }, { x: 862, y: 465 }], task4, [task4, task4High])
+  assert.equal(sameContext.ambiguous.length, 2)
+})
+
 test('CSS-space clicks do not depend on any stored image scale', () => {
   // The same CSS point must map identically no matter which screenshot basis
   // exists, which is why image-scale fixes must never touch space:"css".

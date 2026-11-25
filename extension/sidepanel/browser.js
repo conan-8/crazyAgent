@@ -22,21 +22,36 @@ import {
   normalizeClipboardEntry,
 } from './clipboard.js'
 import { checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs } from './capture.js'
-import { docsDocumentId, docsFetchExport } from './docs-export.js'
+import {
+  computePixelDiff,
+  drawAimMarkers,
+  drawRegionCoordinateLoupe,
+  drawViewportCoordinateGrid,
+  planRegionLoupe,
+  planViewportGrid,
+  shouldDrawViewportGrid,
+} from './coord-overlay.js'
+import { docsDocumentId, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from './docs-export.js'
 import { docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
 import { formatOutline, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
 import {
   docsTableAnchor,
+  docsTableAnchorCandidates,
+  docsTableBestAnchor,
   docsTableCellBackgroundEdits,
+  docsTableCellOrder,
   docsTableCellPlan,
   docsTableCreateHtml,
   docsTableFormatEdits,
+  docsTableHasVerticalMerge,
+  docsTableNavigationCandidates,
   docsTableNavigationPlan,
   docsTables,
   docsTableStructureRequest,
   parseDocsTableArgs,
   planDocsTableWrite,
   publicDocsTable,
+  resolveDocsTableCreateSpec,
   selectDocsTable,
   verifyDocsTableCellBackgroundBatch,
   verifyDocsTableDelete,
@@ -44,11 +59,12 @@ import {
   verifyDocsTableUnmerge,
   verifyDocsTableStructure,
   verifyDocsTableWrite,
+  verifyDocsTableWriteBatch,
 } from './docs-table.js'
 import { DialogManager } from './dialogs.js'
 import { docsFindReady, docsLiteralPositions, docsSameDocumentUrl, docsUrl } from './docs-ops.js'
 export { docsFontName, docsSameDocumentUrl, docsToolbarFont } from './docs-ops.js'
-import { executeFind, findProbe } from './find.js'
+import { executeFind, findProbe, findScrollScanProbe } from './find.js'
 import { createAgentCursor } from './agent-cursor.js'
 import { executeDrag as executeTrustedDrag, docsDragError, parseDragArgs } from './drag.js'
 import { executeDownload, executeUpload, pathInsideRoot } from './files.js'
@@ -77,6 +93,7 @@ import {
   findCoordinateBasisMismatch,
   resolveCanvasImageBasis,
   resolveImageBasis,
+  sameCoordinateContext,
 } from './views.js'
 export {
   canvasBasisError,
@@ -84,6 +101,7 @@ export {
   findCoordinateBasisMismatch,
   resolveCanvasImageBasis,
   resolveImageBasis,
+  sameCoordinateContext,
 } from './views.js'
 import {
   docsExportTextSnapshot,
@@ -819,7 +837,7 @@ async function glideToLabel(tab, target, options) {
 
 /** Dispatch a trusted left click at CSS viewport coordinates. */
 async function trustedClick(tabId, x, y, { glideMs } = {}) {
-  await agentCursor.moveTo(tabId, x, y, { press: true, maxMs: glideMs })
+  void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: glideMs ?? 140 })
   const base = { x, y, button: 'left', clickCount: 1 }
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
@@ -845,7 +863,7 @@ async function docsTrustedHover(tabId, x, y) {
 
 /** Revalidate after hover, then dispatch or settle the complete trusted click. */
 async function roleTrustedClick(tabId, x, y, hooks = {}) {
-  await agentCursor.moveTo(tabId, x, y, { press: true })
+  void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: 140 })
   const base = { x, y, button: 'left', clickCount: 1 }
   const release = () => chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
   let pressed = false
@@ -913,38 +931,56 @@ function syntheticWheelAtPoint(x, y, deltaX, deltaY) {
   return true
 }
 
+function dataUrlToBlob(dataUrl, fallbackMime = 'image/jpeg') {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return null
+  const header = dataUrl.slice(0, comma)
+  if (!/;base64$/i.test(header) || typeof atob !== 'function' || typeof Blob !== 'function') return null
+  const mimeMatch = /^data:([^;,]+)/i.exec(header)
+  const mimeType = mimeMatch?.[1] || fallbackMime
+  try {
+    const binary = atob(dataUrl.slice(comma + 1))
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    return new Blob([bytes], { type: mimeType })
+  } catch {
+    return null
+  }
+}
+
+async function decodeDataUrlBitmap(dataUrl) {
+  const blob = dataUrlToBlob(dataUrl) ?? await (await fetch(dataUrl)).blob()
+  return createImageBitmap(blob)
+}
+
+async function decodeImageBitmap(image) {
+  return decodeDataUrlBitmap(`data:${image.mimeType};base64,${image.data}`)
+}
+
 /**
- * Read a square CSS region as a small RGBA sample from a captured JPEG.
- * @param {{data: string, mimeType: string, width: number}} image
+ * Read a square CSS region as a small RGBA sample from a decoded bitmap.
+ * @param {ImageBitmap} bitmap
  * @param {{x: number, y: number, w: number, h: number}} rect
  * @param {number} cssPerImagePixel
  * @param {number} size
  */
-async function sampleRegion(image, rect, cssPerImagePixel, size = 64) {
-  const dataUrl = `data:${image.mimeType};base64,${image.data}`
-  const blob = await (await fetch(dataUrl)).blob()
-  const bitmap = await createImageBitmap(blob)
-  try {
-    const sx = Math.max(0, Math.round(rect.x / cssPerImagePixel))
-    const sy = Math.max(0, Math.round(rect.y / cssPerImagePixel))
-    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(rect.w / cssPerImagePixel)))
-    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(rect.h / cssPerImagePixel)))
-    const canvas = typeof OffscreenCanvas === 'function'
-      ? new OffscreenCanvas(size, size)
-      : (() => { const el = document.createElement('canvas'); el.width = size; el.height = size; return el })()
-    const context = canvas.getContext('2d', { willReadFrequently: true })
-    if (!context) throw new BrowserError('DIFF_FAILED', 'Could not sample the screenshot for pixel comparison')
-    context.drawImage(bitmap, sx, sy, sw, sh, 0, 0, size, size)
-    return context.getImageData(0, 0, size, size).data
-  } finally {
-    bitmap.close?.()
-  }
+function sampleBitmapRegion(bitmap, rect, cssPerImagePixel, size = 64) {
+  const sx = Math.max(0, Math.round(rect.x / cssPerImagePixel))
+  const sy = Math.max(0, Math.round(rect.y / cssPerImagePixel))
+  const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(rect.w / cssPerImagePixel)))
+  const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(rect.h / cssPerImagePixel)))
+  const canvas = typeof OffscreenCanvas === 'function'
+    ? new OffscreenCanvas(size, size)
+    : (() => { const el = document.createElement('canvas'); el.width = size; el.height = size; return el })()
+  const context = canvas.getContext('2d', { willReadFrequently: true })
+  if (!context) throw new BrowserError('DIFF_FAILED', 'Could not sample the screenshot for pixel comparison')
+  context.drawImage(bitmap, sx, sy, sw, sh, 0, 0, size, size)
+  return context.getImageData(0, 0, size, size).data
 }
 
 /**
- * Compare two captured views in a square region around a point. This is the
- * only reliable change signal for canvas/video surfaces, which emit no DOM
- * mutations.
+ * Compare two captured views in a square region around a point, falling back to
+ * a tight local window for small icon toggles (< 0.4% of a 240x240 region).
  * @param {{image: Record<string, any>, viewport: Record<string, any>} | undefined} before
  * @param {Record<string, any>} after
  * @param {number} cssX
@@ -952,25 +988,39 @@ async function sampleRegion(image, rect, cssPerImagePixel, size = 64) {
  * @param {number} radius
  */
 async function diffRegion(before, after, cssX, cssY, radius = 120) {
-  if (!before?.image?.data || !after?.image?.data) return { changed: false, percent: 0, mean: 0 }
-  const rect = { x: cssX - radius, y: cssY - radius, w: radius * 2, h: radius * 2 }
-  const beforeScale = before.viewport.width / before.image.width
-  const afterScale = after.viewport.width / after.image.width
-  const [left, right] = await Promise.all([
-    sampleRegion(before.image, rect, beforeScale),
-    sampleRegion(after.image, rect, afterScale),
-  ])
-  const total = left.length / 4
-  let changedPixels = 0
-  let sum = 0
-  for (let i = 0; i < left.length; i += 4) {
-    const delta = Math.abs(left[i] - right[i]) + Math.abs(left[i + 1] - right[i + 1]) + Math.abs(left[i + 2] - right[i + 2])
-    sum += delta
-    if (delta > 18) changedPixels += 1
+  const beforeImage = cleanImageFor(before?.image) ?? before?.image
+  const afterImage = cleanImageFor(after?.image) ?? after?.image
+  if (!beforeImage?.data || !afterImage?.data) return { changed: false, percent: 0, mean: 0 }
+  const beforeScale = before.viewport.width / beforeImage.width
+  const afterScale = after.viewport.width / afterImage.width
+  let beforeBitmap
+  let afterBitmap
+  try {
+    ;[beforeBitmap, afterBitmap] = await Promise.all([
+      decodeImageBitmap(beforeImage),
+      decodeImageBitmap(afterImage),
+    ])
+    const wideRect = { x: cssX - radius, y: cssY - radius, w: radius * 2, h: radius * 2 }
+    const wide = computePixelDiff(
+      sampleBitmapRegion(beforeBitmap, wideRect, beforeScale, 64),
+      sampleBitmapRegion(afterBitmap, wideRect, afterScale, 64),
+      { pixelThreshold: 18, percentThreshold: 0.4 },
+    )
+    if (!wide.changed && radius <= 160) {
+      const localRadius = Math.min(28, radius)
+      const localRect = { x: cssX - localRadius, y: cssY - localRadius, w: localRadius * 2, h: localRadius * 2 }
+      const local = computePixelDiff(
+        sampleBitmapRegion(beforeBitmap, localRect, beforeScale, 32),
+        sampleBitmapRegion(afterBitmap, localRect, afterScale, 32),
+        { pixelThreshold: 24, percentThreshold: 1.5 },
+      )
+      if (local.changed) return { ...local, local: true }
+    }
+    return wide
+  } finally {
+    beforeBitmap?.close?.()
+    afterBitmap?.close?.()
   }
-  const percent = Math.round((changedPixels / total) * 1000) / 10
-  const mean = Math.round((sum / (total * 3)) / 2.55 * 10) / 10
-  return { changed: percent >= 0.4, percent, mean }
 }
 
 /**
@@ -1974,30 +2024,55 @@ async function selectOption(label, wanted) {
 
 /**
  * Hover a labelled element: menus that open on hover become visible and
- * clickable in the returned view.
+ * clickable in the returned view. When `options.dispatch === false`, scrolls
+ * only if off-screen and returns viewport coordinates for trusted CDP hover.
  * @param {number} label
+ * @param {{dispatch?: boolean}} [options]
  */
-async function hoverLabelled(label) {
+async function hoverLabelled(label, options) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
   if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   const info = state?.infoById?.get(label) ?? {}
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-  await Promise.race([
-    new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-    new Promise(resolve => setTimeout(resolve, 60)),
-  ])
-  const rect = el.getBoundingClientRect()
-  const cx = Math.max(0, Math.min(window.innerWidth - 1, rect.left + rect.width / 2))
-  const cy = Math.max(0, Math.min(window.innerHeight - 1, rect.top + rect.height / 2))
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const margin = 4
+  const documentScrollTop = () => Math.round((document.scrollingElement || document.documentElement).scrollTop || 0)
+  const fullyVisible = box => box.width >= 1 && box.height >= 1
+    && box.top >= margin && box.left >= margin
+    && box.bottom <= vh - margin && box.right <= vw - margin
+  let rect = el.getBoundingClientRect()
+  const scrollFromY = documentScrollTop()
+  let scrolledIntoView = false
+  if (!fullyVisible(rect)) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+    scrolledIntoView = true
+    await Promise.race([
+      new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      new Promise(resolve => setTimeout(resolve, 60)),
+    ])
+    rect = el.getBoundingClientRect()
+  }
+  const scrollToY = documentScrollTop()
+  const scroll = { fromY: scrollFromY, toY: scrollToY, dy: scrollToY - scrollFromY }
+  if (rect.width < 1 || rect.height < 1) {
+    return { ok: false, code: 'NOT_VISIBLE', message: `Label ${label} has no visible box. Take a fresh screenshot.` }
+  }
+  const cx = Math.max(0, Math.min(vw - 1, rect.left + rect.width / 2))
+  const cy = Math.max(0, Math.min(vh - 1, rect.top + rect.height / 2))
+  const hovered = { label, tag: info.tag ?? el.tagName.toLowerCase(), role: info.role ?? '', text: info.text ?? '' }
+  if (options?.dispatch === false) {
+    return { ok: true, prepared: true, hovered, point: { x: cx, y: cy }, scroll, scrolledIntoView }
+  }
   const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0 }
   el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerType: 'mouse', isPrimary: true }))
-  el.dispatchEvent(new PointerEvent('pointerenter', { ...base, pointerType: 'mouse', isPrimary: true }))
+  el.dispatchEvent(new PointerEvent('pointerenter', { ...base, bubbles: false, pointerType: 'mouse', isPrimary: true }))
   el.dispatchEvent(new MouseEvent('mouseover', base))
+  el.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false }))
   el.dispatchEvent(new MouseEvent('mousemove', base))
   await new Promise(resolve => setTimeout(resolve, 220))
-  return { ok: true, hovered: { label, tag: info.tag ?? el.tagName.toLowerCase(), role: info.role ?? '', text: info.text ?? '' } }
+  return { ok: true, hovered, point: { x: cx, y: cy }, scroll, scrolledIntoView }
 }
 
 /** Remove a label overlay left on a page by an older extension version. */
@@ -2157,12 +2232,160 @@ async function decorateStaleLabelError(tab, error, preferText, freshLabels) {
 }
 
 /**
- * Click one labelled element by dispatching the pointer/mouse sequence a real
- * click produces, then report whether the page changed.
+ * Prepare, finish, abort, or synthetically dispatch a click on one labelled
+ * element, then report whether the page changed.
  * @param {number} label persistent label id
+ * @param {string} [confirmGuardPattern]
+ * @param {{phase?: 'prepare'|'finish'|'abort', obsToken?: string}} [options]
  */
-export async function clickLabelled(label, confirmGuardPattern) {
+export async function clickLabelled(label, confirmGuardPattern, options) {
   const __t0 = performance.now()
+  const phase = options?.phase
+  const obsMap = globalThis.__crazyagentClickObs ??= new Map()
+  if (phase === 'abort') {
+    const obs = obsMap.get(options?.obsToken)
+    if (obs) {
+      clearTimeout(obs.cleanupTimer)
+      try { obs.observer?.disconnect() } catch {}
+      obsMap.delete(options.obsToken)
+    }
+    return { ok: true, aborted: true }
+  }
+
+  const fingerprint = () => ({
+    url: location.href,
+    title: document.title,
+    scrollY: Math.round((document.scrollingElement || document.documentElement).scrollTop || 0),
+    textLen: (document.body?.innerText || '').length,
+    dialogs: document.querySelectorAll('dialog[open],[role="dialog"]:not([aria-hidden="true"]),[role="alertdialog"]').length,
+  })
+  // The agent cursor's one host element is bookkeeping, not page response. It can
+  // be re-added here if the page swapped its root; everything else about the
+  // cursor happens in a closed shadow root no observer can see.
+  const cursorSelector = '[data-crazyagent-cursor]'
+  const selfInjectedNode = node => node?.nodeType === 1 && typeof node.matches === 'function' && node.matches(cursorSelector)
+  const selfInjectedRecord = record => {
+    const target = record?.target
+    if (target?.nodeType === 1 && typeof target.matches === 'function' && target.matches(cursorSelector)) return true
+    const nodes = [...record?.addedNodes ?? [], ...record?.removedNodes ?? []]
+    return nodes.length > 0 && nodes.every(selfInjectedNode)
+  }
+  const pageMutations = records => {
+    let count = 0
+    for (const record of records) if (!selfInjectedRecord(record)) count += 1
+    return count
+  }
+
+  const collectOutcome = async obs => {
+    const __tSettleStart = performance.now()
+    await new Promise(resolve => {
+      let done = false
+      let quietTimer
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        clearTimeout(earlyTimer)
+        clearTimeout(quietTimer)
+        obs.observer.disconnect()
+        settle.disconnect()
+        resolve()
+      }
+      const timer = setTimeout(finish, 150)
+      let earlyTimer
+      if (obs.mutations > 0) {
+        if (obs.inPopupControl) quietTimer = setTimeout(finish, 45)
+        else earlyTimer = setTimeout(finish, 20)
+      }
+      const settle = new MutationObserver(records => {
+        if (pageMutations(records) === 0) return
+        if (obs.inPopupControl) {
+          clearTimeout(quietTimer)
+          quietTimer = setTimeout(finish, 45)
+          return
+        }
+        if (performance.now() - __tSettleStart > 20) finish()
+      })
+      settle.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+      setTimeout(() => settle.disconnect(), 160)
+    })
+
+    const after = fingerprint()
+    const signals = []
+    if (after.url !== obs.before.url) signals.push('url-change')
+    if (after.title !== obs.before.title) signals.push('title-change')
+    if (after.scrollY !== obs.before.scrollY) signals.push('scroll-change')
+    if (after.textLen !== obs.before.textLen) signals.push('text-change')
+    if (after.dialogs !== obs.before.dialogs) signals.push('dialog-change')
+    if (obs.mutations > 0) signals.push(`dom-mutations:${obs.mutations}`)
+    if ('checked' in obs.el) signals.push(`checked:${Boolean(obs.el.checked)}`)
+    const expanded = obs.el.getAttribute('aria-expanded')
+    if (expanded !== null) signals.push(`expanded:${expanded}`)
+    const selected = obs.el.getAttribute('aria-selected')
+    if (selected !== null) signals.push(`selected:${selected}`)
+
+    const inline = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DATA', 'DFN', 'EM', 'I', 'IMG', 'KBD', 'MARK', 'Q', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'U', 'VAR', 'WBR'])
+    const blocks = new Set()
+    for (const node of obs.added) {
+      let element = node.nodeType === 1 ? node : node.parentElement
+      while (element && inline.has(element.tagName) && element.parentElement
+        && !['BODY', 'HTML'].includes(element.parentElement.tagName)
+        && !element.id && !element.getAttribute('role')) element = element.parentElement
+      if (!element?.isConnected || selfInjectedNode(element) || /^(SCRIPT|STYLE|NOSCRIPT|HEAD|TITLE|BODY|HTML)$/u.test(element.tagName)) continue
+      blocks.add(element)
+    }
+    const topBlocks = [...blocks].filter(element => {
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) if (blocks.has(parent)) return false
+      return true
+    })
+    const newText = []
+    let newTextChars = 0
+    for (const element of topBlocks) {
+      if (newText.length >= 12 || newTextChars > 1_200) break
+      let visible = false
+      try {
+        const style = getComputedStyle(element)
+        const rect = element.getBoundingClientRect()
+        visible = style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
+          && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth
+      } catch {
+        visible = false
+      }
+      if (!visible && !element.closest('[role="alert"],[role="status"],[aria-live]')) continue
+      const text = String(element.innerText ?? element.textContent ?? '').replace(/\s+/gu, ' ').trim().slice(0, 300)
+      if (!text || newText.includes(text)) continue
+      newText.push(text)
+      newTextChars += text.length
+    }
+
+    return {
+      ok: true,
+      clicked: { label: obs.label, tag: obs.tag, role: obs.role, text: obs.text },
+      changed: signals.length > 0,
+      signals,
+      mutations: obs.mutations,
+      newText,
+      scroll: obs.scroll,
+      scrolledIntoView: obs.scrolledIntoView,
+      timings: {
+        resolveMs: obs.resolveMs,
+        rafMs: obs.rafMs,
+        dispatchMs: Math.round(__tSettleStart - obs.rafAt),
+        observeMs: Math.round(performance.now() - __tSettleStart),
+      },
+    }
+  }
+
+  if (phase === 'finish') {
+    const obs = obsMap.get(options?.obsToken)
+    if (!obs) {
+      return { ok: false, code: 'CLICK_FAILED', message: 'The click observation session expired; take a fresh view before trying again.' }
+    }
+    clearTimeout(obs.cleanupTimer)
+    obsMap.delete(options.obsToken)
+    return collectOutcome(obs)
+  }
+
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
   if (!el) {
@@ -2311,43 +2534,92 @@ export async function clickLabelled(label, confirmGuardPattern) {
     }
   }
 
-  const fingerprint = () => ({
-    url: location.href,
-    title: document.title,
-    scrollY: Math.round((document.scrollingElement || document.documentElement).scrollTop || 0),
-    textLen: (document.body?.innerText || '').length,
-    dialogs: document.querySelectorAll('dialog[open],[role="dialog"]:not([aria-hidden="true"]),[role="alertdialog"]').length,
-  })
-  const before = fingerprint()
-  // The agent cursor's one host element is bookkeeping, not page response. It can
-  // be re-added here if the page swapped its root; everything else about the
-  // cursor happens in a closed shadow root no observer can see.
-  const cursorSelector = '[data-crazyagent-cursor]'
-  const selfInjectedNode = node => node?.nodeType === 1 && typeof node.matches === 'function' && node.matches(cursorSelector)
-  const selfInjectedRecord = record => {
-    const target = record?.target
-    if (target?.nodeType === 1 && typeof target.matches === 'function' && target.matches(cursorSelector)) return true
-    const nodes = [...record?.addedNodes ?? [], ...record?.removedNodes ?? []]
-    return nodes.length > 0 && nodes.every(selfInjectedNode)
+  // Links and in-form submit buttons may unload the frame; observing would hang
+  // until the timeout. Report dispatch and let the tab-level wait confirm
+  // navigation. Standalone <button> elements default to type="submit" in HTML
+  // even with el.form === null, so only form-associated submitters skip the
+  // mutation observer.
+  const inForm = el.form !== null && el.form !== undefined
+  const navigationProne = tag === 'a'
+    || (tag === 'button' && inForm && el.type === 'submit')
+    || (tag === 'input' && inForm && (el.type === 'submit' || el.type === 'image'))
+  const inPopupControl = ['option', 'menuitem', 'menuitemcheckbox', 'menuitemradio'].includes(role)
+    || Boolean(el.closest?.('[role="listbox"],[role="menu"]'))
+
+  if (phase === 'prepare') {
+    let obsToken
+    if (!navigationProne) {
+      const obs = {
+        el,
+        label,
+        tag,
+        role,
+        text,
+        before: fingerprint(),
+        mutations: 0,
+        added: new Set(),
+        inPopupControl,
+        scroll,
+        scrolledIntoView,
+        resolveMs: Math.round(__tScroll - __t0),
+        rafMs: Math.round(__tRaf - __tScroll),
+        rafAt: __tRaf,
+      }
+      obs.observer = new MutationObserver(records => {
+        obs.mutations += pageMutations(records)
+        for (const record of records) {
+          if (selfInjectedRecord(record)) continue
+          if (record.type === 'childList') {
+            for (const node of record.addedNodes) obs.added.add(node)
+          } else if (record.type === 'characterData') obs.added.add(record.target)
+        }
+      })
+      obs.observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+      obsToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      obs.cleanupTimer = setTimeout(() => {
+        try { obs.observer.disconnect() } catch {}
+        obsMap.delete(obsToken)
+      }, 5_000)
+      obsMap.set(obsToken, obs)
+    }
+    return {
+      ok: true,
+      prepared: true,
+      clicked: { label, tag, role, text },
+      point: { x: cx, y: cy },
+      scroll,
+      scrolledIntoView,
+      navigationProne,
+      ...(obsToken ? { obsToken } : {}),
+    }
   }
-  const pageMutations = records => {
-    let count = 0
-    for (const record of records) if (!selfInjectedRecord(record)) count += 1
-    return count
+
+  const obs = {
+    el,
+    label,
+    tag,
+    role,
+    text,
+    before: fingerprint(),
+    mutations: 0,
+    added: new Set(),
+    inPopupControl,
+    scroll,
+    scrolledIntoView,
+    resolveMs: Math.round(__tScroll - __t0),
+    rafMs: Math.round(__tRaf - __tScroll),
+    rafAt: __tRaf,
   }
-  const __tDispatch = performance.now()
-  let mutations = 0
-  const added = new Set()
-  const observer = new MutationObserver(records => {
-    mutations += pageMutations(records)
+  obs.observer = new MutationObserver(records => {
+    obs.mutations += pageMutations(records)
     for (const record of records) {
       if (selfInjectedRecord(record)) continue
       if (record.type === 'childList') {
-        for (const node of record.addedNodes) added.add(node)
-      } else if (record.type === 'characterData') added.add(record.target)
+        for (const node of record.addedNodes) obs.added.add(node)
+      } else if (record.type === 'characterData') obs.added.add(record.target)
     }
   })
-  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+  obs.observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
 
   const base = {
     bubbles: true,
@@ -2371,122 +2643,16 @@ export async function clickLabelled(label, confirmGuardPattern) {
     el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 }))
     el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 }))
   } catch (error) {
-    observer.disconnect()
+    obs.observer.disconnect()
     return { ok: false, code: 'DISPATCH_FAILED', message: error instanceof Error ? error.message : String(error), clicked: { label, tag, role, text } }
   }
 
-  // Links and in-form submit buttons may unload the frame; observing would hang
-  // until the timeout. Report dispatch and let the tab-level wait confirm
-  // navigation. Standalone <button> elements default to type="submit" in HTML
-  // even with el.form === null, so only form-associated submitters skip the
-  // mutation observer.
-  const inForm = el.form !== null && el.form !== undefined
-  const navigationProne = tag === 'a'
-    || (tag === 'button' && inForm && el.type === 'submit')
-    || (tag === 'input' && inForm && (el.type === 'submit' || el.type === 'image'))
   if (navigationProne) {
-    observer.disconnect()
+    obs.observer.disconnect()
     return { ok: true, clicked: { label, tag, role, text }, changed: true, signals: ['navigation-possible'], mutations: 0, pendingNavigation: true, scroll, scrolledIntoView }
   }
 
-  // Resolve as soon as the page reacts, with a short ceiling. A click that
-  // changes nothing still costs the full window so the result is trustworthy.
-  // Clicking a popup option/menuitem often mutates selection state first and
-  // tears down the popup ~40-80ms later, so wait briefly for mutations to go
-  // quiet (still within the same 150ms ceiling) before capturing the view.
-  const inPopupControl = ['option', 'menuitem', 'menuitemcheckbox', 'menuitemradio'].includes(role)
-    || Boolean(el.closest?.('[role="listbox"],[role="menu"]'))
-  await new Promise(resolve => {
-    let done = false
-    let quietTimer
-    const finish = () => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      clearTimeout(quietTimer)
-      observer.disconnect()
-      settle.disconnect()
-      resolve()
-    }
-    const timer = setTimeout(finish, 150)
-    const settle = new MutationObserver(records => {
-      // A batch containing only self-injected overlay churn is not a response.
-      if (pageMutations(records) === 0) return
-      if (inPopupControl) {
-        clearTimeout(quietTimer)
-        quietTimer = setTimeout(finish, 45)
-        return
-      }
-      if (performance.now() - __tDispatch > 20) finish()
-    })
-    settle.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
-    setTimeout(() => settle.disconnect(), 160)
-  })
-
-  const after = fingerprint()
-  const signals = []
-  if (after.url !== before.url) signals.push('url-change')
-  if (after.title !== before.title) signals.push('title-change')
-  if (after.scrollY !== before.scrollY) signals.push('scroll-change')
-  if (after.textLen !== before.textLen) signals.push('text-change')
-  if (after.dialogs !== before.dialogs) signals.push('dialog-change')
-  if (mutations > 0) signals.push(`dom-mutations:${mutations}`)
-  if ('checked' in el) signals.push(`checked:${Boolean(el.checked)}`)
-  const expanded = el.getAttribute('aria-expanded')
-  if (expanded !== null) signals.push(`expanded:${expanded}`)
-  const selected = el.getAttribute('aria-selected')
-  if (selected !== null) signals.push(`selected:${selected}`)
-
-  const inline = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DATA', 'DFN', 'EM', 'I', 'IMG', 'KBD', 'MARK', 'Q', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'U', 'VAR', 'WBR'])
-  const blocks = new Set()
-  for (const node of added) {
-    let element = node.nodeType === 1 ? node : node.parentElement
-    while (element && inline.has(element.tagName) && element.parentElement
-      && !['BODY', 'HTML'].includes(element.parentElement.tagName)
-      && !element.id && !element.getAttribute('role')) element = element.parentElement
-    if (!element?.isConnected || selfInjectedNode(element) || /^(SCRIPT|STYLE|NOSCRIPT|HEAD|TITLE|BODY|HTML)$/u.test(element.tagName)) continue
-    blocks.add(element)
-  }
-  const topBlocks = [...blocks].filter(element => {
-    for (let parent = element.parentElement; parent; parent = parent.parentElement) if (blocks.has(parent)) return false
-    return true
-  })
-  const newText = []
-  let newTextChars = 0
-  for (const element of topBlocks) {
-    if (newText.length >= 12 || newTextChars > 1_200) break
-    let visible = false
-    try {
-      const style = getComputedStyle(element)
-      const rect = element.getBoundingClientRect()
-      visible = style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
-        && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth
-    } catch {
-      visible = false
-    }
-    if (!visible && !element.closest('[role="alert"],[role="status"],[aria-live]')) continue
-    const text = String(element.innerText ?? element.textContent ?? '').replace(/\s+/gu, ' ').trim().slice(0, 300)
-    if (!text || newText.includes(text)) continue
-    newText.push(text)
-    newTextChars += text.length
-  }
-
-  return {
-    ok: true,
-    clicked: { label, tag, role, text },
-    changed: signals.length > 0,
-    signals,
-    mutations,
-    newText,
-    scroll,
-    scrolledIntoView,
-    timings: {
-      resolveMs: Math.round(__tScroll - __t0),
-      rafMs: Math.round(__tRaf - __tScroll),
-      dispatchMs: Math.round(__tDispatch - __tRaf),
-      observeMs: Math.round(performance.now() - __tDispatch),
-    },
-  }
+  return collectOutcome(obs)
 }
 
 /**
@@ -2816,7 +2982,7 @@ function syntheticKeyPage(key, code, keyCode, modifiers) {
  * @param {{text: string|null, url: string|null, idle: boolean}} conditions
  * @param {number} timeoutMs
  */
-async function waitForConditionsPage(conditions, timeoutMs) {
+export async function waitForConditionsPage(conditions, timeoutMs) {
   const started = performance.now()
   const deadline = started + Math.max(0, Number(timeoutMs) || 0)
   let lastMutationAt = performance.now()
@@ -2827,12 +2993,24 @@ async function waitForConditionsPage(conditions, timeoutMs) {
   }
   const wantedText = typeof conditions.text === 'string' ? conditions.text.toLowerCase() : null
   const wantedUrl = typeof conditions.url === 'string' ? conditions.url : null
+  const matchUrl = () => {
+    if (wantedUrl === null) return true
+    if (/[?&#=%]/u.test(wantedUrl)) return String(location.href ?? '').includes(wantedUrl)
+    let originAndPath
+    try {
+      const parsed = new URL(String(location.href ?? ''))
+      originAndPath = `${parsed.origin}${parsed.pathname}`
+    } catch {
+      originAndPath = String(location.href ?? '').split(/[?#]/u)[0]
+    }
+    return originAndPath.includes(wantedUrl)
+  }
   const check = () => {
     if (wantedText !== null) {
       const bodyText = String(document.body?.innerText ?? '').toLowerCase()
       if (!bodyText.includes(wantedText)) return false
     }
-    if (wantedUrl !== null && !String(location.href).includes(wantedUrl)) return false
+    if (!matchUrl()) return false
     if (conditions.idle === true && performance.now() - lastMutationAt < 300) return false
     return true
   }
@@ -3164,7 +3342,7 @@ function focusTypingTarget(label, mode) {
  * @param {number} pages
  * @param {number|null} amountPx
  */
-async function scrollPage(direction, pages, amountPx) {
+export async function scrollPage(direction, pages, amountPx, atCssX = null, atCssY = null) {
   const vertical = direction === 'up' || direction === 'down'
   const sign = direction === 'down' || direction === 'right' ? 1 : -1
   const doc = document.scrollingElement || document.documentElement
@@ -3175,15 +3353,32 @@ async function scrollPage(direction, pages, amountPx) {
     : (Number.isFinite(pages) && Number(pages) > 0 ? Number(pages) : 0.85) * (vertical ? vh : vw)
   const px = Math.max(1, Math.round(requested))
 
+  const parentOf = node => node?.parentElement ?? node?.getRootNode?.()?.host ?? null
+  const deepHit = (x, y) => {
+    let hit = document.elementFromPoint(x, y)
+    for (let depth = 0; depth < 16 && hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function'; depth += 1) {
+      const nested = hit.shadowRoot.elementFromPoint(x, y)
+      if (!nested || nested === hit) break
+      hit = nested
+    }
+    return hit
+  }
   const canScroll = (el) => {
     if (!el || el.nodeType !== 1) return false
+    const hasRoom = vertical ? el.scrollHeight > el.clientHeight + 1 : el.scrollWidth > el.clientWidth + 1
+    if (!hasRoom) return false
     const style = getComputedStyle(el)
-    if (vertical) {
-      return (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay')
-        && el.scrollHeight > el.clientHeight + 1
+    const overflow = vertical ? style.overflowY : style.overflowX
+    if (el === doc) {
+      if (overflow === 'hidden' || overflow === 'clip') return false
+      if (overflow === 'visible' && document.body && document.body !== el) {
+        const bodyStyle = getComputedStyle(document.body)
+        const bodyOverflow = vertical ? bodyStyle.overflowY : bodyStyle.overflowX
+        if (bodyOverflow === 'hidden' || bodyOverflow === 'clip') return false
+      }
+      return true
     }
-    return (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay')
-      && el.scrollWidth > el.clientWidth + 1
+    return overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
   }
   const position = (el) => vertical ? el.scrollTop : el.scrollLeft
   const maximum = (el) => Math.max(0, vertical ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth)
@@ -3207,31 +3402,44 @@ async function scrollPage(direction, pages, amountPx) {
     return `${tag}${id || cls}${role ? `[role=${role}]` : ''}`
   }
 
-  let target = doc
-  if (!canScroll(doc) || atEdge(doc)) {
-    let best = null
-    const seen = new Set()
-    const points = [
-      [vw / 2, vh / 2],
-      [vw / 2, vh * 0.25],
-      [vw / 2, vh * 0.75],
-      [vw * 0.2, vh / 2],
-      [vw * 0.8, vh / 2],
-    ]
-    for (const [x, y] of points) {
-      let el = document.elementFromPoint(x, y)
-      while (el && el !== document.documentElement) {
-        if (!seen.has(el)) {
-          seen.add(el)
-          if (canScroll(el) && !atEdge(el)) {
-            const area = visibleArea(el)
-            if (best === null || area > best.area) best = { el, area }
-          }
-        }
-        el = el.parentElement
+  let target = null
+  if (Number.isFinite(atCssX) && Number.isFinite(atCssY)) {
+    let el = deepHit(atCssX, atCssY)
+    while (el && el !== document.documentElement && el !== doc) {
+      if (canScroll(el) && !atEdge(el)) {
+        target = el
+        break
       }
+      el = parentOf(el)
     }
-    if (best !== null) target = best.el
+  }
+  if (!target) {
+    target = doc
+    if (!canScroll(doc) || atEdge(doc)) {
+      let best = null
+      const seen = new Set()
+      const points = [
+        [vw / 2, vh / 2],
+        [vw / 2, vh * 0.25],
+        [vw / 2, vh * 0.75],
+        [vw * 0.2, vh / 2],
+        [vw * 0.8, vh / 2],
+      ]
+      for (const [x, y] of points) {
+        let el = deepHit(x, y)
+        while (el && el !== document.documentElement) {
+          if (!seen.has(el)) {
+            seen.add(el)
+            if (canScroll(el) && !atEdge(el)) {
+              const area = visibleArea(el)
+              if (best === null || area > best.area) best = { el, area }
+            }
+          }
+          el = parentOf(el)
+        }
+      }
+      if (best !== null) target = best.el
+    }
   }
 
   const before = position(target)
@@ -3480,12 +3688,62 @@ function bytesToBase64(bytes) {
   return btoa(binary)
 }
 
+function base64ByteLength(base64) {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding)
+}
+
+function makeCanvas(width, height) {
+  // HTMLCanvasElement.toDataURL('image/jpeg') is ~20-35x faster than OffscreenCanvas.convertToBlob in Chromium;
+  // Node tests leave document undefined and mock OffscreenCanvas.
+  if (typeof document?.createElement === 'function') {
+    const element = document.createElement('canvas')
+    element.width = width
+    element.height = height
+    return element
+  }
+  if (typeof OffscreenCanvas === 'function') return new OffscreenCanvas(width, height)
+  throw new BrowserError('CAPTURE_ENCODE', 'No 2D canvas surface is available for screenshot encoding')
+}
+
+async function encodeCanvasJpeg(canvas, quality) {
+  if (typeof canvas.toDataURL === 'function') {
+    const url = canvas.toDataURL('image/jpeg', quality)
+    const prefix = 'data:image/jpeg;base64,'
+    if (typeof url === 'string' && url.startsWith(prefix)) {
+      const data = url.slice(prefix.length)
+      return {
+        data,
+        mimeType: 'image/jpeg',
+        width: canvas.width,
+        height: canvas.height,
+        bytes: base64ByteLength(data),
+      }
+    }
+  }
+  const blob = typeof canvas.convertToBlob === 'function'
+    ? await canvas.convertToBlob({ type: 'image/jpeg', quality })
+    : await new Promise((resolve, reject) => {
+        canvas.toBlob(value => value ? resolve(value) : reject(new Error('canvas.toBlob returned null')), 'image/jpeg', quality)
+      })
+  const buffer = await blob.arrayBuffer()
+  return {
+    data: bytesToBase64(new Uint8Array(buffer)),
+    mimeType: 'image/jpeg',
+    width: canvas.width,
+    height: canvas.height,
+    bytes: buffer.byteLength,
+  }
+}
+
 /**
  * @param {string} dataUrl
  * @param {number} maxWidth
  * @param {number} quality
+ * @param {{hitboxes?: {labels: Array<any>, viewportWidth: number}, viewportGrid?: boolean, regionLoupe?: Record<string, any>}} [options]
  */
-async function compressDataUrl(dataUrl, maxWidth, quality, hitboxes) {
+async function compressDataUrl(dataUrl, maxWidth, quality, options = {}) {
+  const { hitboxes, viewportGrid, regionLoupe } = options && typeof options === 'object' ? options : {}
   const started = performance.now()
   const comma = dataUrl.indexOf(',')
   if (comma < 0) throw new BrowserError('CAPTURE_FORMAT', 'The screenshot data URL is malformed')
@@ -3494,8 +3752,7 @@ async function compressDataUrl(dataUrl, maxWidth, quality, hitboxes) {
 
   let bitmap
   try {
-    const blob = await (await fetch(dataUrl)).blob()
-    bitmap = await createImageBitmap(blob)
+    bitmap = await decodeDataUrlBitmap(dataUrl)
   } catch (error) {
     throw new BrowserError('CAPTURE_DECODE', `Could not decode the screenshot: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -3503,64 +3760,132 @@ async function compressDataUrl(dataUrl, maxWidth, quality, hitboxes) {
   const sourceHeight = bitmap.height
   const target = scaleDimensions(sourceWidth, sourceHeight, maxWidth)
 
+  const canDrawCanvas = typeof OffscreenCanvas === 'function' || typeof document?.createElement === 'function'
+  const wantsOverlay = Boolean(hitboxes || viewportGrid || regionLoupe)
   const unchanged = sourceIsJpeg && target.width === sourceWidth && target.height === sourceHeight
-  if (unchanged && !hitboxes) {
+  if (unchanged && (!wantsOverlay || !canDrawCanvas)) {
     bitmap.close?.()
     return {
       data: sourceBase64,
       mimeType: 'image/jpeg',
       width: sourceWidth,
       height: sourceHeight,
-      bytes: Math.floor((sourceBase64.length * 3) / 4),
+      bytes: base64ByteLength(sourceBase64),
       encodeMs: Math.round(performance.now() - started),
       reencoded: false,
     }
   }
 
-  const canvas = typeof OffscreenCanvas === 'function'
-    ? new OffscreenCanvas(target.width, target.height)
-    : (() => {
-      const element = document.createElement('canvas')
-      element.width = target.width
-      element.height = target.height
-      return element
-    })()
-  const context = canvas.getContext('2d')
-  if (!context) {
-    bitmap.close?.()
-    throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for screenshot compression')
-  }
-  context.imageSmoothingEnabled = true
-  context.imageSmoothingQuality = 'medium'
-  context.drawImage(bitmap, 0, 0, target.width, target.height)
-  bitmap.close?.()
+  try {
+    const canvas = makeCanvas(target.width, target.height)
+    const context = canvas.getContext('2d')
+    if (!context) throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for screenshot compression')
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'low'
+    context.drawImage(bitmap, 0, 0, target.width, target.height)
 
-  const encode = async () => {
-    let blob
-    if (typeof canvas.convertToBlob === 'function') {
-      blob = await canvas.convertToBlob({ type: 'image/jpeg', quality })
-    } else {
-      blob = await new Promise((resolve, reject) => {
-        canvas.toBlob(value => value ? resolve(value) : reject(new Error('canvas.toBlob returned null')), 'image/jpeg', quality)
-      })
-    }
-    const buffer = await blob.arrayBuffer()
-    return {
-      data: bytesToBase64(new Uint8Array(buffer)),
-      mimeType: 'image/jpeg',
-      width: target.width,
-      height: target.height,
-      bytes: buffer.byteLength,
+    const encode = async (targetCanvas = canvas, encodeQuality = quality) => ({
+      ...(await encodeCanvasJpeg(targetCanvas, encodeQuality)),
       encodeMs: Math.round(performance.now() - started),
       reencoded: true,
+    })
+    if (!wantsOverlay || !canDrawCanvas) return await encode()
+    const clean = unchanged
+      ? { data: sourceBase64, mimeType: 'image/jpeg', width: sourceWidth, height: sourceHeight, bytes: base64ByteLength(sourceBase64) }
+      : await encode()
+
+    if (regionLoupe) {
+      const plan = planRegionLoupe({
+        sourceWidth,
+        sourceHeight,
+        ...regionLoupe,
+        maxCanvasDim: Math.min(maxWidth, regionLoupe.maxCanvasDim ?? 920),
+      })
+      const loupeCanvas = makeCanvas(plan.canvasWidth, plan.canvasHeight)
+      const loupeContext = loupeCanvas.getContext('2d')
+      if (!loupeContext) throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for region coordinate loupe')
+      drawRegionCoordinateLoupe(loupeContext, bitmap, plan)
+      const encoded = await encode(loupeCanvas, 0.9)
+      return {
+        ...encoded,
+        clean,
+        coordGrid: {
+          kind: 'region',
+          space: plan.space,
+          ...(plan.viewId !== undefined ? { viewId: plan.viewId } : {}),
+          majorStep: plan.majorStep,
+          minorStep: plan.minorStep,
+          zoom: plan.zoom,
+        },
+      }
     }
+
+    let coordGrid
+    if (viewportGrid) {
+      const gridPlan = planViewportGrid(target.width, target.height)
+      drawViewportCoordinateGrid(context, gridPlan)
+      coordGrid = {
+        kind: 'viewport',
+        space: 'image',
+        majorStep: gridPlan.majorStep,
+        minorStep: gridPlan.minorStep,
+      }
+    }
+    if (hitboxes) {
+      drawHitboxes(context, hitboxes.labels, target.width / hitboxes.viewportWidth)
+    }
+    return {
+      ...await encode(),
+      clean,
+      ...(coordGrid ? { coordGrid } : {}),
+    }
+  } finally {
+    bitmap.close?.()
   }
-  if (!hitboxes) return encode()
-  const clean = unchanged
-    ? { data: sourceBase64, mimeType: 'image/jpeg', width: sourceWidth, height: sourceHeight, bytes: Math.floor((sourceBase64.length * 3) / 4) }
-    : await encode()
-  drawHitboxes(context, hitboxes.labels, target.width / hitboxes.viewportWidth)
-  return { ...await encode(), clean }
+}
+
+/**
+ * Paint missed-click aim reticles onto a returned model screenshot after pixel
+ * diffing concludes NO VISIBLE CHANGE, keeping clean `displayImage` untouched.
+ * @param {number} tabId
+ * @param {Record<string, any>} shot
+ * @param {Array<{kind: 'click', cssX: number, cssY: number}>} missedMarkers
+ * @param {number} quality
+ */
+async function annotateMissedClickImage(tabId, shot, missedMarkers, quality) {
+  if ((typeof OffscreenCanvas !== 'function' && typeof document?.createElement !== 'function')
+    || !shot?.image?.data
+    || !Number(shot?.viewport?.width)
+    || !Array.isArray(missedMarkers)
+    || missedMarkers.length === 0) {
+    return
+  }
+  const originalClean = cleanImageFor(shot.image) ?? {
+    data: shot.image.data,
+    mimeType: shot.image.mimeType,
+    width: shot.image.width,
+    height: shot.image.height,
+    bytes: shot.image.bytes,
+  }
+  let bitmap
+  try {
+    bitmap = await decodeImageBitmap(shot.image)
+    const canvas = makeCanvas(shot.image.width, shot.image.height)
+    const context = canvas.getContext('2d')
+    if (!context) return
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    drawAimMarkers(context, missedMarkers, shot.image.width / shot.viewport.width, shot.image.width, shot.image.height)
+    const annotated = await encodeCanvasJpeg(canvas, quality)
+    rememberCleanImage(annotated, originalClean)
+    shot.image = { ...shot.image, data: annotated.data, bytes: annotated.bytes, reencoded: true }
+    shot.aimMarker = { kind: 'click', count: missedMarkers.length }
+    const stored = lastViewByTab.get(tabId)
+    if (stored?.image && Number(stored.viewId) === Number(shot.viewId)) {
+      stored.image = { ...stored.image, data: annotated.data }
+    }
+  } finally {
+    bitmap?.close?.()
+  }
 }
 
 /**
@@ -3602,7 +3927,7 @@ const cleanImages = new Map()
 
 function rememberCleanImage(image, clean) {
   cleanImages.set(image.data, clean)
-  while (cleanImages.size > 4) cleanImages.delete(cleanImages.keys().next().value)
+  while (cleanImages.size > 8) cleanImages.delete(cleanImages.keys().next().value)
 }
 
 /** @returns {{data: string, mimeType: string, width: number, height: number, bytes: number} | undefined} */
@@ -3687,7 +4012,7 @@ function resolveScreenshotRegion(tab, metrics, request) {
   }
   const scale = request.space === 'image' ? basis.viewport.width / basis.imageWidth : 1
   const region = mapScreenshotRegion(request.region, request.space, metrics.viewport, scale)
-  return { region, ...(basis ? { basis: basisSummary(basis) } : {}) }
+  return { region, scale, ...(basis ? { basis: basisSummary(basis) } : {}) }
 }
 
 function restorePageScroll(x, y) {
@@ -3881,8 +4206,9 @@ async function clipboardImageFromBlob(blob, maxDim = CLIPBOARD_IMAGE_MAX_DIM) {
  * @param {boolean} [retried]
  * @param {number} [delayMs] page-side delay before labelling and capturing
  * @param {ReturnType<typeof parseScreenshotArgs>} [captureRequest]
+ * @param {{afterCoordAction?: boolean}} [overlayOptions]
  */
-async function snapshot(detail, settings, retried = false, delayMs = 0, captureRequest) {
+async function snapshot(detail, settings, retried = false, delayMs = 0, captureRequest, overlayOptions) {
   const request = captureRequest ?? { scope: 'viewport', space: 'image', toClipboard: false }
   const started = performance.now()
   const windowId = await getWindowId()
@@ -3909,7 +4235,7 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     captured = await agentCursor.whileHidden(tab.id, () => capturePageImage(tab, metrics, request, resolved.region))
     const tabAfter = await getActiveTab(windowId)
     if ((tabAfter.id !== tab.id || tabAfter.url !== tab.url) && !retried) {
-      return snapshot(detail, settings, true, 0, request)
+      return snapshot(detail, settings, true, 0, request, overlayOptions)
     }
     if (tabAfter.id !== tab.id || tabAfter.url !== tab.url) {
       throw new BrowserError('STALE_TAB', 'The tab changed during capture; no clipboard content was stored.')
@@ -3921,7 +4247,7 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     captured = await agentCursor.whileHidden(tab.id, () => captureViewportImage(windowId, tab, quality))
     const tabAfter = await getActiveTab(windowId)
     if ((tabAfter.id !== tab.id || (tab.url && tabAfter.url && tabAfter.url !== tab.url)) && !retried) {
-      return snapshot(detail, settings, true, 0, request)
+      return snapshot(detail, settings, true, 0, request, overlayOptions)
     }
     const labelStarted = performance.now()
     labelled = await labelAllFrames(tab.id, LABEL_LIMIT)
@@ -3933,7 +4259,28 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
   const hitboxes = !special && metrics.labels.length > 0
     ? { labels: await hitboxesForImage(tab.id, metrics.labels), viewportWidth: metrics.viewport.width }
     : undefined
-  const { clean: cleanImage, ...image } = await compressDataUrl(captured.dataUrl, maxWidth, quality, hitboxes)
+  const viewportGrid = !special && shouldDrawViewportGrid({
+    labels: metrics.labels,
+    surfaces: metrics.surfaces,
+    viewport: metrics.viewport,
+    afterCoordAction: overlayOptions?.afterCoordAction === true,
+    isCanvasEditor: Boolean(canvasEditorForUrl(metrics.url || tab.url)),
+  })
+  const regionLoupe = request.scope === 'region' && !request.toClipboard && resolved.region
+    ? {
+        regionCss: resolved.region,
+        space: request.space,
+        cssPerImagePx: resolved.scale ?? 1,
+        viewId: resolved.basis?.viewId,
+        maxCanvasDim: detail === 'high' ? 1024 : detail === 'fast' ? 600 : 920,
+        targetMinLongEdge: detail === 'fast' ? 360 : 480,
+      }
+    : undefined
+  const { clean: cleanImage, coordGrid, ...image } = await compressDataUrl(captured.dataUrl, maxWidth, quality, {
+    hitboxes,
+    viewportGrid,
+    regionLoupe,
+  })
   if (cleanImage) rememberCleanImage(image, cleanImage)
   const scroll = lastScrollFor(tab.id, metrics.url) ?? metrics.scroll
   const isViewport = request.scope === 'viewport'
@@ -4014,6 +4361,7 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     labelCount: isViewport ? metrics.labels.length : 0,
     labelMs,
     image: { ...image, cssPerImagePixel },
+    ...(coordGrid && isViewport ? { coordGrid } : {}),
     ...(special ? {
       capture: {
         scope: request.scope,
@@ -4021,6 +4369,7 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
         cssWidth: captured.cssSize.width,
         cssHeight: captured.cssSize.height,
         ...(resolved.region ? { region: resolved.region } : {}),
+        ...(coordGrid && !isViewport ? { coordGrid } : {}),
       },
     } : {}),
     ...(resolved.basis ? { basis: resolved.basis } : {}),
@@ -4494,14 +4843,14 @@ async function buildActionView(tab, settings, requested, options = {}) {
     }
   }
   if (requested === 'full') {
-    const shot = await snapshot('normal', settings)
+    const shot = await snapshot('normal', settings, false, 0, undefined, options.snapshotOptions)
     return { mode: 'full', payload: shot }
   }
   // compact or auto: one labels-only pass decides and feeds the delta
   const labelled = await labelOnly(tab)
   const stored = lastViewByTab.get(tab.id)
   if (requested === 'auto' && autoEscalate(stored, labelled.metrics)) {
-    const shot = await snapshot('normal', settings)
+    const shot = await snapshot('normal', settings, false, 0, undefined, options.snapshotOptions)
     return { mode: 'full', payload: shot }
   }
   const delta = labelDelta(stored?.labels ?? [], labelled.labels)
@@ -4589,30 +4938,39 @@ async function buildBatchView(tab, settings, requested) {
 /**
  * @param {import('./protocol.js').Settings} settings
  */
-async function scroll(settings, direction, pages, amountPx, atX, atY) {
+async function scroll(settings, direction, pages, amountPx, atX, atY, viewArg) {
   if (!['up', 'down', 'left', 'right'].includes(direction)) {
     throw new BrowserError('BAD_DIRECTION', 'direction must be one of up, down, left, or right')
   }
+  const viewMode = parseViewArg({ view: viewArg }, 'full')
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
   const metrics = await runInTab(tab.id, pageMetrics, [])
   const pixels = computeScrollPixels(direction, pages, amountPx, metrics.viewport)
-  const scrollInfo = await runInTab(tab.id, scrollPage, [direction, pages ?? 0.85, Number.isFinite(amountPx) ? Number(amountPx) : null])
+  let atCssX = null
+  let atCssY = null
+  const lastView = lastViewByTab.get(tab.id)
+  if (Number.isFinite(Number(atX)) && Number.isFinite(Number(atY)) && lastView?.image?.width) {
+    const scale = lastView.viewport.width / lastView.image.width
+    atCssX = Math.max(0, Math.min(metrics.viewport.width - 1, Math.round(Number(atX) * scale)))
+    atCssY = Math.max(0, Math.min(metrics.viewport.height - 1, Math.round(Number(atY) * scale)))
+  }
+  const scrollInfo = await runInTab(tab.id, scrollPage, [
+    direction,
+    pages ?? 0.85,
+    Number.isFinite(amountPx) ? Number(amountPx) : null,
+    atCssX,
+    atCssY,
+  ])
   const beforeX = metrics.scroll.x
   const beforeY = metrics.scroll.y
   let wheelUsed = false
   if (Math.abs(scrollInfo.moved.dx) < 1 && Math.abs(scrollInfo.moved.dy) < 1) {
     // Canvas apps keep their own scroll state; a trusted wheel is what their
     // handlers expect. Synthetic wheel is the fallback if DevTools is attached.
-    let centerX = Math.round(metrics.viewport.width / 2)
-    let centerY = Math.round(metrics.viewport.height / 2)
-    const lastView = lastViewByTab.get(tab.id)
-    if (Number.isFinite(Number(atX)) && Number.isFinite(Number(atY)) && lastView?.image?.width) {
-      const scale = lastView.viewport.width / lastView.image.width
-      centerX = Math.max(0, Math.min(metrics.viewport.width - 1, Math.round(Number(atX) * scale)))
-      centerY = Math.max(0, Math.min(metrics.viewport.height - 1, Math.round(Number(atY) * scale)))
-    }
+    const centerX = atCssX ?? Math.round(metrics.viewport.width / 2)
+    const centerY = atCssY ?? Math.round(metrics.viewport.height / 2)
     const deltaX = direction === 'left' ? -pixels : direction === 'right' ? pixels : 0
     const deltaY = direction === 'up' ? -pixels : direction === 'down' ? pixels : 0
     try {
@@ -4646,6 +5004,28 @@ async function scroll(settings, direction, pages, amountPx, atX, atY) {
       op: 'scroll',
       changed: Math.abs(moved.dx) >= 1 || Math.abs(moved.dy) >= 1,
       signals: [],
+      scroll,
+      moved,
+      wheel: wheelUsed,
+      requestedPixels: pixels,
+      container: scrollInfo.container,
+    }
+  }
+  if (viewMode === 'compact' || viewMode === 'none') {
+    const changed = Math.abs(moved.dx) >= 1 || Math.abs(moved.dy) >= 1
+    if (changed) {
+      const stored = lastViewByTab.get(tab.id)
+      if (stored?.image) delete stored.image
+      imageBasesByTab.delete(tab.id)
+    }
+    const { payload } = await buildActionView(tab, settings, viewMode, {
+      changed,
+      signals: [],
+      derive: () => ({ changed, signals: [] }),
+    })
+    return {
+      ...payload,
+      op: 'scroll',
       scroll,
       moved,
       wheel: wheelUsed,
@@ -5103,7 +5483,7 @@ export function formatTabCandidates(tabs, limit = 5) {
     .join('; ')
 }
 
-const PLACE_SOURCES = ['shortcuts', 'bookmarks', 'history']
+const PLACE_SOURCES = ['shortcuts', 'bookmarks', 'history', 'recently_closed']
 const DEFAULT_PLACES_LIMIT = 8
 
 /**
@@ -5125,7 +5505,7 @@ export function parsePlacesArgs(args = {}) {
   const sources = args.sources === undefined ? [...PLACE_SOURCES] : args.sources
   if (!Array.isArray(sources) || sources.length === 0 || sources.length > PLACE_SOURCES.length
     || sources.some(source => !PLACE_SOURCES.includes(source)) || new Set(sources).size !== sources.length) {
-    throw new BrowserError('BAD_PLACES', 'sources must be a non-empty unique subset of shortcuts, bookmarks, and history')
+    throw new BrowserError('BAD_PLACES', 'sources must be a non-empty unique subset of shortcuts, bookmarks, history, and recently_closed')
   }
   const limit = args.limit === undefined ? DEFAULT_PLACES_LIMIT : args.limit
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
@@ -5145,6 +5525,33 @@ function httpPlaceUrl(value) {
   }
 }
 
+/**
+ * Whether an HTTP(S) URL is a search-engine results page rather than a direct destination.
+ * @param {unknown} value
+ */
+export function isSearchEngineResultUrl(value) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  try {
+    const parsed = new URL(value)
+    const host = parsed.hostname.toLowerCase()
+    const path = parsed.pathname.toLowerCase()
+    const hasQ = parsed.searchParams.has('q')
+    if (/^(?:www\.)?google\.[a-z.]+$/u.test(host) && path === '/search' && hasQ) return true
+    if (/^(?:www\.)?bing\.com$/u.test(host) && path === '/search' && hasQ) return true
+    if (/^(?:www\.|html\.|lite\.)?duckduckgo\.com$/u.test(host) && hasQ) return true
+    if (host === 'search.yahoo.com' && (path.startsWith('/search') || parsed.searchParams.has('p'))) return true
+    if (host === 'search.brave.com' && (path === '/search' || hasQ)) return true
+    if (host === 'kagi.com' && path === '/search' && hasQ) return true
+    if (/^(?:www\.)?ecosia\.org$/u.test(host) && path === '/search' && hasQ) return true
+    if (/^(?:www\.)?startpage\.com$/u.test(host) && (path === '/sp/search' || path === '/do/search')) return true
+    if (/^(?:www\.)?yandex\.[a-z.]+$/u.test(host) && path === '/search' && parsed.searchParams.has('text')) return true
+    if (/^(?:www\.)?baidu\.com$/u.test(host) && path === '/s' && parsed.searchParams.has('wd')) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
 /** @param {Array<Record<string, any>>} nodes @param {Array<Record<string, any>>} [output] */
 function flattenBookmarks(nodes, output = []) {
   for (const node of Array.isArray(nodes) ? nodes : []) {
@@ -5154,7 +5561,7 @@ function flattenBookmarks(nodes, output = []) {
   return output
 }
 
-/** @param {'shortcuts'|'bookmarks'|'history'} source @param {Record<string, any>} item */
+/** @param {'shortcuts'|'bookmarks'|'history'|'recently_closed'} source @param {Record<string, any>} item */
 function normalizePlace(source, item) {
   const url = httpPlaceUrl(item?.url)
   if (url === undefined) return undefined
@@ -5165,6 +5572,7 @@ function normalizePlace(source, item) {
     if (Number.isFinite(item.lastVisitTime)) place.lastVisitTime = item.lastVisitTime
   }
   if (source === 'bookmarks' && Number.isFinite(item.dateAdded)) place.dateAdded = item.dateAdded
+  if (source === 'recently_closed' && Number.isFinite(item.lastClosedTime)) place.lastClosedTime = item.lastClosedTime
   return place
 }
 
@@ -5175,6 +5583,7 @@ function normalizePlace(source, item) {
  */
 export async function searchPlaces(args = {}, api = chrome) {
   const request = parsePlacesArgs(args)
+  const explicitSources = Array.isArray(args?.sources)
   const groups = await Promise.all(request.sources.map(async source => {
     let items
     try {
@@ -5188,17 +5597,48 @@ export async function searchPlaces(args = {}, api = chrome) {
         items = request.query
           ? await api.bookmarks.search(request.query)
           : flattenBookmarks(await api.bookmarks.getTree())
+      } else if (source === 'recently_closed') {
+        if (!api?.sessions || typeof api.sessions.getRecentlyClosed !== 'function') {
+          if (explicitSources && args.sources.includes('recently_closed')) {
+            throw new Error('sessions API is unavailable')
+          }
+          items = []
+        } else {
+          const needle = request.query.toLowerCase()
+          const sessions = await api.sessions.getRecentlyClosed({ maxResults: 25 })
+          const expanded = []
+          for (const session of Array.isArray(sessions) ? sessions : []) {
+            const lastClosedTime = Number.isFinite(session?.lastModified) ? session.lastModified * 1000 : undefined
+            if (session?.tab) expanded.push({ ...session.tab, lastClosedTime })
+            if (Array.isArray(session?.window?.tabs)) {
+              for (const tabItem of session.window.tabs) expanded.push({ ...tabItem, lastClosedTime })
+            }
+          }
+          items = expanded.filter(item => !needle
+            || String(item?.title ?? '').toLowerCase().includes(needle)
+            || String(item?.url ?? '').toLowerCase().includes(needle))
+        }
       } else {
-        items = await api.history.search({ text: request.query, maxResults: request.limit })
+        const maxResults = Math.min(100, Math.max(request.limit * 4, 20))
+        items = await api.history.search({ text: request.query, maxResults })
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       throw new BrowserError('PLACES_UNAVAILABLE', `Could not read ${source}: ${message}`)
     }
-    return (Array.isArray(items) ? items : [])
+    const normalized = (Array.isArray(items) ? items : [])
       .map(item => normalizePlace(source, item))
       .filter(Boolean)
-      .slice(0, request.limit)
+    if (source === 'history') {
+      const direct = []
+      const search = []
+      for (const place of normalized) {
+        if (isSearchEngineResultUrl(place.url)) search.push(place)
+        else direct.push(place)
+      }
+      return [...direct, ...search].slice(0, request.limit)
+    }
+    return normalized.slice(0, request.limit)
   }))
   const places = groups.flat()
   return {
@@ -5383,7 +5823,9 @@ function recordImageInvalidation(tab, reason, layout) {
  */
 function recordImageBasis(tabId, basis) {
   imageInvalidationByTab.delete(tabId)
-  const history = imageBasesByTab.get(tabId) ?? []
+  // Retain only earlier captures from the same coordinate context so SPA task
+  // switches or scrolled views do not leave older scales to cause false AMBIGUOUS_VIEW.
+  const history = (imageBasesByTab.get(tabId) ?? []).filter(item => sameCoordinateContext(basis, item))
   history.unshift(basis)
   if (history.length > MAX_IMAGE_BASES) history.length = MAX_IMAGE_BASES
   imageBasesByTab.set(tabId, history)
@@ -5474,6 +5916,11 @@ export function mapClickPoints(points, space, viewport, imageScale = 1) {
  */
 export function staleScrollInfo(storedScroll, currentScroll, threshold = STALE_SCROLL_THRESHOLD_PX) {
   if (!storedScroll || !currentScroll) return undefined
+  if (typeof storedScroll.container === 'string' && storedScroll.container.length > 0
+    && typeof currentScroll.container === 'string' && currentScroll.container.length > 0
+    && storedScroll.container !== currentScroll.container) {
+    return undefined
+  }
   const fromY = Math.round(Number(storedScroll.y) || 0)
   const toY = Math.round(Number(currentScroll.y) || 0)
   const dy = toY - fromY
@@ -5799,7 +6246,8 @@ async function clickAt(settings, args) {
   let diffs = targets.map(target => target.offScreen === true ? { ...unclickedDiff } : { changed: false, percent: 0, mean: 0 })
   if (!noCapture) {
     await settleAfterInput(tab.id, request.settleMs)
-    shot = await snapshot('normal', settings)
+    const overlayOptions = { afterCoordAction: true }
+    shot = await snapshot('normal', settings, false, 0, undefined, overlayOptions)
     diffs = await Promise.all(targets.map(target => target.offScreen === true
       ? { ...unclickedDiff }
       : diffRegion(before, shot, target.cssX, target.cssY, 120)))
@@ -5808,10 +6256,17 @@ async function clickAt(settings, args) {
     // never when there was nothing to click.
     if (onScreen.length > 0 && diffs.every(diff => !diff.changed) && before?.image?.data) {
       await pauseInTab(tab.id, 120)
-      shot = await snapshot('normal', settings)
+      shot = await snapshot('normal', settings, false, 0, undefined, overlayOptions)
       diffs = await Promise.all(targets.map(target => target.offScreen === true
         ? { ...unclickedDiff }
         : diffRegion(before, shot, target.cssX, target.cssY, 120)))
+    }
+    const missedMarkers = targets
+      .filter((target, index) => target.offScreen !== true && diffs[index]?.changed === false)
+      .slice(-5)
+      .map(target => ({ kind: 'click', cssX: target.cssX, cssY: target.cssY }))
+    if (missedMarkers.length > 0 && shot) {
+      await annotateMissedClickImage(tab.id, shot, missedMarkers, Number(settings.quality) || 72)
     }
   }
   const noPixelDiff = request.view === 'none' || request.view === 'compact' || batchDepth > 0
@@ -5953,21 +6408,95 @@ async function click(settings, args) {
     expectSession.context.expectEvidence.text_landed = { before: await readActionPageText(tab, expectSession.expectation.text_landed, target.frameId) }
   }
   const clickOnce = async labelTarget => {
-    await glideToLabel(tab, labelTarget, { press: true })
-    try {
-      return await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, ...(confirmGuardActive ? [CONFIRM_GUARD_PATTERN] : [])], 1_200)
-    } catch (error) {
+    const guardArgs = confirmGuardActive ? [CONFIRM_GUARD_PATTERN] : []
+    const handleClickError = async (error, fallbackLabelText) => {
       const message = error instanceof Error ? error.message : String(error)
       const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
       const current = await chrome.tabs.get(tab.id).catch(() => undefined)
       const navigated = current !== undefined && (current.url ?? '') !== beforeUrl
       if (navigated || /frame.*(removed|gone)|cannot access contents|no frame|tab was closed/i.test(message)) {
-        return { ok: true, clicked: { label, tag: '', role: '', text: '' }, changed: true, signals: ['navigation'], navigated: true }
+        return { ok: true, clicked: fallbackLabelText ?? { label, tag: '', role: '', text: '' }, changed: true, signals: ['navigation'], navigated: true }
       }
       if (code === 'SCRIPT_TIMEOUT') {
         throw new BrowserError('CLICK_TIMEOUT', 'The click did not complete. Take a fresh view before trying again.')
       }
       throw error
+    }
+    let prepared
+    let pressDispatched = false
+    let needSyntheticFallback = false
+    try {
+      const trustedResult = await withDebugger(tab.id, async () => {
+        prepared = await runInFrame(
+          tab.id,
+          labelTarget.frameId,
+          clickLabelled,
+          [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, { phase: 'prepare' }],
+          1_200,
+        )
+        if (!prepared || typeof prepared !== 'object' || prepared.ok === false || prepared.prepared !== true) {
+          return prepared
+        }
+        let topX = prepared.point?.x
+        let topY = prepared.point?.y
+        if (!Number.isFinite(topX) || !Number.isFinite(topY)) {
+          needSyntheticFallback = true
+          return null
+        }
+        if (labelTarget.frameId !== 0) {
+          const frames = await listRoleClickFrames(tab.id).catch(() => [])
+          const frame = frames.find(item => item.frameId === labelTarget.frameId)
+          if (!Number.isFinite(frame?.viewportX) || !Number.isFinite(frame?.viewportY)) {
+            needSyntheticFallback = true
+            return null
+          }
+          topX += frame.viewportX
+          topY += frame.viewportY
+        }
+        pressDispatched = true
+        await trustedClick(tab.id, topX, topY)
+        if (prepared.navigationProne) {
+          return {
+            ok: true,
+            clicked: prepared.clicked,
+            changed: true,
+            signals: ['navigation-possible'],
+            mutations: 0,
+            pendingNavigation: true,
+            scroll: prepared.scroll,
+            scrolledIntoView: prepared.scrolledIntoView,
+          }
+        }
+        return await runInFrame(
+          tab.id,
+          labelTarget.frameId,
+          clickLabelled,
+          [labelTarget.localId, null, { phase: 'finish', obsToken: prepared.obsToken }],
+          1_200,
+        )
+      })
+      if (!needSyntheticFallback) return trustedResult
+    } catch (error) {
+      if (prepared?.obsToken && !pressDispatched) {
+        await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, null, { phase: 'abort', obsToken: prepared.obsToken }], 400).catch(() => {})
+      }
+      if (error?.code === 'DIALOG_PENDING') throw error
+      if (!pressDispatched && (error?.code === 'DEBUGGER_BUSY' || error?.code === 'DEBUGGER_FAILED')) {
+        needSyntheticFallback = true
+      } else {
+        return await handleClickError(error, prepared?.clicked)
+      }
+    } finally {
+      if (canvasEditor) invalidateCanvasImageBases(tab.id)
+    }
+    if (prepared?.obsToken && !pressDispatched) {
+      await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, null, { phase: 'abort', obsToken: prepared.obsToken }], 400).catch(() => {})
+    }
+    await glideToLabel(tab, labelTarget, { press: true })
+    try {
+      return await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, ...guardArgs], 1_200)
+    } catch (error) {
+      return await handleClickError(error)
     } finally {
       if (canvasEditor) invalidateCanvasImageBases(tab.id)
     }
@@ -6119,28 +6648,75 @@ async function hover(settings, args) {
   const pageUrl = tab.url ?? ''
   const target = resolveLabelTarget(tab, label)
   if (!target) throw await decorateStaleLabelError(tab, missingLabelError(tab, label))
-  await glideToLabel(tab, target)
-  let hovered = await runInFrame(tab.id, target.frameId, hoverLabelled, [target.localId], 3_000)
-  // Recover a re-rendered target once by its recorded signature; a failed
-  // recovery keeps the original stale-label error.
   let staleRecovery
-  if (hovered?.ok === false && isRecoverableLabelCode(hovered.code)) {
-    staleRecovery = await recoverStaleLabel(tab, target, pageUrl)
-    if (staleRecovery.recovered) {
-      const retried = await runInFrame(
-        tab.id,
-        staleRecovery.recovered.frameId,
-        hoverLabelled,
-        [staleRecovery.recovered.localId],
-        3_000,
-      ).catch(() => undefined)
-      if (retried?.ok === true) hovered = retried
+  let effectiveTarget = target
+  const runHoverProbe = async (labelTarget, dispatch) => {
+    const probeArgs = dispatch ? [labelTarget.localId] : [labelTarget.localId, { dispatch: false }]
+    let result = await runInFrame(tab.id, labelTarget.frameId, hoverLabelled, probeArgs, 3_000)
+    // Recover a re-rendered target once by its recorded signature; a failed
+    // recovery keeps the original stale-label error.
+    if (!staleRecovery && result?.ok === false && isRecoverableLabelCode(result.code)) {
+      staleRecovery = await recoverStaleLabel(tab, labelTarget, pageUrl)
+      if (staleRecovery.recovered) {
+        effectiveTarget = staleRecovery.recovered
+        const retried = await runInFrame(
+          tab.id,
+          staleRecovery.recovered.frameId,
+          hoverLabelled,
+          dispatch ? [staleRecovery.recovered.localId] : [staleRecovery.recovered.localId, { dispatch: false }],
+          3_000,
+        ).catch(() => undefined)
+        if (retried?.ok === true) result = retried
+      }
     }
+    return result
+  }
+
+  let hovered
+  let dispatchedTrusted = false
+  let needSyntheticFallback = false
+  try {
+    await withDebugger(tab.id, async () => {
+      hovered = await runHoverProbe(effectiveTarget, false)
+      if (!hovered || typeof hovered !== 'object' || hovered.ok === false || hovered.prepared !== true || !hovered.point) {
+        return
+      }
+      let topX = hovered.point.x
+      let topY = hovered.point.y
+      if (effectiveTarget.frameId !== 0) {
+        const frames = await listRoleClickFrames(tab.id).catch(() => [])
+        const frame = frames.find(item => item.frameId === effectiveTarget.frameId)
+        if (!Number.isFinite(frame?.viewportX) || !Number.isFinite(frame?.viewportY)) {
+          needSyntheticFallback = true
+          return
+        }
+        topX += frame.viewportX
+        topY += frame.viewportY
+      }
+      void agentCursor.moveTo(tab.id, topX, topY, { maxMs: 140 })
+      await chrome.debugger.sendCommand({ tabId: tab.id }, 'Input.dispatchMouseEvent', {
+        type: 'mouseMoved', x: topX, y: topY, button: 'none', clickCount: 0,
+      })
+      dispatchedTrusted = true
+      await pauseInTab(tab.id, 220)
+    })
+  } catch (error) {
+    if (error?.code === 'DIALOG_PENDING' || dispatchedTrusted) throw error
+    if (error?.code !== 'DEBUGGER_BUSY' && error?.code !== 'DEBUGGER_FAILED') throw error
+    needSyntheticFallback = true
+  }
+  if (needSyntheticFallback) {
+    await glideToLabel(tab, effectiveTarget)
+    hovered = await runHoverProbe(effectiveTarget, true)
   }
   if (!hovered || typeof hovered !== 'object') {
     throw await decorateStaleLabelError(tab, new BrowserError('HOVER_FAILED', 'Hover produced no result; the target frame may have changed mid-hover. Take a fresh view before trying again.'))
   }
   if (hovered.ok === false) throw new BrowserError(hovered.code ?? 'HOVER_FAILED', hovered.message ?? 'Could not hover')
+  if (hovered.scroll && Number.isFinite(Number(hovered.scroll.dy)) && Math.round(Number(hovered.scroll.dy)) !== 0) {
+    const storedView = lastViewByTab.get(tab.id)
+    if (storedView) delete storedView.image
+  }
   const reResolved = staleRecovery?.recovered && staleRecovery.recovered.label !== label
     ? { from: label, to: staleRecovery.recovered.label, ...staleRecovery.recovered.signature }
     : undefined
@@ -6205,7 +6781,7 @@ async function selectOptionOp(settings, args) {
   return { ...payload, op: 'select_option', selected: picked.selected, selectedIndex: picked.selectedIndex }
 }
 
-export { labelPage as labelElements, clickLabelled as clickElementByLabel }
+export { labelPage as labelElements, clickLabelled as clickElementByLabel, hoverLabelled }
 
 /** @param {unknown} error */
 function isDebuggerBusy(error) {
@@ -6911,7 +7487,9 @@ function parseBatchGuardArgs(args, index, phase) {
   }
 }
 
-async function waitForTabConditions(tab, request, started = performance.now()) {
+const MAX_NAV_RECOVERIES = 5
+
+export async function waitForTabConditions(tab, request, started = performance.now()) {
   const { conditions, timeoutMs } = request
   assertCapturable(tab)
   if (conditions.ms > 0) await pauseInTab(tab.id, conditions.ms)
@@ -6923,7 +7501,7 @@ async function waitForTabConditions(tab, request, started = performance.now()) {
   const fromUrl = tab.url ?? ''
   let currentUrl = fromUrl
   let navigated = false
-  let recovered = false
+  let recoveries = 0
   let found = false
   for (;;) {
     const remaining = timeoutMs - Math.round(performance.now() - started)
@@ -6936,8 +7514,8 @@ async function waitForTabConditions(tab, request, started = performance.now()) {
       const code = typeof error?.code === 'string' ? error.code : ''
       const current = await chrome.tabs.get(tab.id).catch(() => undefined)
       const changed = current !== undefined && (current.url !== currentUrl || current.status === 'loading')
-      if (recovered || !changed || !['SCRIPT_EMPTY', 'SCRIPT_FAILED', 'SCRIPT_TIMEOUT'].includes(code)) throw error
-      recovered = true
+      if (recoveries >= MAX_NAV_RECOVERIES || !changed || !['SCRIPT_EMPTY', 'SCRIPT_FAILED', 'SCRIPT_TIMEOUT'].includes(code)) throw error
+      recoveries += 1
       navigated = true
       currentUrl = current.url ?? currentUrl
       const remainingLoad = timeoutMs - Math.round(performance.now() - started)
@@ -6955,8 +7533,8 @@ async function waitForTabConditions(tab, request, started = performance.now()) {
       currentUrl = current.url ?? currentUrl
     }
     if (found) break
-    if ((urlChanged || loading) && !recovered) {
-      recovered = true
+    if ((urlChanged || loading) && recoveries < MAX_NAV_RECOVERIES) {
+      recoveries += 1
       const remainingLoad = timeoutMs - Math.round(performance.now() - started)
       if (remainingLoad <= 0) break
       await waitForTabComplete(tab.id, current.windowId ?? tab.windowId ?? await getWindowId(), remainingLoad)
@@ -7107,7 +7685,7 @@ async function dragCoordinates(tab, args) {
     rest.to_x = mapped[index].cssX
     rest.to_y = mapped[index].cssY
   }
-  return { args: rest, basis }
+  return { args: rest, basis, hasPoints: true }
 }
 
 /** Injected: the opaque surface tag under a viewport point, or null. */
@@ -7154,23 +7732,43 @@ async function drag(settings, args) {
   try {
     result = await executeTrustedDrag(mapped.args, dragDriver(tab.id))
   } catch (error) {
-    if (error?.code !== 'DRAG_NO_EFFECT') throw error
-    result = {
-      op: 'drag',
-      attempted: true,
-      ok: false,
-      changed: false,
-      signals: [],
-      mutationPossible: true,
-      error: { code: error.code, message: error.message },
-      drag: {
-        status: 'unchanged',
-        distancePx: error.distancePx,
-        dispatch: error.dispatch,
-        outcome: error.outcome,
-        sourceOutcome: error.sourceOutcome,
-        destinationOutcome: error.destinationOutcome,
-      },
+    if (batchDepth > 0) throw error
+    if (error?.code === 'DRAG_NO_EFFECT') {
+      result = {
+        op: 'drag',
+        attempted: true,
+        ok: false,
+        changed: false,
+        signals: [],
+        mutationPossible: true,
+        error: { code: error.code, message: error.message },
+        drag: {
+          status: 'unchanged',
+          distancePx: error.distancePx,
+          dispatch: error.dispatch,
+          outcome: error.outcome,
+          sourceOutcome: error.sourceOutcome,
+          destinationOutcome: error.destinationOutcome,
+          ...(error.source ? { source: error.source } : {}),
+          ...(error.destination ? { destination: error.destination } : {}),
+        },
+      }
+    } else if (error?.code === 'DRAG_STALE_TARGET' && error?.mutationPossible === true) {
+      result = {
+        op: 'drag',
+        attempted: true,
+        ok: false,
+        changed: null,
+        signals: [],
+        mutationPossible: true,
+        error: { code: error.code, message: error.message },
+        drag: {
+          status: 'unknown',
+          dispatch: error.dispatch,
+        },
+      }
+    } else {
+      throw error
     }
   }
   const activeTab = await getActiveTab(windowId).catch(() => undefined)
@@ -7179,12 +7777,22 @@ async function drag(settings, args) {
     error.mutationPossible = true
     throw error
   }
-  // A surface drag has no DOM evidence, so the model always gets a full view to read.
+  if (batchDepth > 0) {
+    return {
+      op: 'drag',
+      ...result,
+      ...(mapped.basis ? { basis: basisSummary(mapped.basis) } : {}),
+    }
+  }
+  // A surface drag or post-dispatch DRAG_STALE_TARGET gives the model a full view to read.
   const surface = result.drag?.surface
-  const viewMode = surface ? 'full' : actionViewForTab(activeTab, parseViewArg(args, 'full'))
+  const viewMode = surface || result.error?.code === 'DRAG_STALE_TARGET'
+    ? 'full'
+    : actionViewForTab(activeTab, parseViewArg(args, 'full'))
   const { payload } = await buildActionView(activeTab, settings, viewMode, {
     changed: result.changed,
     signals: result.signals,
+    snapshotOptions: mapped.hasPoints ? { afterCoordAction: true } : undefined,
     derive: () => ({ changed: result.changed, signals: result.signals }),
   })
   if (surface) result.drag.pixels = await dragSurfacePixels(imageBefore, payload, result.drag)
@@ -7243,7 +7851,7 @@ async function settleDragSelection(tabId, previous) {
  * @param {boolean} [awaitSelection]
  */
 async function trustedDrag(tabId, fromX, fromY, toX, toY, awaitSelection = false) {
-  await agentCursor.moveTo(tabId, fromX, fromY, { press: true, maxMs: 300 })
+  void agentCursor.moveTo(tabId, fromX, fromY, { press: true, maxMs: 140 })
   void agentCursor.moveTo(tabId, toX, toY, { maxMs: 300 })
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
     type: 'mouseMoved', x: fromX, y: fromY, button: 'none', clickCount: 0,
@@ -8707,6 +9315,30 @@ export function docsPageProbe(command, args = {}) {
     boxes[0].focus({ preventScroll: true })
     return { ok: true, focused: document.activeElement === boxes[0] }
   }
+  const pasteHtml = (html, text) => {
+    const boxes = exact('textbox', 'Document content', document, true)
+    if (boxes.length === 0) {
+      for (const frame of document.querySelectorAll('iframe')) {
+        try {
+          const doc = frame.contentDocument
+          if (doc) boxes.push(...exact('textbox', 'Document content', doc, true))
+        } catch {}
+      }
+    }
+    if (boxes.length !== 1) return failure('DOC_CONTENT_AMBIGUOUS', `Expected one Document content editor, found ${boxes.length}`)
+    const box = boxes[0]
+    box.focus({ preventScroll: true })
+    const win = box.ownerDocument?.defaultView ?? window
+    if (typeof win?.DataTransfer !== 'function' || typeof win?.ClipboardEvent !== 'function') {
+      return { ok: true, handled: false, reason: 'clipboard-event-unavailable' }
+    }
+    const transfer = new win.DataTransfer()
+    transfer.setData('text/html', String(html ?? ''))
+    transfer.setData('text/plain', String(text ?? ''))
+    const event = new win.ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer })
+    box.dispatchEvent(event)
+    return { ok: true, handled: event.defaultPrevented === true }
+  }
   // The editor's contenteditable mirror carries the real document selection.
   // Find keeps the PREVIOUS match selected while its bar is open and moves the
   // selection to the current match only when the bar closes, asynchronously.
@@ -8723,11 +9355,9 @@ export function docsPageProbe(command, args = {}) {
 
   const menuSearchParts = () => {
     const controls = [...new Set([
-      ...exact('combobox', 'Menus'),
-      ...exact('textbox', 'Menus'),
-      ...exact('combobox', 'Search the menus'),
-      ...exact('textbox', 'Search the menus'),
-    ])].filter(visible)
+      ...nodes('combobox'),
+      ...nodes('textbox'),
+    ])].filter(element => visible(element) && /^(?:Menus|Search the menus)(?:\s*\([^)]+\))?$/iu.test(name(element)))
     if (controls.length === 0) return { ok: true, present: false }
     if (controls.length !== 1) return failure('AMBIGUOUS_CONTROL', `Expected one Docs menu-search control, found ${controls.length}`)
     const control = controls[0]
@@ -8760,7 +9390,7 @@ export function docsPageProbe(command, args = {}) {
     return { ok: true, value: String(parts.input.value ?? ''), readback: String(parts.input.value ?? '') === value }
   }
   const tableMenuItem = wantedName => {
-    const all = nodes('menuitem').filter(element => name(element) === wantedName)
+    const all = [...new Set([...nodes('menuitem'), ...nodes('option')])].filter(element => name(element) === wantedName)
     const items = all.filter(hitVisible)
     if (items.length === 0) {
       // A long submenu (Format > Table) scrolls on a short viewport, and the
@@ -8790,7 +9420,10 @@ export function docsPageProbe(command, args = {}) {
   }
   const colorMenuState = (attribute, value) => {
     if (!['color', 'highlight'].includes(attribute)) return failure('BAD_PROBE', `Unknown color attribute ${String(attribute)}`)
-    const custom = exact('button', 'Add a custom color').filter(hitVisible)
+    const custom = [...new Set([
+      ...exact('button', 'Add a custom color'),
+      ...exact('button', 'Add custom color'),
+    ])].filter(hitVisible)
     const none = attribute === 'highlight' ? exact('button', 'None').filter(hitVisible) : []
     const swatches = nodes('button').filter(hitVisible).filter(element => {
       const label = name(element)
@@ -8809,16 +9442,59 @@ export function docsPageProbe(command, args = {}) {
   }
   const colorDialogState = () => {
     const boxes = exact('textbox', 'Hex color', document, true).filter(hitVisible)
-    if (boxes.length === 0) return { ok: true, open: false }
-    if (boxes.length !== 1) return failure('AMBIGUOUS_DIALOG', 'Expected one visible Hex color textbox')
-    const box = boxes[0]
-    const dialog = box.closest('[role="dialog"]') ?? document
-    const confirmations = exact('button', 'OK', dialog).filter(hitVisible)
-    if (confirmations.length !== 1) return failure('AMBIGUOUS_DIALOG', `Expected one visible custom-color OK button, found ${confirmations.length}`)
-    // The picker's own parsed colour, from its R/G/B fields. The hex box can
-    // hold typed text the picker has not parsed yet, and OK commits this.
+    if (boxes.length > 1) return failure('AMBIGUOUS_DIALOG', 'Expected one visible Hex color textbox')
+    if (boxes.length === 1) {
+      const box = boxes[0]
+      const dialog = box.closest('[role="dialog"]') ?? document
+      const confirmations = exact('button', 'OK', dialog).filter(hitVisible)
+      if (confirmations.length !== 1) return failure('AMBIGUOUS_DIALOG', `Expected one visible custom-color OK button, found ${confirmations.length}`)
+      // The picker's own parsed colour, from its R/G/B fields. The hex box can
+      // hold typed text the picker has not parsed yet, and OK commits this.
+      const channels = ['R', 'G', 'B'].map(label => {
+        const inputs = Array.from(dialog.querySelectorAll('input')).filter(input => input.getAttribute('aria-label') === label)
+        const text = inputs.length === 1 ? String(inputs[0].value ?? '').trim() : ''
+        return /^\d{1,3}$/u.test(text) && Number(text) <= 255 ? Number(text) : undefined
+      })
+      const parsed = channels.every(channel => channel !== undefined)
+        ? `#${channels.map(channel => channel.toString(16).padStart(2, '0')).join('')}`
+        : undefined
+      return {
+        ok: true,
+        open: true,
+        enabled: !disabled(box),
+        focused: document.activeElement === box,
+        value: String(box.value ?? ''),
+        ...(parsed === undefined ? {} : { parsed }),
+        point: disabled(box) ? undefined : point(box),
+        okPoint: disabled(confirmations[0]) ? undefined : point(confirmations[0]),
+      }
+    }
+    const gm3HexPattern = /^\s*(?:Hex\s*)+$/iu
+    const gm3Boxes = nodes('textbox').filter(hitVisible).filter(element => gm3HexPattern.test(name(element)))
+    if (gm3Boxes.length === 0) return { ok: true, open: false }
+    if (gm3Boxes.length !== 1) return failure('AMBIGUOUS_DIALOG', `Expected one visible custom-color Hex textbox, found ${gm3Boxes.length}`)
+    const gm3Box = gm3Boxes[0]
+    let container
+    let node = gm3Box.parentElement
+    while (node && node !== document.body && node !== document.documentElement) {
+      const hasHue = [...node.querySelectorAll('input[aria-label="Hue"]')].some(el => {
+        if (!el.isConnected || el.closest('[aria-hidden="true"],[inert]')) return false
+        const rect = el.getBoundingClientRect()
+        return rect.width > 0 && rect.height > 0
+      })
+      if (hasHue && exact('button', 'Save', node).filter(hitVisible).length > 0) {
+        container = node
+        break
+      }
+      node = node.parentElement
+    }
+    if (!container) return { ok: true, open: false }
+    const confirmations = exact('button', 'Save', container).filter(hitVisible)
+    if (confirmations.length !== 1) return failure('AMBIGUOUS_DIALOG', `Expected one visible custom-color Save button, found ${confirmations.length}`)
+    const containerInputs = nodes('textbox', container).filter(visible)
     const channels = ['R', 'G', 'B'].map(label => {
-      const inputs = Array.from(dialog.querySelectorAll('input')).filter(input => input.getAttribute('aria-label') === label)
+      const pattern = new RegExp(`^\\s*(?:${label}\\s*)+$`, 'iu')
+      const inputs = containerInputs.filter(input => input.getAttribute('aria-label') === label || pattern.test(name(input)))
       const text = inputs.length === 1 ? String(inputs[0].value ?? '').trim() : ''
       return /^\d{1,3}$/u.test(text) && Number(text) <= 255 ? Number(text) : undefined
     })
@@ -8828,11 +9504,11 @@ export function docsPageProbe(command, args = {}) {
     return {
       ok: true,
       open: true,
-      enabled: !disabled(box),
-      focused: document.activeElement === box,
-      value: String(box.value ?? ''),
+      enabled: !disabled(gm3Box),
+      focused: document.activeElement === gm3Box,
+      value: String(gm3Box.value ?? ''),
       ...(parsed === undefined ? {} : { parsed }),
-      point: disabled(box) ? undefined : point(box),
+      point: disabled(gm3Box) ? undefined : point(gm3Box),
       okPoint: disabled(confirmations[0]) ? undefined : point(confirmations[0]),
     }
   }
@@ -8910,6 +9586,24 @@ export function docsPageProbe(command, args = {}) {
     }
   }
 
+  const saveStatusState = () => {
+    const buttons = nodes('button').filter(element => /^Document status:/iu.test(name(element)))
+    let label = ''
+    if (buttons.length === 1) {
+      label = name(buttons[0])
+    } else if (buttons.length > 1) {
+      return { ok: true, available: false }
+    } else {
+      const captions = [...document.querySelectorAll('.docs-save-indicator-caption,#docs-save-indicator-caption')].filter(visible)
+      if (captions.length !== 1) return { ok: true, available: false }
+      label = normalize(captions[0].innerText || captions[0].textContent || captions[0].getAttribute('aria-label'))
+    }
+    if (!label) return { ok: true, available: false }
+    const saving = /\b(?:saving|unsaved|offline|reconnecting)\b/iu.test(label)
+    const saved = !saving && /\bsaved\b/iu.test(label)
+    return { ok: true, available: true, label, saved, saving }
+  }
+
   switch (command) {
     case 'find': return readFind()
     case 'setFind': return setText('textbox', 'Find in document', args.value)
@@ -8943,6 +9637,7 @@ export function docsPageProbe(command, args = {}) {
     case 'documentContent': return documentContent()
     case 'documentSelection': return documentSelection()
     case 'focusDocument': return focusDocument()
+    case 'pasteHtml': return pasteHtml(args.html, args.text)
     case 'setSearch': return setText('textbox', 'Search', args.value)
     case 'menuSearch': return menuSearchState()
     case 'setMenuSearch': return setMenuSearch(args.value)
@@ -8951,6 +9646,7 @@ export function docsPageProbe(command, args = {}) {
     case 'tableCellBackground': return tableCellBackgroundState()
     case 'format': return formatState(args.attributes)
     case 'formatStyleMenu': return paragraphStyleMenu(args.style)
+    case 'saveStatus': return saveStatusState()
     default: return failure('BAD_PROBE', `Unknown Docs probe ${command}`)
   }
 }
@@ -9026,15 +9722,24 @@ async function docsProbe(context, stage, command, args = {}) {
   return result
 }
 
-async function docsExport(context, stage, format) {
+async function docsExport(context, stage, format, options = {}) {
   await docsCurrent(context, stage)
   try {
-    const result = await context.driver.fetchExport(context.initialUrl, format)
+    const fetchOptions = options.allowCache || options.cacheSource
+      ? {
+        ...(options.allowCache ? { allowCache: options.allowCache } : {}),
+        ...(options.cacheSource ? { cacheSource: options.cacheSource } : {}),
+      }
+      : undefined
+    const result = fetchOptions
+      ? await context.driver.fetchExport(context.initialUrl, format, fetchOptions)
+      : await context.driver.fetchExport(context.initialUrl, format)
     await docsCurrent(context, stage)
     if (context) {
-      const stats = context.exportStats ??= { calls: 0, rateLimitRetries: 0, rateLimitWaitMs: 0 }
+      const stats = context.exportStats ??= { calls: 0, cacheHits: 0, rateLimitRetries: 0, rateLimitWaitMs: 0 }
       stats.calls += 1
       if (result && typeof result === 'object') {
+        if (result.fromCache === true) stats.cacheHits += 1
         if (Number.isFinite(Number(result.rateLimitRetries))) stats.rateLimitRetries += Number(result.rateLimitRetries)
         if (Number.isFinite(Number(result.rateLimitWaitMs))) stats.rateLimitWaitMs += Number(result.rateLimitWaitMs)
       }
@@ -9046,11 +9751,42 @@ async function docsExport(context, stage, format) {
 }
 
 const DOCS_VERIFY_INITIAL_SETTLE_MS = 350
+const DOCS_VERIFY_SAVE_GRACE_MS = 250
+const DOCS_VERIFY_SAVE_POLL_MS = 150
+const DOCS_VERIFY_SAVE_MAX_WAIT_MS = 4_500
+const DOCS_VERIFY_POST_SAVE_SETTLE_MS = 150
 
 async function docsVerifyInitialSettle(context, verificationEnd) {
-  const remaining = verificationEnd - context.driver.now()
-  const settle = Math.min(DOCS_VERIFY_INITIAL_SETTLE_MS, Math.max(0, remaining - 1_000))
-  if (settle > 0) await context.driver.sleep(settle)
+  const now = () => context.driver.now()
+  const boundedSleep = async ms => {
+    const remaining = verificationEnd - now()
+    const wait = Math.min(ms, Math.max(0, remaining - 1_000))
+    if (wait > 0) await context.driver.sleep(wait)
+    return wait
+  }
+  const probeSaveStatus = async () => {
+    try {
+      return await docsProbe(context, 'verify-save-status', 'saveStatus')
+    } catch (error) {
+      if (error?.code === 'DOCS_DEADLINE' || error?.code === 'DOCS_STALE_TAB') throw error
+      return undefined
+    }
+  }
+  const initial = await boundedSleep(DOCS_VERIFY_SAVE_GRACE_MS)
+  const first = await probeSaveStatus()
+  if (first?.available !== true) {
+    await boundedSleep(Math.max(0, DOCS_VERIFY_INITIAL_SETTLE_MS - initial))
+    return
+  }
+  const waitEnd = Math.min(verificationEnd - 1_500, now() + DOCS_VERIFY_SAVE_MAX_WAIT_MS)
+  let status = first
+  while (status?.available === true && status.saved !== true && now() < waitEnd) {
+    const wait = Math.min(DOCS_VERIFY_SAVE_POLL_MS, Math.max(0, waitEnd - now()))
+    if (wait <= 0) break
+    await context.driver.sleep(wait)
+    status = await probeSaveStatus()
+  }
+  await boundedSleep(DOCS_VERIFY_POST_SAVE_SETTLE_MS)
 }
 
 async function docsKey(context, stage, spec, mask = 0) {
@@ -9097,13 +9833,13 @@ async function docsMenuCommand(context, label) {
     let seenDisabled = false
     try {
       await docsKey(context, 'table-menu-open', KEY_SPECS.Slash, MODIFIER_BITS.alt)
-      await docsWait(context, 'table-menu-open', 'menuSearch', {}, state => state.present && state.enabled && state.focused)
+      await docsWait(context, 'table-menu-open', 'menuSearch', {}, state => state.present && state.enabled && state.focused, 1_200)
       await docsNativeText(context, 'table-menu-query', 'setMenuSearch', label)
-      await docsWait(context, 'table-menu-query', 'menuSearch', {}, state => state.focused && state.value === label)
+      await docsWait(context, 'table-menu-query', 'menuSearch', {}, state => state.focused && state.value === label, 1_200)
       item = await docsWait(context, 'table-menu-item', 'tableMenuItem', { name: label }, state => {
         if (state.present && state.disabled) seenDisabled = true
         return state.present && !state.disabled && state.point
-      })
+      }, 1_200)
     } catch (error) {
       if (error?.code !== 'DOCS_WAIT_TIMEOUT' || seenDisabled) throw error
       try { await docsKey(context, 'table-menu-dismiss', KEY_SPECS.Escape) } catch {}
@@ -9404,17 +10140,37 @@ async function docsNavigateFind(context, text, found, target) {
  * bounded and fails closed — no toolbar read or toggle may run on an
  * unproven selection.
  */
+function docsProbeCandidate(context, stage, frameId) {
+  return frameId === 0
+    ? command => docsProbe(context, stage, command)
+    : command => docsFrameProbe(context, frameId, stage, command)
+}
+
 async function docsWaitDocumentSelection(context, stage, text, timeoutMs = 3_000) {
-  const frames = await listFrames(context.tab.id).catch(() => [{ frameId: 0 }])
   let probe
-  for (const frame of frames) {
-    const candidate = frame.frameId === 0
-      ? command => docsProbe(context, stage, command)
-      : command => docsFrameProbe(context, frame.frameId, stage, command)
+  const cachedFrameId = Number.isInteger(context.docContentFrameId) ? context.docContentFrameId : null
+  if (cachedFrameId !== null) {
+    const candidate = docsProbeCandidate(context, stage, cachedFrameId)
     try {
       const state = await candidate('documentSelection')
-      if (state.present) { probe = candidate; break }
+      if (state.present) probe = candidate
     } catch {}
+    if (!probe) context.docContentFrameId = undefined
+  }
+  if (!probe) {
+    const frames = await listFrames(context.tab.id).catch(() => [{ frameId: 0 }])
+    for (const frame of frames) {
+      if (frame.frameId === cachedFrameId) continue
+      const candidate = docsProbeCandidate(context, stage, frame.frameId)
+      try {
+        const state = await candidate('documentSelection')
+        if (state.present) {
+          context.docContentFrameId = frame.frameId
+          probe = candidate
+          break
+        }
+      } catch {}
+    }
   }
   if (!probe) throw docsFailure(stage, 'DOCS_FOCUS_FAILED', 'Document content editor was not found in any frame for the selection proof')
   const end = Math.min(context.deadline, context.driver.now() + timeoutMs)
@@ -9457,8 +10213,8 @@ async function docsSelectFoundOccurrence(context, text, occurrence, found) {
   }
 }
 
-async function docsSelectOccurrence(context, text, occurrence) {
-  const found = await docsOpenFind(context, text)
+async function docsSelectOccurrence(context, text, occurrence, options = {}) {
+  const found = await docsOpenFind(context, text, options)
   return docsSelectFoundOccurrence(context, text, occurrence, found)
 }
 
@@ -9467,7 +10223,7 @@ async function docsSelectUnique(context, text) {
 }
 
 async function docsSelectParagraph(context, text, occurrence) {
-  const exported = await docsExport(context, 'select-paragraph-export', 'html')
+  const exported = await docsExport(context, 'select-paragraph-export', 'html', { allowCache: 'any', cacheSource: 'read' })
   const blocks = parseDocStructure(exported)
   const anchor = await docsOpenFind(context, text)
   const plan = docsParagraphPlan(blocks, text, occurrence, anchor.match.total)
@@ -9594,6 +10350,7 @@ async function docsApplyFont(context, text) {
 }
 
 async function docsSetFontFlow(context, text) {
+  invalidateDocsExportCache(context.initialUrl)
   await docsSelectUnique(context, text)
   const result = await docsApplyFont(context, text)
   return docsFinish(context, result)
@@ -9823,6 +10580,7 @@ async function docsApplyFormatStates(context, wanted, text) {
 }
 
 async function docsFormatFlow(context, args) {
+  invalidateDocsExportCache(context.initialUrl)
   const attributes = DOCS_FORMAT_ATTRIBUTES.filter(attribute => args[attribute] !== undefined)
   const wanted = Object.fromEntries(attributes.map(attribute => [attribute, docsFormatValue(args, attribute)]))
   await docsSelectUnique(context, args.text)
@@ -9971,7 +10729,7 @@ function docsFormatManyFailure(index, edit, error, attribute) {
   }
 }
 
-async function docsFormatManyFlow(context, edits) {
+async function docsFormatManyFlow(context, edits, options = {}) {
   // Multi-edit cadence only: each edit must prove the Find match became the
   // document selection before any toolbar read, because the previous edit's
   // colour dialog can restore the previous cell's selection over this edit's.
@@ -9989,10 +10747,10 @@ async function docsFormatManyFlow(context, edits) {
     results: docsFormatManyAttributeResults(edit, []),
   }))
   try {
-    const baselineHtml = await docsExport(context, 'format-many-baseline', 'html')
+    const baselineHtml = options.baselineHtml ?? await docsExport(context, 'format-many-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
     const baseline = parseDocStructure(baselineHtml)
     const baselineInherited = parseInheritedTextMarks(baselineHtml)
-    plans = planDocsFormatEdits(baseline, edits)
+    plans = planDocsFormatEdits(baseline, edits, { maxEdits: options.maxEdits })
     for (const [index, plan] of plans.entries()) results[index].occurrence = plan.occurrence
 
     for (const [index, edit] of edits.entries()) {
@@ -10004,21 +10762,25 @@ async function docsFormatManyFlow(context, edits) {
       let editFailure
       let failedAttribute
       try {
-        const selected = await docsSelectOccurrence(context, edit.text, edit.occurrence)
-        if (selected.occurrence !== plan.occurrence || selected.matchCount !== plan.matchCount) {
-          const error = docsFailure(
-            'format-many-select',
-            'DOCS_FORMAT_SELECTION_MISMATCH',
-            `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the baseline plan requires occurrence ${plan.occurrence} of ${plan.matchCount}`,
-          )
-          error.expected = { occurrence: plan.occurrence, matchCount: plan.matchCount }
-          error.actual = { occurrence: selected.occurrence, matchCount: selected.matchCount }
-          throw error
+        const handled = typeof options.selectEdit === 'function' ? await options.selectEdit(index, edit, plan) : false
+        if (!handled) {
+          const selected = await docsSelectOccurrence(context, edit.text, edit.occurrence)
+          if (selected.occurrence !== plan.occurrence || selected.matchCount !== plan.matchCount) {
+            const error = docsFailure(
+              'format-many-select',
+              'DOCS_FORMAT_SELECTION_MISMATCH',
+              `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the baseline plan requires occurrence ${plan.occurrence} of ${plan.matchCount}`,
+            )
+            error.expected = { occurrence: plan.occurrence, matchCount: plan.matchCount }
+            error.actual = { occurrence: selected.occurrence, matchCount: selected.matchCount }
+            throw error
+          }
         }
         const wanted = Object.fromEntries(DOCS_FORMAT_ATTRIBUTES
           .filter(attribute => edit[attribute] !== undefined)
           .map(attribute => [attribute, docsFormatValue(edit, attribute)]))
         if (Object.keys(wanted).length > 0) {
+          invalidateDocsExportCache(context.initialUrl)
           context.toggleEvidence = docsFormatToggleEvidence(baseline, plan)
           let applied
           try {
@@ -10043,6 +10805,7 @@ async function docsFormatManyFlow(context, edits) {
         if (!editFailure) {
           for (const attribute of ['color', 'highlight']) {
             if (edit[attribute] === undefined) continue
+            invalidateDocsExportCache(context.initialUrl)
             let verifiedBy
             try {
               verifiedBy = await docsApplyWriteColor(context, attribute, edit[attribute], { prefix: 'format', cache: false })
@@ -10074,17 +10837,19 @@ async function docsFormatManyFlow(context, edits) {
     }
 
     let verification
+    let verifiedHtml
     if (mutationPossible) {
       const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
       await docsVerifyInitialSettle(context, verificationEnd)
       let retryDelay = 500
       while (true) {
         const actualHtml = await docsExport(context, 'format-many-verify', 'html')
+        verifiedHtml = actualHtml
         const actual = parseDocStructure(actualHtml)
         verification = verifyDocsFormatEdits(baseline, actual, plans, edits, attemptedCount, {
           baseline: baselineInherited,
           final: parseInheritedTextMarks(actualHtml),
-        })
+        }, { maxEdits: options.maxEdits })
         if (verification.ok || failure || verification.failure?.code !== 'DOCS_FORMAT_VERIFY_FAILED'
           || context.driver.now() + retryDelay > verificationEnd) break
         await context.driver.sleep(retryDelay)
@@ -10122,6 +10887,9 @@ async function docsFormatManyFlow(context, edits) {
       ? mutationPossible ? 'completed' : 'already_applied'
       : verifiedCount > 0 || hasApplied ? 'partial' : 'failed'
     const baselineEvidence = results.some(editResult => editResult.results.some(result => result.verifiedBy === 'baseline-export'))
+    if (mutationPossible && verification?.ok === true && !finalFailure && typeof verifiedHtml === 'string') {
+      seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
+    }
     return await docsFinish(context, {
       status,
       editCount: edits.length,
@@ -10280,7 +11048,7 @@ async function docsReadFlow(context, args) {
   const format = args.format ?? 'outline'
   const maxChars = args.max_chars ?? 16_000
   const offset = args.offset ?? 0
-  const exported = await docsExport(context, 'read-export', format === 'text' ? 'txt' : 'html')
+  const exported = await docsExport(context, 'read-export', format === 'text' ? 'txt' : 'html', { allowCache: 'read', cacheSource: 'read' })
   const htmlSummary = format === 'html' ? stripHtmlImageDataUris(exported) : undefined
   const full = format === 'outline'
     ? formatOutline(parseDocStructure(exported))
@@ -10487,11 +11255,12 @@ function docsWriteValidateBlocks(blocks) {
  * commit that old colour. A caret key makes it parse; the R/G/B fields prove it.
  */
 async function docsEnterCustomColor(context, prefix, value) {
+  const wanted = value.toLowerCase()
   await docsInsertText(context, `${prefix}-input`, value)
-  await docsWait(context, `${prefix}-input`, 'colorDialog', {}, state => state.focused && state.value === value)
+  await docsWait(context, `${prefix}-input`, 'colorDialog', {}, state => state.focused && String(state.value ?? '').toLowerCase() === wanted)
   await docsKey(context, `${prefix}-parse`, { ...KEY_SPECS.End })
   return docsWait(context, `${prefix}-parse`, 'colorDialog', {}, state =>
-    state.focused && state.value === value && (state.parsed === undefined || state.parsed === value.toLowerCase()))
+    state.focused && String(state.value ?? '').toLowerCase() === wanted && (state.parsed === undefined || state.parsed === wanted))
 }
 
 async function docsApplyWriteColor(context, attribute, value, options = {}) {
@@ -10503,17 +11272,32 @@ async function docsApplyWriteColor(context, attribute, value, options = {}) {
     const menu = await docsWait(context, `${prefix}-highlight-none`, 'colorMenu', { attribute }, state => state.nonePoint)
     await docsClick(context, `${prefix}-highlight-none`, menu.nonePoint)
     await docsWait(context, `${prefix}-highlight-none-close`, 'colorMenu', { attribute }, state => !state.open)
-  } else {
-    const menu = await docsWait(context, `${prefix}-${attribute}-custom`, 'colorMenu', { attribute }, state => state.customPoint)
-    await docsClick(context, `${prefix}-${attribute}-custom`, menu.customPoint)
-    const dialog = await docsWait(context, `${prefix}-${attribute}-dialog`, 'colorDialog', {}, state => state.open && state.enabled && state.point && state.okPoint)
-    await docsClick(context, `${prefix}-${attribute}-focus`, dialog.point)
-    await docsWait(context, `${prefix}-${attribute}-focus`, 'colorDialog', {}, state => state.focused)
-    await docsKey(context, `${prefix}-${attribute}-select`, { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
-    const committed = await docsEnterCustomColor(context, `${prefix}-${attribute}`, value)
-    await docsClick(context, `${prefix}-${attribute}-commit`, committed.okPoint)
-    await docsWait(context, `${prefix}-${attribute}-close`, 'colorDialog', {}, state => !state.open)
+    if (cache) context.writeColors[attribute] = value
+    return 'color-menu'
   }
+  const menu = await docsWait(context, `${prefix}-${attribute}-menu`, 'colorMenu', { attribute, value }, state => state.presetPoint || state.customPoint)
+  let customPoint = menu.customPoint
+  if (menu.presetPoint) {
+    const stable = await docsWaitPaletteStable(context, `${prefix}-${attribute}-preset`, attribute, value)
+    if (stable.presetPoint) {
+      await docsClick(context, `${prefix}-${attribute}-preset`, stable.presetPoint)
+      await docsWait(context, `${prefix}-${attribute}-preset-close`, 'colorMenu', { attribute }, state => !state.open)
+      if (cache) context.writeColors[attribute] = value
+      return 'color-menu'
+    }
+    customPoint = stable.customPoint
+  }
+  if (!customPoint) {
+    throw docsFailure(`${prefix}-${attribute}-custom`, 'DOCS_TABLE_COLOR_UNAVAILABLE', `The open color palette has no exact ${value} preset or custom-color control`)
+  }
+  await docsClick(context, `${prefix}-${attribute}-custom`, customPoint)
+  const dialog = await docsWait(context, `${prefix}-${attribute}-dialog`, 'colorDialog', {}, state => state.open && state.enabled && state.point && state.okPoint)
+  await docsClick(context, `${prefix}-${attribute}-focus`, dialog.point)
+  await docsWait(context, `${prefix}-${attribute}-focus`, 'colorDialog', {}, state => state.focused)
+  await docsKey(context, `${prefix}-${attribute}-select`, { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
+  const committed = await docsEnterCustomColor(context, `${prefix}-${attribute}`, value)
+  await docsClick(context, `${prefix}-${attribute}-commit`, committed.okPoint)
+  await docsWait(context, `${prefix}-${attribute}-close`, 'colorDialog', {}, state => !state.open)
   if (cache) context.writeColors[attribute] = value
   return 'color-dialog'
 }
@@ -10572,7 +11356,15 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
   for (const [owner, block] of blocks.entries()) {
     const format = docsWriteBlockFormat(block, normal, styles)
     if (block.page_break === true) {
-      expected.push({ kind: 'pagebreak', owner })
+      const onEmptyParagraph = owner === 0
+        || blocks[owner - 1]?.blank === true
+        || blocks[owner - 1]?.page_break === true
+        || Boolean(blocks[owner - 1]?.list)
+      expected.push({
+        kind: 'pagebreak',
+        owner,
+        ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
+      })
     } else if (block.blank === true) {
       expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner })
     } else if (block.list) {
@@ -10762,8 +11554,16 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
       return { ok: false, code: 'DOCS_WRITE_EMPTY_LIST_ITEM', index: owner, verifiedCount: owner, message: `An empty list item remains at appended block ${index}` }
     }
   }
-  for (const [index, block] of expected.entries()) {
-    const difference = docsWriteBlockDifference(appended[index], block, flattenedChecklistOwners.has(block.owner), inheritedMarks.get(DOCS_BLOCK_ELEMENTS[appended[index]?.style]))
+  let aIdx = 0
+  for (let eIdx = 0; eIdx < expected.length; eIdx += 1) {
+    const block = expected[eIdx]
+    const actualBlock = appended[aIdx]
+    const difference = docsWriteBlockDifference(
+      actualBlock,
+      block,
+      flattenedChecklistOwners.has(block.owner),
+      inheritedMarks.get(DOCS_BLOCK_ELEMENTS[actualBlock?.style]),
+    )
     if (difference !== undefined) {
       return {
         ok: false,
@@ -10772,20 +11572,36 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
         verifiedCount: block.owner,
         message: `Appended content diverged at user block ${block.owner}: ${difference}`,
         expected: { style: block.style, text: block.text },
-        actual: appended[index] ? { style: appended[index].style, text: appended[index].text } : undefined,
+        actual: actualBlock ? { style: actualBlock.style, text: actualBlock.text } : undefined,
+      }
+    }
+    aIdx += 1
+    // When Ctrl+Enter runs on an empty paragraph, Google Docs may emit one
+    // extra empty Normal <p></p> right after the <hr> page break. Consume at
+    // most one such empty P only when more appended blocks remain than expected.
+    if (block.kind === 'pagebreak' && block.allowTrailingEmptyPara === true) {
+      const nextActual = appended[aIdx]
+      const remainingActual = appended.length - aIdx
+      const remainingExpected = expected.length - (eIdx + 1)
+      if (remainingActual > remainingExpected
+        && nextActual?.kind === 'para'
+        && nextActual.style === 'P'
+        && nextActual.text === ''
+        && (nextActual.runs?.length ?? 0) === 0) {
+        aIdx += 1
       }
     }
   }
-  if (appended.length !== expected.length) {
+  if (aIdx !== appended.length) {
     return { ok: false, code: 'DOCS_WRITE_COLLATERAL', index: blockCount, verifiedCount: blockCount, message: 'Unexpected extra content followed the appended blocks' }
   }
   return { ok: true, verifiedCount: blockCount }
 }
 
-async function docsFrameProbe(context, frameId, stage, command) {
+async function docsFrameProbe(context, frameId, stage, command, args = {}) {
   await docsCurrent(context, stage)
   try {
-    const result = await runInFrame(context.tab.id, frameId, docsPageProbe, [command, {}])
+    const result = await runInFrame(context.tab.id, frameId, docsPageProbe, [command, args])
     await docsCurrent(context, stage)
     if (!result?.ok) throw docsFailure(stage, result?.code ?? 'DOCS_PROBE_FAILED', result?.message ?? 'The Docs frame probe returned no result')
     return result
@@ -10795,22 +11611,34 @@ async function docsFrameProbe(context, frameId, stage, command) {
   }
 }
 
+async function docsFocusFrame(context, stage, frameId) {
+  const probe = docsProbeCandidate(context, stage, frameId)
+  try {
+    const current = await probe('documentContent')
+    if (!current.present) return false
+    if (!current.focused) {
+      const focused = await probe('focusDocument')
+      if (!focused.focused) return false
+    }
+    const verified = await probe('documentContent')
+    if (!verified.focused) return false
+    context.docContentFrameId = frameId
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function docsFocusDocument(context, stage = 'write-focus-document') {
+  const cachedFrameId = Number.isInteger(context.docContentFrameId) ? context.docContentFrameId : null
+  if (cachedFrameId !== null) {
+    if (await docsFocusFrame(context, stage, cachedFrameId)) return
+    context.docContentFrameId = undefined
+  }
   const frames = await listFrames(context.tab.id).catch(() => [{ frameId: 0 }])
   for (const frame of frames) {
-    const probe = frame.frameId === 0
-      ? command => docsProbe(context, stage, command)
-      : command => docsFrameProbe(context, frame.frameId, stage, command)
-    try {
-      const current = await probe('documentContent')
-      if (!current.present) continue
-      if (!current.focused) {
-        const focused = await probe('focusDocument')
-        if (!focused.focused) continue
-      }
-      const verified = await probe('documentContent')
-      if (verified.focused) return
-    } catch {}
+    if (frame.frameId === cachedFrameId) continue
+    if (await docsFocusFrame(context, stage, frame.frameId)) return
   }
   throw docsFailure(stage, 'DOCS_FOCUS_FAILED', `Document content editor was not found or could not be focused in ${frames.length} frame(s)`)
 }
@@ -10916,7 +11744,7 @@ async function docsWriteFlow(context, args) {
   context.attemptedCount = 0
   const liveChecklistOwners = new Set()
   try {
-    const baselineHtml = await docsExport(context, 'write-baseline', 'html')
+    const baselineHtml = await docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
     const baseline = parseDocStructure(baselineHtml)
     const styles = parseNamedStyleDefaults(baselineHtml)
     const lastRun = baseline.findLast(block => block.runs?.length)?.runs.at(-1)
@@ -10934,6 +11762,7 @@ async function docsWriteFlow(context, args) {
       }
     }
     await docsFocusDocument(context)
+    invalidateDocsExportCache(context.initialUrl)
     const { prefix, reused, mutated } = await docsWriteStart(context, baseline)
     const lastBaseline = baseline.at(-1)
     if (mutated && lastBaseline?.kind === 'para' && !['P', 'LI'].includes(lastBaseline.style)) {
@@ -10946,9 +11775,9 @@ async function docsWriteFlow(context, args) {
       // endpoint. Settle briefly and poll while the export still equals the
       // unchanged baseline, but fail closed immediately on any unexpected diff.
       const baselineJson = JSON.stringify(baseline)
-      const positionEnd = Math.min(context.deadline, context.driver.now() + 4_000)
+      const positionEnd = Math.min(context.deadline, context.driver.now() + 6_500)
       await docsVerifyInitialSettle(context, positionEnd)
-      let retryDelay = 300
+      let retryDelay = 400
       let positionedOk = false
       while (true) {
         const positioned = parseDocStructure(await docsExport(context, 'write-position', 'html'))
@@ -10959,7 +11788,7 @@ async function docsWriteFlow(context, args) {
         if (JSON.stringify(positioned) !== baselineJson) break
         if (context.driver.now() + retryDelay > positionEnd) break
         await context.driver.sleep(retryDelay)
-        retryDelay = Math.min(1_000, retryDelay * 2)
+        retryDelay = Math.min(2_000, retryDelay * 2)
       }
       if (!positionedOk) {
         throw docsFailure('write-position', 'DOCS_WRITE_POSITION', 'Document end was not established before formatting; no blocks were typed')
@@ -11071,9 +11900,11 @@ async function docsWriteFlow(context, args) {
     await docsVerifyInitialSettle(context, verificationEnd)
     let actual
     let verification
+    let verifiedHtml
     let retryDelay = 500
     while (true) {
       const html = await docsExport(context, 'write-verify', 'html')
+      verifiedHtml = html
       actual = parseDocStructure(html)
       verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited)
       if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || context.driver.now() + retryDelay > verificationEnd) break
@@ -11101,6 +11932,9 @@ async function docsWriteFlow(context, args) {
         },
         outline,
       })
+    }
+    if (typeof verifiedHtml === 'string') {
+      seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
     }
     return await docsFinish(context, {
       status: 'completed',
@@ -11177,7 +12011,7 @@ function docsTableResult(context, details, tables) {
 }
 
 async function docsTableReadFlow(context, args) {
-  const blocks = parseDocStructure(await docsExport(context, 'table-read', 'html'))
+  const blocks = parseDocStructure(await docsExport(context, 'table-read', 'html', { allowCache: 'read', cacheSource: 'read' }))
   const available = args.table === undefined ? docsTables(blocks) : [selectDocsTable(blocks, args.table)]
   const tables = available.slice(0, 10).map(publicDocsTable)
   return docsTableResult(context, {
@@ -11188,6 +12022,19 @@ async function docsTableReadFlow(context, args) {
     truncated: available.length > tables.length || tables.some(table => table.truncated),
     verifiedBy: 'export',
   }, tables)
+}
+
+function docsTableStyleMismatch(actualRuns, style) {
+  for (const run of actualRuns) {
+    if (style.bold !== undefined && run.bold !== style.bold) return `bold=${JSON.stringify(run.bold)} instead of ${JSON.stringify(style.bold)}`
+    if (style.italic !== undefined && run.italic !== style.italic) return `italic=${JSON.stringify(run.italic)} instead of ${JSON.stringify(style.italic)}`
+    if (style.underline !== undefined && run.underline !== style.underline) return `underline=${JSON.stringify(run.underline)} instead of ${JSON.stringify(style.underline)}`
+    if (style.font !== undefined && run.font !== style.font) return `font=${JSON.stringify(run.font)} instead of ${JSON.stringify(style.font)}`
+    if (style.font_size !== undefined && run.fontSize !== style.font_size) return `font_size=${JSON.stringify(run.fontSize)} instead of ${JSON.stringify(style.font_size)}`
+    if (style.color !== undefined && run.color !== style.color) return `color=${JSON.stringify(run.color)} instead of ${JSON.stringify(style.color)}`
+    if (style.highlight !== undefined && (run.highlight ?? 'none') !== style.highlight) return `highlight=${JSON.stringify(run.highlight ?? 'none')} instead of ${JSON.stringify(style.highlight)}`
+  }
+  return undefined
 }
 
 export function docsTableCreateVerification(prefix, tableCount, actual, args, baselineInherited, actualInherited) {
@@ -11206,13 +12053,41 @@ export function docsTableCreateVerification(prefix, tableCount, actual, args, ba
   if (suffix.length > 1 || suffix.some(block => block?.kind !== 'para' || block.text.trim())) {
     return { ok: false, code: 'DOCS_TABLE_COLLATERAL', message: 'Unexpected content followed the new table' }
   }
-  const values = args.values ?? Array.from({ length: args.rows }, () => Array(args.columns).fill(''))
-  if (table.rows.length !== args.rows) return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `Expected ${args.rows} rows, found ${table.rows.length}` }
-  for (const [rowIndex, row] of table.rows.entries()) {
-    if (row.length !== args.columns) return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `Expected ${args.columns} cells in row ${rowIndex + 1}, found ${row.length}` }
-    for (const [columnIndex, cell] of row.entries()) {
-      if (cell.text !== values[rowIndex][columnIndex] || cell.rowspan !== 1 || cell.colspan !== 1) {
-        return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `New cell row ${rowIndex + 1}, column ${columnIndex + 1} did not match the requested value and shape`, actual: cell.text }
+  const spec = resolveDocsTableCreateSpec(args)
+  if (table.rows.length !== spec.rows.length) return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `Expected ${spec.rows.length} rows, found ${table.rows.length}` }
+  for (const [rowIndex, expectedRow] of spec.rows.entries()) {
+    const row = table.rows[rowIndex]
+    if (!row || row.length !== expectedRow.length) {
+      return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `Expected ${expectedRow.length} cells in row ${rowIndex + 1}, found ${row?.length ?? 0}` }
+    }
+    for (const [columnIndex, wanted] of expectedRow.entries()) {
+      const cell = row[columnIndex]
+      if (cell.text !== wanted.text || cell.rowspan !== wanted.rowspan || cell.colspan !== wanted.colspan) {
+        return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `New cell row ${wanted.row}, column ${wanted.column} did not match the requested value and shape`, actual: cell.text }
+      }
+      if ((spec.hasBackgroundStyle || wanted.style.cell_background !== undefined)
+        && (cell.background ?? 'none') !== (wanted.style.cell_background ?? 'none')) {
+        return {
+          ok: false,
+          code: 'DOCS_TABLE_VERIFY_FAILED',
+          message: `New cell row ${wanted.row}, column ${wanted.column} background was ${JSON.stringify(cell.background ?? 'none')} instead of ${JSON.stringify(wanted.style.cell_background ?? 'none')}`,
+          actual: cell.background ?? 'none',
+        }
+      }
+      const hasTextStyle = ['font', 'font_size', 'bold', 'italic', 'underline', 'color', 'highlight']
+        .some(attribute => wanted.style[attribute] !== undefined)
+      if (wanted.text && hasTextStyle) {
+        const para = cell.paragraphs?.[0]
+        const runs = cell.paragraphs?.length === 1
+          ? docsComparablePrefixRuns(para.runs, actualInherited?.get?.(DOCS_BLOCK_ELEMENTS[para.style]))
+          : []
+        if (runs.length === 0) {
+          return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `New cell row ${wanted.row}, column ${wanted.column} has no verifiable text run` }
+        }
+        const styleMismatch = docsTableStyleMismatch(runs, wanted.style)
+        if (styleMismatch) {
+          return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `New cell row ${wanted.row}, column ${wanted.column} style mismatch: ${styleMismatch}` }
+        }
       }
     }
   }
@@ -11233,10 +12108,7 @@ async function docsTableCreateGridDismiss(context) {
   await docsKey(context, 'table-create-grid-dismiss', KEY_SPECS.Escape)
 }
 
-async function docsTableCreateNative(context, args, baseline) {
-  await docsFocusDocument(context)
-  const { prefix } = await docsWriteStart(context, baseline)
-  const grid = await docsTableCreateGridOpen(context, args)
+async function docsTableCreateNative(context, args, grid) {
   if (!grid.within) throw docsFailure('table-create-grid', 'DOCS_TABLE_CREATE_UNSUPPORTED', `The visible native grid changed and no longer covers ${args.rows} rows by ${args.columns} columns`)
   await docsHover(context, 'table-create-grid-select', grid.point)
   const selected = await docsWait(context, 'table-create-grid-select', 'tableCreateGrid', args, state => (
@@ -11252,10 +12124,9 @@ async function docsTableCreateNative(context, args, baseline) {
       if (rowIndex < args.rows - 1 || columnIndex < args.columns - 1) await docsKey(context, 'table-create-next-cell', KEY_SPECS.Tab)
     }
   }
-  return prefix
 }
 
-async function docsTableCreateClipboard(context, args, baseline) {
+async function docsTableCreateClipboard(context, args, baseline, knownPrefix) {
   let preserved
   try {
     preserved = await context.driver.preserveClipboard()
@@ -11264,10 +12135,10 @@ async function docsTableCreateClipboard(context, args, baseline) {
   }
   let pasteError
   let restoreError
-  let prefix
+  let prefix = knownPrefix
   try {
     await docsFocusDocument(context)
-    prefix = (await docsWriteStart(context, baseline)).prefix
+    if (!prefix) prefix = (await docsWriteStart(context, baseline)).prefix
     const content = docsTableCreateHtml(args)
     try {
       await context.driver.writeClipboardHtml(content.html, content.text)
@@ -11291,6 +12162,27 @@ async function docsTableCreateClipboard(context, args, baseline) {
   return { prefix, restoreError }
 }
 
+async function docsTableCreateInPagePaste(context, args, baseline, knownPrefix) {
+  await docsFocusDocument(context)
+  const prefix = knownPrefix ?? (await docsWriteStart(context, baseline)).prefix
+  const content = docsTableCreateHtml(args)
+  const frames = await listFrames(context.tab.id).catch(() => [{ frameId: 0 }])
+  for (const frame of frames) {
+    try {
+      const pasted = frame.frameId === 0
+        ? await docsProbe(context, 'table-create-paste', 'pasteHtml', { html: content.html, text: content.text })
+        : await docsFrameProbe(context, frame.frameId, 'table-create-paste', 'pasteHtml', { html: content.html, text: content.text })
+      if (pasted?.handled === true) {
+        context.attemptedCount = 1
+        return { handled: true, prefix }
+      }
+    } catch (error) {
+      if (!['DOCS_PROBE_FAILED', 'BAD_PROBE', 'DOC_CONTENT_AMBIGUOUS'].includes(error?.code)) throw error
+    }
+  }
+  return { handled: false, prefix }
+}
+
 async function docsTableCreateOsStaged(context, baseline) {
   await docsFocusDocument(context)
   const prefix = (await docsWriteStart(context, baseline)).prefix
@@ -11301,15 +12193,43 @@ async function docsTableCreateOsStaged(context, baseline) {
 
 async function docsTableCreateFlow(context, args) {
   context.attemptedCount = 0
-  const baselineHtml = await docsExport(context, 'table-create-baseline', 'html')
+  const spec = resolveDocsTableCreateSpec(args)
+  const hasCustomLayout = Boolean(args.merges?.length || args.styles?.length)
+  if (args.osStage === true && hasCustomLayout) {
+    const content = docsTableCreateHtml(args)
+    return {
+      op: 'docs',
+      osTableStageNeeded: true,
+      tableHtml: content.html,
+      tableText: content.text,
+    }
+  }
+  const baselineHtml = await docsExport(context, 'table-create-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
   const baseline = parseDocStructure(baselineHtml)
   const baselineInherited = parseInheritedTextMarks(baselineHtml)
   let native = false
-  if (args.osStaged !== true) {
+  let directPaste = false
+  let prefix
+  let restoreError
+  if (args.osStaged === true) {
+    invalidateDocsExportCache(context.initialUrl)
+    const staged = await docsTableCreateOsStaged(context, baseline)
+    prefix = staged.prefix
+  } else if (hasCustomLayout) {
+    invalidateDocsExportCache(context.initialUrl)
+    const direct = await docsTableCreateInPagePaste(context, args, baseline)
+    prefix = direct.prefix
+    if (direct.handled) {
+      directPaste = true
+    } else {
+      const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+      restoreError = copied.restoreError
+    }
+  } else if (args.osStage === true) {
     const grid = await docsTableCreateGridOpen(context, args)
     native = grid.within
     await docsTableCreateGridDismiss(context)
-    if (!native && args.osStage === true) {
+    if (!native) {
       const content = docsTableCreateHtml(args)
       return {
         op: 'docs',
@@ -11318,24 +12238,47 @@ async function docsTableCreateFlow(context, args) {
         tableText: content.text,
       }
     }
+    invalidateDocsExportCache(context.initialUrl)
+    await docsFocusDocument(context)
+    prefix = (await docsWriteStart(context, baseline)).prefix
+    const reopened = await docsTableCreateGridOpen(context, args)
+    await docsTableCreateNative(context, args, reopened)
+  } else {
+    invalidateDocsExportCache(context.initialUrl)
+    await docsFocusDocument(context)
+    prefix = (await docsWriteStart(context, baseline)).prefix
+    const grid = await docsTableCreateGridOpen(context, args)
+    native = grid.within
+    if (native) {
+      await docsTableCreateNative(context, args, grid)
+    } else {
+      await docsTableCreateGridDismiss(context)
+      const direct = await docsTableCreateInPagePaste(context, args, baseline, prefix)
+      if (direct.handled) {
+        directPaste = true
+      } else {
+        const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+        restoreError = copied.restoreError
+      }
+    }
   }
-  let prefix
-  let restoreError
-  if (native) prefix = await docsTableCreateNative(context, args, baseline)
-  else if (args.osStaged === true) ({ prefix } = await docsTableCreateOsStaged(context, baseline))
-  else ({ prefix, restoreError } = await docsTableCreateClipboard(context, args, baseline))
-  const verificationEnd = Math.min(context.deadline, context.driver.now() + 10_000)
+  const verificationEnd = Math.min(context.deadline, context.driver.now() + 15_000)
   await docsVerifyInitialSettle(context, verificationEnd)
   let retryDelay = 500
   let actual
   let verification
+  let verifiedHtml
   while (true) {
     const actualHtml = await docsExport(context, 'table-create-verify', 'html')
+    verifiedHtml = actualHtml
     actual = parseDocStructure(actualHtml)
     verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml))
     if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) break
     await context.driver.sleep(retryDelay)
     retryDelay = Math.min(2_000, retryDelay * 2)
+  }
+  if (verification?.ok && typeof verifiedHtml === 'string') {
+    seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
   }
   context.createVerification = verification
   const leading = actual[prefix.length]
@@ -11345,10 +12288,11 @@ async function docsTableCreateFlow(context, args) {
     tableAction: 'create',
     status: verification?.ok ? 'completed' : 'failed',
     attemptedCount: context.attemptedCount,
-    verifiedCount: verification?.ok ? args.rows * args.columns : 0,
-    cellCount: args.rows * args.columns,
+    verifiedCount: verification?.ok ? spec.cellCount : 0,
+    cellCount: spec.cellCount,
     verifiedBy: 'export',
-    ...native || args.osStaged === true ? {} : { clipboardRestored: restoreError === undefined },
+    ...native || args.osStaged === true || directPaste ? {} : { clipboardRestored: restoreError === undefined },
+    ...directPaste ? { directPaste: true } : {},
     ...args.osStaged === true ? { osClipboard: true } : {},
     ...restoreError ? { clipboardRestoreError: restoreError.message } : {},
     ...verification?.ok ? { tableIndex: verification.table.index } : { failure: { code: verification?.code ?? 'DOCS_TABLE_VERIFY_FAILED', message: verification?.message ?? 'Table creation could not be verified', ...verification?.actual !== undefined ? { actual: verification.actual } : {} } },
@@ -11356,26 +12300,78 @@ async function docsTableCreateFlow(context, args) {
   return docsTableResult(context, details, context.createTable?.kind === 'table' ? [publicDocsTable(context.createTable)] : undefined)
 }
 
-async function docsTableSelectPlan(context, plan) {
-  const selected = await docsSelectOccurrence(context, plan.text, plan.occurrence)
-  if (selected.occurrence !== plan.occurrence || selected.matchCount !== plan.matchCount) {
-    throw docsFailure('table-select', 'DOCS_TABLE_SELECTION_MISMATCH', `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the table plan requires occurrence ${plan.occurrence} of ${plan.matchCount}`)
+async function docsTableSelectAnchor(context, candidates) {
+  const unique = []
+  const seenText = new Set()
+  for (const candidate of candidates) {
+    const key = candidate?.text?.toLowerCase()
+    if (!key || seenText.has(key)) continue
+    seenText.add(key)
+    unique.push(candidate)
+    if (unique.length >= 6) break
   }
-  return selected
+  if (unique.length === 0) {
+    throw docsFailure('table-select', 'DOCS_TABLE_UNANCHORED', 'No table anchor candidate is available')
+  }
+  if (docsTabId(context.initialUrl)) {
+    await docsFocusDocument(context, 'table-anchor-home')
+    await docsKey(context, 'table-anchor-home', KEY_SPECS.Home, MODIFIER_BITS.ctrl)
+  }
+  await docsKey(context, 'open-find', { key: 'f', code: 'KeyF', keyCode: 70 }, MODIFIER_BITS.ctrl)
+  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true)
+  for (const [index, candidate] of unique.entries()) {
+    let found = await docsFindQuery(context, 'find-query', candidate.text, { holdPrevious: index > 0 })
+    if (found.match?.total !== candidate.matchCount && index === unique.length - 1) {
+      await context.driver.sleep(250)
+      found = await docsFindQuery(context, 'find-query', candidate.text, { holdPrevious: true })
+    }
+    if (found.match?.total !== candidate.matchCount) {
+      if (index < unique.length - 1) continue
+      try { await docsCloseFind(context, 'table-select-close') } catch {}
+      throw docsFailure(
+        'table-select',
+        'DOCS_TABLE_SELECTION_MISMATCH',
+        `Native Find selected occurrence ${found.match?.current ?? 0} of ${found.match?.total ?? 0}; the table plan requires occurrence ${candidate.occurrence} of ${candidate.matchCount}`,
+      )
+    }
+    const selected = await docsSelectFoundOccurrence(context, candidate.text, candidate.occurrence, found)
+    if (selected.occurrence !== candidate.occurrence || selected.matchCount !== candidate.matchCount) {
+      throw docsFailure(
+        'table-select',
+        'DOCS_TABLE_SELECTION_MISMATCH',
+        `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the table plan requires occurrence ${candidate.occurrence} of ${candidate.matchCount}`,
+      )
+    }
+    return { candidate, selected }
+  }
+}
+
+async function docsTableSelectPlan(context, plan) {
+  return (await docsTableSelectAnchor(context, [plan])).selected
 }
 
 async function docsTableVerifiedExport(context, stage, verify) {
-  const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
+  const verificationEnd = Math.min(context.deadline, context.driver.now() + 12_000)
   await docsVerifyInitialSettle(context, verificationEnd)
   let retryDelay = 500
   while (true) {
-    const blocks = parseDocStructure(await docsExport(context, stage, 'html'))
+    const html = await docsExport(context, stage, 'html')
+    const blocks = parseDocStructure(html)
     const verification = verify(blocks)
     if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) {
-      return { blocks, verification }
+      return { html, blocks, verification }
     }
     await context.driver.sleep(retryDelay)
     retryDelay = Math.min(2_000, retryDelay * 2)
+  }
+}
+
+const DOCS_TABLE_ABORT_VERIFICATION_CODES = new Set(['DOCS_DEADLINE', 'DOCS_STALE_TAB', 'DOCS_EXPORT_RATE_LIMIT', 'DOCS_EXPORT_PERMISSION'])
+
+async function docsStepTableCells(context, steps, stagePrefix) {
+  const backwards = steps < 0
+  for (let step = 0; step < Math.abs(steps); step += 1) {
+    await docsKey(context, `${stagePrefix}-tab`, KEY_SPECS.Tab, backwards ? MODIFIER_BITS.shift : 0)
   }
 }
 
@@ -11383,9 +12379,11 @@ async function docsTableWriteFlow(context, args) {
   // Multi-edit cadence: the collapse/navigate keys after each selection must
   // run on the proven cell, not on a selection still being restored.
   context.requireSelectionProof = true
-  let current = parseDocStructure(await docsExport(context, 'table-write-baseline', 'html'))
-  let latest = current
-  planDocsTableWrite(selectDocsTable(current, args.table), args.edits)
+  const baseline = parseDocStructure(await docsExport(context, 'table-write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
+  const initialTable = selectDocsTable(baseline, args.table)
+  let predicted = structuredClone(baseline)
+  let latest = baseline
+  planDocsTableWrite(initialTable, args.edits)
   const results = args.edits.map((edit, index) => ({
     index,
     row: edit.row,
@@ -11395,32 +12393,79 @@ async function docsTableWriteFlow(context, args) {
     attempted: false,
     mutationPossible: false,
   }))
+  const appliedEdits = []
   let failure
   let attemptedCount = 0
+  const tabSteppable = !docsTableHasVerticalMerge(initialTable)
+  const orderByKey = tabSteppable
+    ? new Map(docsTableCellOrder(initialTable).map(item => [`${item.row}:${item.column}`, item.index]))
+    : undefined
+  let caretCellIndex
   for (const [index, edit] of args.edits.entries()) {
     attemptedCount = index + 1
     context.attemptedCount = attemptedCount
     const result = results[index]
     try {
-      const table = selectDocsTable(current, args.table)
+      const table = selectDocsTable(predicted, args.table)
       const planned = planDocsTableWrite(table, [edit])[0]
       if (planned.before === edit.value) {
         Object.assign(result, { status: 'already_applied', before: planned.before, after: planned.before, verifiedBy: 'export' })
         continue
       }
-      const plan = planned.before
-        ? docsTableCellPlan(current, table, edit.row, edit.column)
-        : docsTableNavigationPlan(current, table, edit.row, edit.column)
-      await docsTableSelectPlan(context, plan)
-      if (!planned.before) {
-        await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
-        const backwards = plan.steps < 0
-        for (let step = 0; step < Math.abs(plan.steps); step += 1) {
-          await docsKey(context, 'table-cell-navigate', KEY_SPECS.Tab, backwards ? MODIFIER_BITS.shift : 0)
+      const targetIndex = orderByKey?.get(`${edit.row}:${edit.column}`)
+      if (tabSteppable && caretCellIndex !== undefined && targetIndex !== undefined && targetIndex !== caretCellIndex) {
+        const steps = targetIndex - caretCellIndex
+        await docsStepTableCells(context, steps, 'table-cell-navigate')
+        let selectedByTab = true
+        if (planned.before) {
+          try {
+            await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
+          } catch (error) {
+            if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
+            selectedByTab = false
+          }
         }
+        if (!selectedByTab) {
+          caretCellIndex = undefined
+          await docsTableSelectPlan(context, docsTableCellPlan(predicted, table, edit.row, edit.column))
+        }
+      } else if (planned.before) {
+        const plan = docsTableCellPlan(predicted, table, edit.row, edit.column)
+        if (plan.occurrence <= 2) {
+          await docsTableSelectPlan(context, plan)
+        } else {
+          let navCandidates
+          if (tabSteppable) {
+            try { navCandidates = docsTableNavigationCandidates(predicted, table, edit.row, edit.column) } catch {}
+          }
+          if (!navCandidates?.length) {
+            await docsTableSelectPlan(context, plan)
+          } else {
+            const chosen = await docsTableSelectAnchor(context, navCandidates)
+            if (chosen.candidate.steps !== 0) {
+              let moved = false
+              try {
+                await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
+                await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
+                await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
+                moved = true
+              } catch (error) {
+                if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
+              }
+              if (!moved) await docsTableSelectPlan(context, plan)
+            } else if (chosen.selected.text !== plan.text || chosen.selected.occurrence !== plan.occurrence) {
+              await docsTableSelectPlan(context, plan)
+            }
+          }
+        }
+      } else {
+        const chosen = await docsTableSelectAnchor(context, docsTableNavigationCandidates(predicted, table, edit.row, edit.column))
+        await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
+        if (chosen.candidate.steps !== 0) await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
       }
       result.attempted = true
       result.mutationPossible = true
+      invalidateDocsExportCache(context.initialUrl)
       if (planned.before) {
         // The proven selection covers the cell's existing text. Input.insertText
         // inserts at the caret WITHOUT replacing the document selection
@@ -11430,20 +12475,67 @@ async function docsTableWriteFlow(context, args) {
         await docsKey(context, 'table-cell-clear', KEY_SPECS.Delete)
       }
       if (edit.value) await docsInsertText(context, 'table-cell-write', edit.value)
-      const { blocks: actual, verification } = await docsTableVerifiedExport(context, 'table-cell-verify', candidate => verifyDocsTableWrite(current, candidate, table.index, edit))
-      latest = actual
-      if (!verification.ok) {
-        const error = docsFailure('table-cell-verify', verification.code, verification.message)
-        error.actual = verification.actual
-        throw error
+      caretCellIndex = tabSteppable ? targetIndex : undefined
+      const predictedCell = table.rows[edit.row - 1][edit.column - 1]
+      const prevRun = predictedCell.paragraphs[0]?.runs?.[0]
+      const baseRun = prevRun ? { ...prevRun } : { bold: false, italic: false, underline: false, strike: false, color: '#000000', highlight: 'none' }
+      predictedCell.text = edit.value
+      predictedCell.paragraphs[0] = {
+        ...predictedCell.paragraphs[0],
+        text: edit.value,
+        marked: edit.value,
+        runs: edit.value ? [{ ...baseRun, text: edit.value }] : [],
       }
-      Object.assign(result, { status: 'applied', before: planned.before, after: edit.value, verifiedBy: 'export' })
-      current = actual
+      appliedEdits.push({ index, edit, before: planned.before, result })
     } catch (error) {
+      caretCellIndex = undefined
       result.status = 'failed'
       result.error = { code: error?.code ?? 'DOCS_TABLE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
       failure = { index, ...result.error, mutationPossible: result.mutationPossible }
       break
+    }
+  }
+  if (appliedEdits.length > 0 && (!failure || !DOCS_TABLE_ABORT_VERIFICATION_CODES.has(failure.code))) {
+    try {
+      const { html: verifiedHtml, blocks: actual, verification } = await docsTableVerifiedExport(
+        context,
+        'table-cell-verify',
+        candidate => verifyDocsTableWriteBatch(baseline, candidate, initialTable.index, appliedEdits.map(item => item.edit)),
+      )
+      latest = actual
+      if (verification.ok) {
+        if (typeof verifiedHtml === 'string') {
+          seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
+        }
+        for (const item of appliedEdits) {
+          Object.assign(item.result, { status: 'applied', before: item.before, after: item.edit.value, verifiedBy: 'export' })
+        }
+      } else {
+        if (!failure) {
+          failure = {
+            index: appliedEdits[0].index,
+            code: verification.code,
+            message: verification.message,
+            ...(verification.actual !== undefined ? { actual: verification.actual } : {}),
+            mutationPossible: true,
+          }
+        }
+        let actualTable
+        if (verification.code !== 'DOCS_TABLE_COLLATERAL') {
+          try { actualTable = selectDocsTable(actual, initialTable.index) } catch {}
+        }
+        for (const item of appliedEdits) {
+          if (actualTable?.rows[item.edit.row - 1]?.[item.edit.column - 1]?.text === item.edit.value) {
+            Object.assign(item.result, { status: 'applied', before: item.before, after: item.edit.value, verifiedBy: 'export' })
+          } else {
+            Object.assign(item.result, { status: 'failed', error: { code: verification.code, message: verification.message } })
+          }
+        }
+      }
+    } catch (error) {
+      const detail = { code: error?.code ?? 'DOCS_TABLE_VERIFY_FAILED', message: error instanceof Error ? error.message : String(error) }
+      for (const item of appliedEdits) Object.assign(item.result, { status: 'failed', error: detail })
+      if (!failure) failure = { index: appliedEdits[0].index, ...detail, mutationPossible: true }
     }
   }
   const appliedCount = results.filter(result => result.status === 'applied').length
@@ -11496,16 +12588,39 @@ async function docsWaitPaletteStable(context, stage, attribute, value, timeoutMs
   throw docsFailure(stage, 'DOCS_WAIT_TIMEOUT', `The cell-background palette did not settle on a stable exact ${value} preset or custom-color control`)
 }
 
-async function docsApplyCellBackground(context, edit, cellCount) {
-  await docsTableSelectPlan(context, edit.plan)
-  await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
+async function docsPositionCellBackgroundTarget(context, table, edit, cellCount, caretCellIndex) {
+  if (edit.plan) {
+    await docsTableSelectPlan(context, edit.plan)
+    await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
+  } else {
+    let steps = 0
+    if (caretCellIndex === undefined) {
+      const chosen = await docsTableSelectAnchor(context, edit.anchors ?? [edit.anchor])
+      await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
+      steps = edit.cellIndex - chosen.candidate.index
+      if (steps !== 0) await docsStepTableCells(context, steps, 'table-cell-background')
+    } else {
+      steps = edit.cellIndex - caretCellIndex
+      await docsFocusDocument(context, 'table-cell-background-focus')
+      if (steps !== 0) await docsStepTableCells(context, steps, 'table-cell-background')
+    }
+    if (cellCount > 1 && steps !== 0 && table.rows[edit.row - 1]?.[edit.column - 1]?.text) {
+      await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
+    }
+  }
   if (cellCount > 1) {
     for (let index = 0; index < cellCount; index += 1) {
       await docsKey(context, 'table-cell-background-extend', KEY_SPECS.ArrowRight, MODIFIER_BITS.shift)
     }
   }
-  await docsMenuCommand(context, 'Table options')
-  let state = await docsWait(context, 'table-cell-background-panel', 'tableCellBackground', {}, current => current.open)
+}
+
+async function docsEnsureCellBackgroundPanelOpen(context) {
+  let state = await docsProbe(context, 'table-cell-background-panel', 'tableCellBackground')
+  if (!state.open) {
+    await docsMenuCommand(context, 'Table options')
+    state = await docsWait(context, 'table-cell-background-panel', 'tableCellBackground', {}, current => current.open)
+  }
   if (!state.backgroundPoint) {
     if (!state.colorPoint && state.colorExpanded !== true) {
       await docsClick(context, 'table-cell-background-cell', state.cellPoint)
@@ -11518,92 +12633,178 @@ async function docsApplyCellBackground(context, edit, cellCount) {
       state = await docsWait(context, 'table-cell-background-color', 'tableCellBackground', {}, current => current.backgroundPoint)
     }
   }
-  await docsClick(context, 'table-cell-background-open', state.backgroundPoint)
+  return state
+}
+
+async function docsApplyCellBackgroundFromPanel(context, panelState, edit) {
+  await docsClick(context, 'table-cell-background-open', panelState.backgroundPoint)
   const menu = await docsWaitPaletteStable(context, 'table-cell-background-menu', 'color', edit.value)
   if (menu.presetPoint) {
     context.menuMutationPossible = true
     await docsClick(context, 'table-cell-background-preset', menu.presetPoint)
-  } else {
-    if (!menu.customPoint) {
-      throw docsFailure('table-cell-background-color', 'DOCS_TABLE_COLOR_UNAVAILABLE', `The open cell-background palette has no exact ${edit.value} preset or custom-color control`)
-    }
-    await docsClick(context, 'table-cell-background-custom', menu.customPoint)
-    const dialog = await docsWait(context, 'table-cell-background-dialog', 'colorDialog', {}, current => current.open && current.enabled && current.point && current.okPoint)
-    await docsClick(context, 'table-cell-background-focus', dialog.point)
-    await docsWait(context, 'table-cell-background-focus', 'colorDialog', {}, current => current.focused)
-    await docsKey(context, 'table-cell-background-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
-    const committed = await docsEnterCustomColor(context, 'table-cell-background', edit.value)
-    context.menuMutationPossible = true
-    await docsClick(context, 'table-cell-background-commit', committed.okPoint)
-    await docsWait(context, 'table-cell-background-close-dialog', 'colorDialog', {}, current => !current.open)
+    return
   }
-  state = await docsWait(context, 'table-cell-background-close-panel', 'tableCellBackground', {}, current => current.open && current.closePoint)
-  await docsClick(context, 'table-cell-background-close-panel', state.closePoint)
-  await docsWait(context, 'table-cell-background-closed', 'tableCellBackground', {}, current => !current.open)
+  if (!menu.customPoint) {
+    throw docsFailure('table-cell-background-color', 'DOCS_TABLE_COLOR_UNAVAILABLE', `The open cell-background palette has no exact ${edit.value} preset or custom-color control`)
+  }
+  await docsClick(context, 'table-cell-background-custom', menu.customPoint)
+  const dialog = await docsWait(context, 'table-cell-background-dialog', 'colorDialog', {}, current => current.open && current.enabled && current.point && current.okPoint)
+  await docsClick(context, 'table-cell-background-focus', dialog.point)
+  await docsWait(context, 'table-cell-background-focus', 'colorDialog', {}, current => current.focused)
+  await docsKey(context, 'table-cell-background-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
+  const committed = await docsEnterCustomColor(context, 'table-cell-background', edit.value)
+  context.menuMutationPossible = true
+  await docsClick(context, 'table-cell-background-commit', committed.okPoint)
+  await docsWait(context, 'table-cell-background-close-dialog', 'colorDialog', {}, current => !current.open)
+}
+
+async function docsCloseCellBackgroundPanel(context, suppressErrors = false) {
+  try {
+    try {
+      const dialog = await docsProbe(context, 'table-cell-background-close-dialog', 'colorDialog')
+      if (dialog.open) {
+        await docsKey(context, 'table-cell-background-dismiss-dialog', KEY_SPECS.Escape)
+      }
+    } catch {}
+    try {
+      const menu = await docsProbe(context, 'table-cell-background-close-menu', 'colorMenu', { attribute: 'color' })
+      if (menu.open) {
+        await docsKey(context, 'table-cell-background-dismiss-menu', KEY_SPECS.Escape)
+      }
+    } catch {}
+    let state = await docsProbe(context, 'table-cell-background-close-panel', 'tableCellBackground')
+    if (!state.open) return
+    if (!state.closePoint) {
+      state = await docsWait(context, 'table-cell-background-close-panel', 'tableCellBackground', {}, current => !current.open || current.closePoint)
+    }
+    if (state.open && state.closePoint) {
+      await docsClick(context, 'table-cell-background-close-panel', state.closePoint)
+      await docsWait(context, 'table-cell-background-closed', 'tableCellBackground', {}, current => !current.open)
+    }
+  } catch (error) {
+    if (!suppressErrors) throw error
+  }
 }
 
 async function docsTableCellBackgroundFlow(context, args) {
   // Multi-edit cadence: "Table options" only exists while the caret is inside
   // a table cell, so the collapse key must run on the proven selection.
   context.requireSelectionProof = true
-  const baseline = parseDocStructure(await docsExport(context, 'table-cell-background-baseline', 'html'))
+  const baseline = parseDocStructure(await docsExport(context, 'table-cell-background-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
   const table = selectDocsTable(baseline, args.table)
   const { edits, targets } = docsTableCellBackgroundEdits(baseline, table, args.edits)
   const results = edits.map((edit, index) => ({ index, row: edit.row, column: edit.column, value: edit.value, status: 'unattempted' }))
-  let current = baseline
+  let latest = baseline
   let attemptedCount = 0
   let verifiedCount = 0
   let appliedCount = 0
   let alreadyAppliedCount = 0
   let failure
   let cursor = 0
-  while (cursor < edits.length) {
-    const edit = edits[cursor]
-    const result = results[cursor]
-    attemptedCount = cursor + 1
-    context.attemptedCount = attemptedCount
-    const before = selectDocsTable(current, args.table).rows[edit.row - 1]?.[edit.column - 1]
-    if (before?.background === edit.value) {
-      Object.assign(result, { status: 'already_applied', verifiedBy: 'export' })
-      verifiedCount += 1
-      alreadyAppliedCount += 1
-      cursor += 1
-      continue
+  let caretCellIndex
+  const appliedGroups = []
+  try {
+    while (cursor < edits.length) {
+      const edit = edits[cursor]
+      const result = results[cursor]
+      attemptedCount = cursor + 1
+      context.attemptedCount = attemptedCount
+      const before = table.rows[edit.row - 1]?.[edit.column - 1]
+      if (before?.background === edit.value) {
+        Object.assign(result, { status: 'already_applied', verifiedBy: 'export' })
+        verifiedCount += 1
+        alreadyAppliedCount += 1
+        cursor += 1
+        continue
+      }
+      const group = [{ edit, index: cursor }]
+      let next = cursor + 1
+      while (next < edits.length) {
+        const candidate = edits[next]
+        const previous = edits[next - 1]
+        const candidateBefore = table.rows[candidate.row - 1]?.[candidate.column - 1]
+        if (candidate.row !== edit.row || candidate.column !== previous.column + 1 || candidate.value !== edit.value || candidateBefore?.background === candidate.value) break
+        group.push({ edit: candidate, index: next })
+        next += 1
+      }
+      attemptedCount = next
+      context.attemptedCount = attemptedCount
+      context.menuMutationPossible = false
+      try {
+        await docsPositionCellBackgroundTarget(context, table, edit, group.length, caretCellIndex)
+        const panelState = await docsEnsureCellBackgroundPanelOpen(context)
+        invalidateDocsExportCache(context.initialUrl)
+        await docsApplyCellBackgroundFromPanel(context, panelState, edit)
+        appliedGroups.push(group)
+        context.mutationPossible = true
+        if (edit.cellIndex !== undefined) caretCellIndex = group.length > 1 ? undefined : edit.cellIndex
+      } catch (error) {
+        const detail = { code: error?.code ?? 'DOCS_TABLE_CELL_BACKGROUND_FAILED', message: error instanceof Error ? error.message : String(error) }
+        for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail })
+        failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible: context.menuMutationPossible === true }
+        break
+      }
+      cursor = next
     }
-    const group = [{ edit, index: cursor }]
-    let next = cursor + 1
-    while (next < edits.length) {
-      const candidate = edits[next]
-      const previous = edits[next - 1]
-      const candidateBefore = selectDocsTable(current, args.table).rows[candidate.row - 1]?.[candidate.column - 1]
-      if (candidate.row !== edit.row || candidate.column !== previous.column + 1 || candidate.value !== edit.value || candidateBefore?.background === candidate.value) break
-      group.push({ edit: candidate, index: next })
-      next += 1
-    }
-    attemptedCount = next
-    context.attemptedCount = attemptedCount
-    context.menuMutationPossible = false
+  } finally {
+    await docsCloseCellBackgroundPanel(context, Boolean(failure))
+  }
+  if (appliedGroups.length > 0 && (!failure || !DOCS_TABLE_ABORT_VERIFICATION_CODES.has(failure.code))) {
+    const appliedItems = appliedGroups.flat()
+    const appliedEdits = appliedItems.map(item => item.edit)
     try {
-      await docsApplyCellBackground(context, edit, group.length)
-      const groupEdits = group.map(item => item.edit)
-      const { blocks: actual, verification } = await docsTableVerifiedExport(context, 'table-cell-background-verify', candidate => verifyDocsTableCellBackgroundBatch(current, candidate, table.index, groupEdits))
-      current = actual
-      if (!verification.ok) throw docsFailure('table-cell-background-verify', verification.code, verification.message)
-      for (const item of group) Object.assign(results[item.index], { status: 'applied', verifiedBy: 'export' })
-      context.mutationPossible = true
-      verifiedCount += group.length
-      appliedCount += group.length
+      const { html: verifiedHtml, blocks: actual, verification } = await docsTableVerifiedExport(
+        context,
+        'table-cell-background-verify',
+        candidate => verifyDocsTableCellBackgroundBatch(baseline, candidate, table.index, appliedEdits),
+      )
+      latest = actual
+      if (verification.ok) {
+        if (typeof verifiedHtml === 'string') {
+          seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
+        }
+        for (const item of appliedItems) Object.assign(results[item.index], { status: 'applied', verifiedBy: 'export' })
+        verifiedCount += appliedItems.length
+        appliedCount += appliedItems.length
+      } else {
+        const firstGroup = appliedGroups[0]
+        if (!failure) {
+          failure = {
+            index: firstGroup[0].index,
+            indexes: firstGroup.map(item => item.index),
+            row: firstGroup[0].edit.row,
+            column: firstGroup[0].edit.column,
+            code: verification.code,
+            message: verification.message,
+            mutationPossible: true,
+          }
+        }
+        let actualTable
+        if (verification.code !== 'DOCS_TABLE_COLLATERAL') {
+          try { actualTable = selectDocsTable(actual, table.index) } catch {}
+        }
+        for (const item of appliedItems) {
+          if (actualTable?.rows[item.edit.row - 1]?.[item.edit.column - 1]?.background === item.edit.value) {
+            Object.assign(results[item.index], { status: 'applied', verifiedBy: 'export' })
+            verifiedCount += 1
+            appliedCount += 1
+          } else {
+            Object.assign(results[item.index], { status: 'failed', error: { code: verification.code, message: verification.message } })
+          }
+        }
+      }
     } catch (error) {
-      const detail = { code: error?.code ?? 'DOCS_TABLE_CELL_BACKGROUND_FAILED', message: error instanceof Error ? error.message : String(error) }
-      for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail })
-      failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible: context.menuMutationPossible === true }
-      break
+      const firstGroup = appliedGroups[0]
+      const detail = { code: error?.code ?? 'DOCS_TABLE_VERIFY_FAILED', message: error instanceof Error ? error.message : String(error) }
+      for (const item of appliedItems) Object.assign(results[item.index], { status: 'failed', error: detail })
+      if (!failure) {
+        failure = { index: firstGroup[0].index, indexes: firstGroup.map(item => item.index), row: firstGroup[0].edit.row, column: firstGroup[0].edit.column, ...detail, mutationPossible: true }
+      }
     }
-    cursor = next
   }
   const status = !failure ? 'completed' : verifiedCount > 0 ? 'partial' : 'failed'
   let tables
-  try { tables = [publicDocsTable(selectDocsTable(current, args.table))] } catch {}
+  try { tables = [publicDocsTable(selectDocsTable(latest, args.table))] } catch {}
   return docsTableResult(context, {
     tableAction: 'format',
     tableIndex: table.index,
@@ -11623,10 +12824,51 @@ async function docsTableCellBackgroundFlow(context, args) {
 
 async function docsTableFormatFlow(context, args) {
   if (args.edits.some(edit => edit.cell_background !== undefined)) return docsTableCellBackgroundFlow(context, args)
-  const baseline = parseDocStructure(await docsExport(context, 'table-format-baseline', 'html'))
+  const baselineHtml = await docsExport(context, 'table-format-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
+  const baseline = parseDocStructure(baselineHtml)
   const table = selectDocsTable(baseline, args.table)
   const { edits, targets } = docsTableFormatEdits(baseline, table, args.edits)
-  const result = await docsFormatManyFlow(context, edits)
+  const tabSteppable = !docsTableHasVerticalMerge(table) && targets.every(target => {
+    const cell = table.rows[target.row - 1]?.[target.column - 1]
+    return cell?.paragraphs.length === 1 && !cell.paragraphs[0].text.includes('\n')
+  })
+  let selectEdit
+  if (tabSteppable) {
+    let anchorCandidates
+    try { anchorCandidates = docsTableAnchorCandidates(baseline, table) } catch {}
+    if (anchorCandidates?.length) {
+      const orderByKey = new Map(docsTableCellOrder(table).map(item => [`${item.row}:${item.column}`, item.index]))
+      let caretCellIndex
+      selectEdit = async (index, edit) => {
+        const target = targets[index]
+        const targetIndex = target ? orderByKey.get(`${target.row}:${target.column}`) : undefined
+        if (targetIndex === undefined) {
+          caretCellIndex = undefined
+          return false
+        }
+        try {
+          if (caretCellIndex === undefined) {
+            const chosen = await docsTableSelectAnchor(context, anchorCandidates)
+            caretCellIndex = chosen.candidate.index
+          } else {
+            await docsFocusDocument(context, 'table-format-focus')
+          }
+          const steps = targetIndex - caretCellIndex
+          if (steps !== 0) await docsStepTableCells(context, steps, 'table-format')
+          await docsWaitDocumentSelection(context, 'table-format-tab-select', edit.text, 800)
+          caretCellIndex = targetIndex
+          return true
+        } catch (error) {
+          caretCellIndex = undefined
+          if (error?.code === 'DOCS_SELECTION_NOT_RESTORED' || error?.code === 'DOCS_TABLE_SELECTION_MISMATCH') {
+            return false
+          }
+          throw error
+        }
+      }
+    }
+  }
+  const result = await docsFormatManyFlow(context, edits, { baselineHtml, selectEdit, maxEdits: 200 })
   Object.assign(result.docs, { tableAction: 'format', tableIndex: table.index, targets })
   return result
 }
@@ -11641,6 +12883,40 @@ function docsTableCommand(request) {
   return 'Delete table'
 }
 
+function applyPredictedStructureOperation(predicted, tableSelector, operation) {
+  const table = selectDocsTable(predicted, tableSelector)
+  const emptyPredictedCell = () => ({
+    text: '',
+    paragraphs: [{ kind: 'para', style: 'P', text: '', marked: '', runs: [] }],
+    rowspan: 1,
+    colspan: 1,
+    background: 'none',
+  })
+  if (operation.action === 'insert_rows') {
+    const columns = table.rows[0].length
+    const at = operation.position === 'before' ? operation.row - 1 : operation.row
+    table.rows.splice(at, 0, Array.from({ length: columns }, emptyPredictedCell))
+  } else if (operation.action === 'insert_columns') {
+    const at = operation.position === 'before' ? operation.column - 1 : operation.column
+    for (const row of table.rows) row.splice(at, 0, emptyPredictedCell())
+  } else if (operation.action === 'delete_rows') {
+    table.rows.splice(operation.rows[0] - 1, 1)
+  } else if (operation.action === 'delete_columns') {
+    const at = operation.columns[0] - 1
+    for (const row of table.rows) row.splice(at, 1)
+  } else if (operation.action === 'delete_table') {
+    const idx = predicted.indexOf(table)
+    if (idx >= 0) predicted.splice(idx, 1)
+  }
+}
+
+function buildPartialStructureVerifySpec(request, executedCount) {
+  if (request.action === 'insert_rows' || request.action === 'insert_columns') return { ...request, count: executedCount }
+  if (request.action === 'delete_rows') return { action: 'delete_rows', rows: request.rows.slice(0, executedCount) }
+  if (request.action === 'delete_columns') return { action: 'delete_columns', columns: request.columns.slice(0, executedCount) }
+  return request
+}
+
 async function docsTableStructureFlow(context, args) {
   // Structural commands are positional: "Insert row below"/"Delete row"/merge
   // act on the caret's row/column. The anchor selection must be proven before
@@ -11648,9 +12924,10 @@ async function docsTableStructureFlow(context, args) {
   // selection from the previous step edits the wrong row (measured: an
   // insert-after-row-3 landed below row 1 and shifted the body).
   context.requireSelectionProof = true
-  let current = parseDocStructure(await docsExport(context, 'table-structure-baseline', 'html'))
-  let latest = current
-  const initialTable = selectDocsTable(current, args.table)
+  const baseline = parseDocStructure(await docsExport(context, 'table-structure-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
+  const initialTable = selectDocsTable(baseline, args.table)
+  let predicted = structuredClone(baseline)
+  let latest = baseline
   const request = docsTableStructureRequest(initialTable, args)
   const operations = []
   if (args.action === 'insert_rows' || args.action === 'insert_columns') {
@@ -11668,21 +12945,23 @@ async function docsTableStructureFlow(context, args) {
     operations.push({ action: args.action, row: request.row, column: request.column, count: request.count })
   } else operations.push({ action: 'delete_table' })
 
+  let executedUiCount = 0
   let completedCount = 0
   let failure
   for (const [index, operation] of operations.entries()) {
     context.attemptedCount = index + 1
     context.menuMutationPossible = false
     try {
-      const table = selectDocsTable(current, args.table)
+      const table = selectDocsTable(predicted, args.table)
       const merging = operation.action === 'merge' || operation.action === 'unmerge'
       const kind = operation.action === 'insert_rows' || operation.action === 'delete_rows' ? 'row'
         : operation.action === 'insert_columns' || operation.action === 'delete_columns' ? 'column' : 'table'
       const targetIndex = operation.row ?? operation.column ?? operation.rows?.[0] ?? operation.columns?.[0]
-      const plan = merging
-        ? docsTableCellPlan(current, table, operation.row, operation.column)
-        : docsTableAnchor(current, table, kind, targetIndex)
-      await docsTableSelectPlan(context, plan)
+      if (merging) {
+        await docsTableSelectPlan(context, docsTableCellPlan(predicted, table, operation.row, operation.column))
+      } else {
+        await docsTableSelectAnchor(context, docsTableAnchorCandidates(predicted, table, kind, targetIndex))
+      }
       if (operation.action === 'merge') {
         // Collapse the proven cell-text selection to the cell end FIRST, then
         // extend across the boundary. Shift+Right on a text selection traverses
@@ -11695,20 +12974,37 @@ async function docsTableStructureFlow(context, args) {
       } else {
         await docsKey(context, 'table-structure-collapse', KEY_SPECS.ArrowRight)
       }
+      invalidateDocsExportCache(context.initialUrl)
       await docsMenuCommand(context, docsTableCommand({ ...request, ...operation }))
-      const { blocks: actual, verification } = await docsTableVerifiedExport(context, 'table-structure-verify', candidate => {
-        if (operation.action === 'delete_table') return verifyDocsTableDelete(current, candidate, table.index)
-        if (operation.action === 'merge') return verifyDocsTableMerge(current, candidate, table.index, operation)
-        if (operation.action === 'unmerge') return verifyDocsTableUnmerge(current, candidate, table.index, operation)
-        return verifyDocsTableStructure(current, candidate, table.index, operation)
-      })
-      latest = actual
-      if (!verification.ok) throw docsFailure('table-structure-verify', verification.code, verification.message)
-      current = actual
-      completedCount += 1
+      executedUiCount += 1
+      applyPredictedStructureOperation(predicted, args.table, operation)
     } catch (error) {
       failure = { index, code: error?.code ?? 'DOCS_TABLE_STRUCTURE_FAILED', message: error instanceof Error ? error.message : String(error), mutationPossible: context.menuMutationPossible === true }
       break
+    }
+  }
+  if (executedUiCount > 0 && (!failure || !DOCS_TABLE_ABORT_VERIFICATION_CODES.has(failure.code))) {
+    const verifySpec = executedUiCount === operations.length ? request : buildPartialStructureVerifySpec(request, executedUiCount)
+    try {
+      const { html: verifiedHtml, blocks: actual, verification } = await docsTableVerifiedExport(context, 'table-structure-verify', candidate => {
+        if (request.action === 'delete_table') return verifyDocsTableDelete(baseline, candidate, initialTable.index)
+        if (request.action === 'merge') return verifyDocsTableMerge(baseline, candidate, initialTable.index, verifySpec)
+        if (request.action === 'unmerge') return verifyDocsTableUnmerge(baseline, candidate, initialTable.index, verifySpec)
+        return verifyDocsTableStructure(baseline, candidate, initialTable.index, verifySpec)
+      })
+      latest = actual
+      if (verification.ok) {
+        if (typeof verifiedHtml === 'string') {
+          seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
+        }
+        completedCount = executedUiCount
+      } else if (!failure) {
+        failure = { index: Math.max(0, executedUiCount - 1), code: verification.code, message: verification.message, mutationPossible: true }
+      }
+    } catch (error) {
+      if (!failure) {
+        failure = { index: Math.max(0, executedUiCount - 1), code: error?.code ?? 'DOCS_TABLE_VERIFY_FAILED', message: error instanceof Error ? error.message : String(error), mutationPossible: true }
+      }
     }
   }
   const status = !failure ? 'completed' : completedCount > 0 ? 'partial' : 'failed'
@@ -11805,7 +13101,7 @@ const DOCS_REPLACE_WAIT_MS = 8_000
 // text that did not exist yet, so landed replacements failed verification
 // ("Expected 2 replacement matches, found 1 of 1"), and a uniqueness read could
 // let a duplicated target through to Replace. See docsCounterSettled.
-async function docsSettledReplaceQuery(context, stage, query) {
+async function docsSettledReplaceQuery(context, stage, query, { checkTab = false } = {}) {
   const before = await docsProbe(context, stage, 'replace')
   const previous = before.open && before.findValue !== query ? before.match?.text : undefined
   await docsNativeText(context, stage, 'setReplaceFind', query)
@@ -11813,6 +13109,7 @@ async function docsSettledReplaceQuery(context, stage, query) {
   const end = Math.min(context.deadline, context.driver.now() + DOCS_REPLACE_WAIT_MS)
   let latest
   while (context.driver.now() < end) {
+    if (checkTab) await docsCurrent(context, stage)
     latest = await docsProbe(context, stage, 'replace')
     if (settled(latest.open && latest.findValue === query ? latest.match?.text : undefined, context.driver.now())) return latest
     await context.driver.sleep(60)
@@ -11820,7 +13117,7 @@ async function docsSettledReplaceQuery(context, stage, query) {
   throw docsFailure(stage, 'DOCS_WAIT_TIMEOUT', `Find and replace did not settle on a recounted counter for ${JSON.stringify(query.slice(0, 80))} (last ${latest?.match?.text ?? 'unknown'})`)
 }
 
-async function docsApplyReplacement(context, text, replacement) {
+async function docsApplyReplacement(context, text, replacement, { keepDialogOpen = false } = {}) {
   const found = await docsSettledReplaceQuery(context, 'replace-query', text)
   if (found.match.total !== 1 || found.match.current !== 1) {
     throw docsFailure('replace-match', 'DOCS_MATCH_NOT_UNIQUE', `Expected normalized 1 of 1, found ${found.match.text}`)
@@ -11849,23 +13146,28 @@ async function docsApplyReplacement(context, text, replacement) {
       || (replacement && state.findValue === replacement && state.match?.total === expectedNewMatches)
   ), DOCS_REPLACE_WAIT_MS, { checkTab: true })
   if (!replacement) return { matchCount: 0 }
-  if (verified.findValue === replacement) {
-    if (expectedNewMatches !== replacementBaseline) return { matchCount: verified.match.total }
+  const verifyQuery = async (query, expectedCount, kindLabel) => {
+    if (keepDialogOpen) {
+      const checked = await docsSettledReplaceQuery(context, 'verify-replacement', query, { checkTab: true })
+      if (checked.match.total !== expectedCount) {
+        throw docsFailure('verify-replacement', 'DOCS_VERIFY_FAILED', `Expected ${expectedCount} ${kindLabel} matches, found ${checked.match.text}`)
+      }
+      return checked.match.total
+    }
     await docsCloseReplace(context)
-    const oldText = await docsOpenFind(context, text, { holdPrevious: true })
-    if (oldText.match.total !== expectedOldMatches) {
-      throw docsFailure('verify-replacement', 'DOCS_VERIFY_FAILED', `Expected ${expectedOldMatches} old-text matches, found ${oldText.match.text}`)
+    const checked = await docsOpenFind(context, query, { holdPrevious: true })
+    if (checked.match.total !== expectedCount) {
+      throw docsFailure('verify-replacement', 'DOCS_VERIFY_FAILED', `Expected ${expectedCount} ${kindLabel} matches, found ${checked.match.text}`)
     }
     await docsCloseFind(context, 'verify-replacement')
+    return checked.match.total
+  }
+  if (verified.findValue === replacement) {
+    if (expectedNewMatches !== replacementBaseline) return { matchCount: verified.match.total }
+    await verifyQuery(text, expectedOldMatches, 'old-text')
     return { matchCount: expectedNewMatches }
   }
-  await docsCloseReplace(context)
-  const replacementState = await docsOpenFind(context, replacement, { holdPrevious: true })
-  if (replacementState.match.total !== expectedNewMatches) {
-    throw docsFailure('verify-replacement', 'DOCS_VERIFY_FAILED', `Expected ${expectedNewMatches} replacement matches, found ${replacementState.match.text}`)
-  }
-  await docsCloseFind(context, 'verify-replacement')
-  return { matchCount: replacementState.match.total }
+  return { matchCount: await verifyQuery(replacement, expectedNewMatches, 'replacement') }
 }
 
 async function docsOpenReplace(context) {
@@ -11897,6 +13199,7 @@ async function docsCloseReplace(context) {
 }
 
 async function docsReplaceTextFlow(context, text, replacement) {
+  invalidateDocsExportCache(context.initialUrl)
   try {
     await docsOpenReplace(context)
     const applied = await docsApplyReplacement(context, text, replacement)
@@ -11970,15 +13273,16 @@ const DOCS_REPLACE_MANY_MAX_EDITS = 200
 const DOCS_REPLACE_MANY_DEADLINE_MS = 600_000
 
 async function docsReplaceManyFlow(context, edits) {
+  invalidateDocsExportCache(context.initialUrl)
   const results = []
   let appliedCount = 0
   try {
+    await docsOpenReplace(context)
     let failure
     for (const [index, edit] of edits.entries()) {
       let applied
       try {
-        await docsOpenReplace(context)
-        applied = await docsApplyReplacement(context, edit.text, edit.replacement)
+        applied = await docsApplyReplacement(context, edit.text, edit.replacement, { keepDialogOpen: true })
       } catch (error) {
         if (error?.code !== 'DOCS_MATCH_NOT_UNIQUE') throw error
         failure = {
@@ -12080,6 +13384,7 @@ export async function docsReplaceMany(settings, args, io = {}) {
 }
 
 async function docsRenameFlow(context, title) {
+  invalidateDocsExportCache(context.initialUrl)
   const control = await docsWait(context, 'rename-target', 'rename', {}, state => state.present && state.enabled && state.point, DOCS_REPLACE_WAIT_MS)
   await docsClick(context, 'rename-focus', control.point)
   await docsWait(context, 'rename-focus', 'rename', {}, state => state.focused, DOCS_REPLACE_WAIT_MS)
@@ -12154,6 +13459,7 @@ function docsPageSetupMatches(state, args) {
 }
 
 async function docsPageSetupFlow(context, args) {
+  invalidateDocsExportCache(context.initialUrl)
   let state = await docsProbe(context, 'page-setup-resume', 'pageSetup')
   if (!state.open) {
     const file = await docsWait(context, 'page-setup-file', 'fileMenu', {}, current => current.present && !current.disabled && current.point)
@@ -12267,9 +13573,9 @@ export async function docsPageSetup(settings, args, io = {}) {
   }
 }
 
-const BATCH_OPS = new Set(['click', 'click_at', 'hover', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate', 'select'])
+const BATCH_OPS = new Set(['click', 'click_at', 'drag', 'hover', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate', 'select'])
 const BATCH_ACTION_FIELDS = [
-  'changed', 'signals', 'clicked', 'hovered', 'selected', 'selectedIndex',
+  'changed', 'signals', 'clicked', 'drag', 'hovered', 'selected', 'selectedIndex',
   'typed', 'pressed', 'points', 'trusted', 'changedCount', 'offScreenCount', 'clickMs',
   'scroll', 'moved', 'wheel', 'requestedPixels', 'container', 'waited', 'navigated',
   'staleScroll', 'scrolledIntoView', 'reResolved', 'newText',
@@ -12374,6 +13680,15 @@ async function batch(settings, args) {
         const message = error instanceof Error ? error.message : String(error)
         const guard = error?.batchGuard
         if (guard?.waited) item[guard.phase] = guard.waited
+        if (error?.mutationPossible === true) item.mutationPossible = true
+        if (error?.dispatch !== undefined || code === 'DRAG_NO_EFFECT') item.attempted = true
+        if (code === 'DRAG_NO_EFFECT' && (error?.source || error?.destination)) {
+          item.drag = {
+            status: 'unchanged',
+            ...(error.source ? { source: error.source } : {}),
+            ...(error.destination ? { destination: error.destination } : {}),
+          }
+        }
         item.error = { code, message }
         if (inner?._actionEvidence) item._actionEvidence = inner._actionEvidence
         Object.assign(item, finalizeActionEvidence(item, item.expect))
@@ -12654,6 +13969,19 @@ function findDriver(settings) {
   }
 }
 
+const INVALIDATE_DOCS_EXPORT_OPS = new Set([
+  'auto_view',
+  'click',
+  'click_role',
+  'click_at',
+  'drag',
+  'type',
+  'press_key',
+  'batch',
+  'navigate',
+  'select_option',
+])
+
 /**
  * Execute one bridge command.
  * @param {string} op
@@ -12662,6 +13990,9 @@ function findDriver(settings) {
  * @param {Record<string, any>} [io]
  */
 async function executeOperationUnchecked(op, args, normalized, io = {}) {
+  if (INVALIDATE_DOCS_EXPORT_OPS.has(op) || (op === 'clipboard' && args?.action === 'paste')) {
+    invalidateDocsExportCache()
+  }
   if (op === 'snapshot') {
     const request = parseScreenshotArgs(args)
     return snapshot(request.detail, normalized, false, request.delayMs, request)
@@ -12670,7 +14001,7 @@ async function executeOperationUnchecked(op, args, normalized, io = {}) {
     return autoView(normalized)
   }
   if (op === 'scroll') {
-    return scroll(normalized, args.direction, args.pages, args.amount_px, args.at_x, args.at_y)
+    return scroll(normalized, args.direction, args.pages, args.amount_px, args.at_x, args.at_y, args.view)
   }
   if (op === 'dialog') {
     return resolveDialog(args)
@@ -12852,12 +14183,17 @@ async function coordinateRefusalWithView(op, args, error, settings) {
   if (batchDepth > 0 || error?.refusedRetry === true) return undefined
   let shot
   try {
-    shot = await snapshot('normal', settings)
+    shot = await snapshot('normal', settings, false, 0, undefined, { afterCoordAction: true })
   } catch {
     return undefined
   }
   if (!shot?.image?.data || !Number.isFinite(Number(shot.viewId)) || !Number.isFinite(Number(shot.tab?.id))) return undefined
-  // The attached view becomes the tab's coordinate basis. The refused numbers
+  // The attached view becomes the tab's coordinate basis. Earlier views are now
+  // invalid, so prune older different-scale bases before returning it.
+  const existingBases = imageBasesByTab.get(shot.tab.id) ?? []
+  const freshBases = existingBases.filter(item => Number(item.viewId) === Number(shot.viewId))
+  if (freshBases.length > 0) imageBasesByTab.set(shot.tab.id, freshBases)
+  // The refused numbers
   // were measured on an older view, so they must not ride in on the new one.
   refusedCoordinatesByTab.set(shot.tab.id, { signature: coordinateSignature(op, args), viewId: Number(shot.viewId), code: error.code })
   return {

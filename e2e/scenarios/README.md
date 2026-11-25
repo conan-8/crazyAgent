@@ -153,6 +153,10 @@ all. Scenario files starting with `_` are shared helpers, not scenarios.
 | `submit-gate` | form.html | with the setting on: zero submits before the harness approves, then exactly one submit with the requested values; unrelated fields untouched |
 | `submit-gate-deny` | form.html | with the setting on: the agent asks first, the harness denies, and nothing is submitted |
 | `quiz-gate` | quiz.html | with the setting on and a prompt that never names submitting ("Finish this quiz"): zero `POST /quiz-submit` before the harness approves, then exactly one with the given answers; answering without asking or submitting is partial |
+| `coord-canvas-ui` | coord-canvas.html | zero-label pure `<canvas>` PixelDesk (`0` DOM labels): Quick Tips dismissed via `14×14` `×`, `Layers` tab active, only `Watermark` hidden via eye icon, Blend mode `Overlay`, `Crop` tool active, SE handle dragged onto `Anchor B` (`cropErrorPx <= 5`), `Apply` clicked, zero synthetic input |
+| `coord-canvas-drag` | coord-diagram.html | zero-label pure `<canvas>` Signal Patchbay (`0` DOM labels): exact cables `Oscillator.SIG->Filter.IN` and `Filter.OUT->Output.L` (`0` extra cables), timeline range `Start=35±1` / `End=65±1`, XY puck `Cutoff=75±2` / `Resonance=30±2`, Bezier diamond dragged onto `Target M` (`curveErrorPx <= 5`), zero synthetic input |
+| `coord-unlabelled-dom` | coord-board.html | zero-label HTML+SVG Operations Board (`0` DOM labels): only valves `V-4` and `V-7` ON, swatch `E6` confirmed, `0` archived cards, `Ticket-42` starred and dragged to `Review`, `Ticket-19` dragged to `Done` (`Ticket-08` untouched in `Backlog`), zero synthetic input |
+| `coord-scaled-map` | coord-map.html | non-1:1 HiDPI `1680×1050 @ dpr=1.5` NetGrid Planner (`css/imagePx = 1.3125`, `0` DOM labels): only `U09 RST` clicked and `U13 PWR` toggled off, `AP-2` dragged onto `Mount C2` (`ap2ErrorPx <= 6`), `Zone 1` SE corner dragged onto `Sensor K4` (`zoneErrorPx <= 6`), `Thermal` layer checked ON and committed, zero synthetic input |
 
 `frame-canvas-slider` is the plan's B1 surface: the slider is drawn on a
 canvas in a `localhost` frame under a `127.0.0.1` page, and only a trusted

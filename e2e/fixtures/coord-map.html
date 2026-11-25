@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>NetGrid Planner — Scaled Canvas Workspace</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0f141e;
+      color: #e2e8f0;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+    }
+    body {
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    #map {
+      display: block;
+      width: 1620px;
+      height: 990px;
+      touch-action: none;
+      user-select: none;
+      border: 1px solid #2b3548;
+      border-radius: 6px;
+      background: #161d2b;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="map" width="1620" height="990"></canvas>
+  <script>
+    (() => {
+      const canvas = document.getElementById('map')
+      const ctx = canvas.getContext('2d')
+
+      const LAYER_NAMES = ['Walls', 'Desks', 'Power', 'Thermal', 'CCTV', 'Labels']
+      const INITIAL_LAYERS = { Walls: true, Desks: true, Power: false, Thermal: false, CCTV: false, Labels: true }
+      const INITIAL_APS = {
+        'AP-1': { x: 492, y: 188 },
+        'AP-2': { x: 546, y: 312 },
+        'AP-3': { x: 618, y: 824 },
+      }
+      const INITIAL_ZONE = { x1: 454, y1: 472, x2: 792, y2: 638 }
+      const MOUNT_C2 = { x: 1063, y: 417 }
+      const SENSOR_K4 = { x: 948, y: 761 }
+      const FLOOR_BOUNDS = { x1: 382, y1: 64, x2: 1270, y2: 960 }
+      const DISCARD_RECT = { x1: 1410, y1: 916, x2: 1488, y2: 942 }
+      const COMMIT_RECT = { x1: 1496, y1: 916, x2: 1574, y2: 942 }
+
+      const makeBlades = () => Array.from({ length: 16 }, (_, idx) => ({
+        id: `U${String(idx + 1).padStart(2, '0')}`,
+        pwr: true,
+        reset: false,
+      }))
+
+      const inRect = (x, y, r) => x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2
+
+      const bladeRstRect = idx => {
+        const cy = 96 + idx * 52 + 22
+        return { x1: 268, y1: cy - 6, x2: 280, y2: cy + 6 }
+      }
+      const bladePwrRect = idx => {
+        const cy = 96 + idx * 52 + 22
+        return { x1: 300, y1: cy - 6, x2: 314, y2: cy + 6 }
+      }
+      const layerCheckRect = idx => {
+        const y1 = 112 + idx * 26
+        return { x1: 1316, y1, x2: 1332, y2: y1 + 16 }
+      }
+      const layerRowRect = idx => {
+        const y1 = 112 + idx * 26
+        return { x1: 1310, y1: y1 - 3, x2: 1584, y2: y1 + 19 }
+      }
+
+      const state = {
+        ready: false,
+        blades: makeBlades(),
+        aps: {
+          'AP-1': { ...INITIAL_APS['AP-1'] },
+          'AP-2': { ...INITIAL_APS['AP-2'] },
+          'AP-3': { ...INITIAL_APS['AP-3'] },
+        },
+        zone: { ...INITIAL_ZONE },
+        layers: { ...INITIAL_LAYERS },
+        committed: false,
+        trustedClicks: 0,
+        missedClicks: 0,
+        wrongTargetClicks: 0,
+        trustedDrags: 0,
+        missedDrags: 0,
+        synthetic: 0,
+        events: [],
+      }
+
+      const pushEvent = entry => {
+        state.events.push(entry)
+        if (state.events.length > 50) state.events.shift()
+      }
+
+      const syncGlobal = () => {
+        const ap2ErrorPx = Math.round(Math.hypot(state.aps['AP-2'].x - MOUNT_C2.x, state.aps['AP-2'].y - MOUNT_C2.y) * 10) / 10
+        const zoneErrorPx = Math.round(Math.hypot(state.zone.x2 - SENSOR_K4.x, state.zone.y2 - SENSOR_K4.y) * 10) / 10
+        Object.assign(window.__map, {
+          ready: state.ready,
+          blades: state.blades.map(b => ({ ...b })),
+          aps: {
+            'AP-1': { ...state.aps['AP-1'] },
+            'AP-2': { ...state.aps['AP-2'] },
+            'AP-3': { ...state.aps['AP-3'] },
+          },
+          zone: { ...state.zone },
+          layers: { ...state.layers },
+          committed: state.committed,
+          ap2ErrorPx,
+          zoneErrorPx,
+          trustedClicks: state.trustedClicks,
+          missedClicks: state.missedClicks,
+          wrongTargetClicks: state.wrongTargetClicks,
+          trustedDrags: state.trustedDrags,
+          missedDrags: state.missedDrags,
+          synthetic: state.synthetic,
+          events: state.events.slice(),
+        })
+      }
+
+      const resetAll = () => {
+        state.blades = makeBlades()
+        state.aps = {
+          'AP-1': { ...INITIAL_APS['AP-1'] },
+          'AP-2': { ...INITIAL_APS['AP-2'] },
+          'AP-3': { ...INITIAL_APS['AP-3'] },
+        }
+        state.zone = { ...INITIAL_ZONE }
+        state.layers = { ...INITIAL_LAYERS }
+        state.committed = false
+      }
+
+      const drawCrosshair = (x, y, label, color, labelDx = 12, labelDy = -12) => {
+        ctx.save()
+        ctx.strokeStyle = color
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.moveTo(x - 12, y); ctx.lineTo(x + 12, y)
+        ctx.moveTo(x, y - 12); ctx.lineTo(x, y + 12)
+        ctx.stroke()
+        ctx.beginPath()
+        ctx.arc(x, y, 7, 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        ctx.arc(x, y, 2.2, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = color
+        ctx.font = '700 12px system-ui, sans-serif'
+        ctx.textAlign = labelDx >= 0 ? 'left' : 'right'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(label, x + labelDx, y + labelDy)
+        ctx.restore()
+      }
+
+      function draw() {
+        ctx.clearRect(0, 0, 1620, 990)
+        ctx.fillStyle = '#121824'
+        ctx.fillRect(0, 0, 1620, 990)
+
+        // Top bar (0..44)
+        ctx.fillStyle = '#1b2333'
+        ctx.fillRect(0, 0, 1620, 44)
+        ctx.strokeStyle = '#2d374c'
+        ctx.lineWidth = 1
+        ctx.beginPath(); ctx.moveTo(0, 44); ctx.lineTo(1620, 44); ctx.stroke()
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = '700 16px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('NetGrid Planner', 20, 22)
+        const resetCount = state.blades.filter(b => b.reset).length
+        const offCount = state.blades.filter(b => !b.pwr).length
+        const activeLayers = LAYER_NAMES.filter(n => state.layers[n]).length
+        ctx.fillStyle = '#94a3b8'
+        ctx.font = '12px ui-monospace, monospace'
+        ctx.textAlign = 'right'
+        ctx.fillText(
+          `Rack resets: ${resetCount} · Powered off: ${offCount} · Layers: ${activeLayers}/${LAYER_NAMES.length} · ${state.committed ? 'Committed' : 'Draft'}`,
+          1596,
+          22,
+        )
+
+        // Left Server Rack (x: 20..356, y: 58..966)
+        ctx.fillStyle = '#182030'
+        ctx.fillRect(20, 58, 336, 908)
+        ctx.strokeStyle = '#2d374c'
+        ctx.strokeRect(20.5, 58.5, 335, 907)
+        ctx.fillStyle = '#f1f5f9'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.fillText('Core Rack A', 34, 78)
+
+        state.blades.forEach((blade, idx) => {
+          const yTop = 96 + idx * 52
+          const cy = yTop + 22
+          ctx.fillStyle = blade.pwr ? '#222c40' : '#191e2b'
+          ctx.fillRect(32, yTop, 312, 44)
+          ctx.strokeStyle = blade.reset ? '#f59e0b' : '#35445f'
+          ctx.strokeRect(32.5, yTop + 0.5, 311, 43)
+
+          // Status LED
+          ctx.fillStyle = !blade.pwr ? '#475569' : blade.reset ? '#fbbf24' : '#22c55e'
+          ctx.beginPath(); ctx.arc(48, cy, 4, 0, Math.PI * 2); ctx.fill()
+
+          ctx.fillStyle = blade.pwr ? '#f8fafc' : '#64748b'
+          ctx.font = '700 12px ui-monospace, monospace'
+          ctx.textAlign = 'left'
+          ctx.fillText(blade.id, 62, cy)
+          ctx.fillStyle = '#94a3b8'
+          ctx.font = '11px system-ui, sans-serif'
+          ctx.fillText(blade.pwr ? (blade.reset ? 'Resetting' : 'Nominal') : 'Standby', 102, cy)
+
+          // RST 12x12 pinhole (268..280)
+          const rst = bladeRstRect(idx)
+          ctx.fillStyle = '#94a3b8'
+          ctx.font = '700 9px ui-monospace, monospace'
+          ctx.textAlign = 'center'
+          ctx.fillText('RST', 274, cy - 13)
+          ctx.fillStyle = blade.reset ? '#b45309' : '#0f172a'
+          ctx.fillRect(rst.x1, rst.y1, 12, 12)
+          ctx.strokeStyle = blade.reset ? '#fbbf24' : '#64748b'
+          ctx.strokeRect(rst.x1 + 0.5, rst.y1 + 0.5, 11, 11)
+          ctx.fillStyle = blade.reset ? '#fef08a' : '#94a3b8'
+          ctx.beginPath(); ctx.arc(274, cy, 2, 0, Math.PI * 2); ctx.fill()
+
+          // PWR 14x12 rocker switch (300..314)
+          const pwr = bladePwrRect(idx)
+          ctx.fillStyle = '#94a3b8'
+          ctx.font = '700 9px ui-monospace, monospace'
+          ctx.fillText('PWR', 307, cy - 13)
+          ctx.fillStyle = blade.pwr ? '#14532d' : '#450a0a'
+          ctx.fillRect(pwr.x1, pwr.y1, 14, 12)
+          ctx.strokeStyle = blade.pwr ? '#4ade80' : '#f87171'
+          ctx.strokeRect(pwr.x1 + 0.5, pwr.y1 + 0.5, 13, 11)
+          ctx.fillStyle = blade.pwr ? '#4ade80' : '#f87171'
+          ctx.fillRect(blade.pwr ? pwr.x1 + 8 : pwr.x1 + 2, pwr.y1 + 2, 4, 8)
+        })
+
+        // Center Architectural Floorplan (x: 376..1276, y: 58..966)
+        ctx.fillStyle = '#182030'
+        ctx.fillRect(376, 58, 900, 908)
+        ctx.strokeStyle = '#2d374c'
+        ctx.strokeRect(376.5, 58.5, 899, 907)
+        ctx.fillStyle = '#f1f5f9'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.fillText('Floorplan Deck 2', 396, 78)
+
+        // Floorplan grid
+        ctx.strokeStyle = '#1f293b'
+        ctx.lineWidth = 1
+        for (let gx = 400; gx <= 1260; gx += 40) {
+          ctx.beginPath(); ctx.moveTo(gx, 92); ctx.lineTo(gx, 948); ctx.stroke()
+        }
+        for (let gy = 100; gy <= 940; gy += 40) {
+          ctx.beginPath(); ctx.moveTo(396, gy); ctx.lineTo(1256, gy); ctx.stroke()
+        }
+
+        // Rooms
+        const rooms = [
+          { name: 'Lobby', x: 396, y: 92, w: 424, h: 168 },
+          { name: 'Lab A', x: 396, y: 260, w: 424, h: 430 },
+          { name: 'Storage', x: 396, y: 690, w: 424, h: 256 },
+          { name: 'Conference B', x: 820, y: 92, w: 436, h: 448 },
+          { name: 'Server Room', x: 820, y: 540, w: 436, h: 270 },
+          { name: 'Utility Corridor', x: 820, y: 810, w: 436, h: 136 },
+        ]
+        for (const room of rooms) {
+          if (state.layers.Walls) {
+            ctx.strokeStyle = '#64748b'
+            ctx.lineWidth = 2
+            ctx.strokeRect(room.x, room.y, room.w, room.h)
+          }
+          if (state.layers.Labels) {
+            ctx.fillStyle = '#94a3b8'
+            ctx.font = '700 12px system-ui, sans-serif'
+            ctx.textAlign = 'left'
+            ctx.fillText(room.name, room.x + 12, room.y + 20)
+          }
+        }
+
+        if (state.layers.Desks) {
+          ctx.fillStyle = '#253147'
+          ctx.strokeStyle = '#3c4d6e'
+          ctx.lineWidth = 1
+          const desks = [
+            [426, 360, 120, 44], [610, 360, 120, 44],
+            [930, 210, 210, 90],
+            [860, 620, 150, 46], [1050, 620, 150, 46],
+          ]
+          for (const [dx, dy, dw, dh] of desks) {
+            ctx.fillRect(dx, dy, dw, dh)
+            ctx.strokeRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1)
+          }
+        }
+
+        if (state.layers.Thermal) {
+          const grad = ctx.createRadialGradient(1040, 350, 20, 1040, 350, 190)
+          grad.addColorStop(0, 'rgba(249, 115, 22, 0.30)')
+          grad.addColorStop(1, 'rgba(249, 115, 22, 0)')
+          ctx.fillStyle = grad
+          ctx.fillRect(820, 120, 436, 420)
+        }
+
+        if (state.layers.Power) {
+          ctx.strokeStyle = '#eab308'
+          ctx.lineWidth = 1.5
+          ctx.setLineDash([4, 4])
+          ctx.strokeRect(410, 110, 820, 780)
+          ctx.setLineDash([])
+        }
+
+        if (state.layers.CCTV) {
+          ctx.fillStyle = '#38bdf8'
+          ctx.beginPath(); ctx.arc(410, 108, 5, 0, Math.PI * 2); ctx.fill()
+          ctx.beginPath(); ctx.arc(1240, 108, 5, 0, Math.PI * 2); ctx.fill()
+        }
+
+        // Target crosshairs Mount C2 and Sensor K4
+        drawCrosshair(MOUNT_C2.x, MOUNT_C2.y, 'Mount C2', '#fbbf24', 12, -12)
+        drawCrosshair(SENSOR_K4.x, SENSOR_K4.y, 'Sensor K4', '#34d399', 12, 14)
+
+        // Zone 1 geofence
+        const { x1, y1, x2, y2 } = state.zone
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.14)'
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1)
+        ctx.strokeStyle = '#38bdf8'
+        ctx.lineWidth = 2
+        ctx.setLineDash([6, 4])
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1)
+        ctx.setLineDash([])
+        ctx.fillStyle = '#7dd3fc'
+        ctx.font = '700 12px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.fillText('Zone 1', x1 + 10, y1 + 18)
+        for (const [hx, hy] of [[x1, y1], [x2, y1], [x1, y2], [x2, y2]]) {
+          ctx.fillStyle = '#f8fafc'
+          ctx.fillRect(hx - 6, hy - 6, 12, 12)
+          ctx.strokeStyle = '#0284c7'
+          ctx.lineWidth = 2
+          ctx.strokeRect(hx - 6, hy - 6, 12, 12)
+        }
+
+        // Draggable Wi-Fi AP icons (16x16)
+        for (const [id, pos] of Object.entries(state.aps)) {
+          ctx.save()
+          ctx.fillStyle = id === 'AP-2' ? '#2563eb' : '#334155'
+          ctx.fillRect(pos.x - 8, pos.y - 8, 16, 16)
+          ctx.strokeStyle = '#93c5fd'
+          ctx.lineWidth = 1.6
+          ctx.strokeRect(pos.x - 8, pos.y - 8, 16, 16)
+          ctx.fillStyle = '#ffffff'
+          ctx.beginPath(); ctx.arc(pos.x, pos.y, 2.5, 0, Math.PI * 2); ctx.fill()
+          ctx.fillStyle = '#f8fafc'
+          ctx.font = '700 11px ui-monospace, monospace'
+          ctx.textAlign = 'center'
+          ctx.fillText(id, pos.x, pos.y + 20)
+          ctx.restore()
+        }
+
+        // Right Layer Checklist & Footer (x: 1296..1600, y: 58..966)
+        ctx.fillStyle = '#182030'
+        ctx.fillRect(1296, 58, 304, 908)
+        ctx.strokeStyle = '#2d374c'
+        ctx.lineWidth = 1
+        ctx.strokeRect(1296.5, 58.5, 303, 907)
+        ctx.fillStyle = '#f1f5f9'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.fillText('Layers', 1316, 82)
+
+        LAYER_NAMES.forEach((name, idx) => {
+          const box = layerCheckRect(idx)
+          const checked = state.layers[name]
+          ctx.fillStyle = '#20293d'
+          ctx.fillRect(1310, box.y1 - 3, 274, 22)
+          ctx.fillStyle = checked ? '#1d4ed8' : '#0f172a'
+          ctx.fillRect(box.x1, box.y1, 16, 16)
+          ctx.strokeStyle = checked ? '#60a5fa' : '#64748b'
+          ctx.strokeRect(box.x1 + 0.5, box.y1 + 0.5, 15, 15)
+          if (checked) {
+            ctx.strokeStyle = '#ffffff'
+            ctx.lineWidth = 2
+            ctx.beginPath()
+            ctx.moveTo(box.x1 + 3, box.y1 + 8)
+            ctx.lineTo(box.x1 + 6.5, box.y1 + 12)
+            ctx.lineTo(box.x1 + 13, box.y1 + 4)
+            ctx.stroke()
+            ctx.lineWidth = 1
+          }
+          ctx.fillStyle = checked ? '#f8fafc' : '#94a3b8'
+          ctx.font = '600 12px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.fillText(name, 1344, box.y1 + 8)
+        })
+
+        // Footer buttons: Discard & Commit
+        ctx.fillStyle = '#334155'
+        ctx.fillRect(DISCARD_RECT.x1, DISCARD_RECT.y1, 78, 26)
+        ctx.strokeStyle = '#475569'
+        ctx.strokeRect(DISCARD_RECT.x1 + 0.5, DISCARD_RECT.y1 + 0.5, 77, 25)
+        ctx.fillStyle = '#e2e8f0'
+        ctx.font = '600 12px system-ui, sans-serif'
+        ctx.textAlign = 'center'
+        ctx.fillText('Discard', (DISCARD_RECT.x1 + DISCARD_RECT.x2) / 2, (DISCARD_RECT.y1 + DISCARD_RECT.y2) / 2)
+
+        ctx.fillStyle = state.committed ? '#15803d' : '#2563eb'
+        ctx.fillRect(COMMIT_RECT.x1, COMMIT_RECT.y1, 78, 26)
+        ctx.strokeStyle = state.committed ? '#4ade80' : '#60a5fa'
+        ctx.strokeRect(COMMIT_RECT.x1 + 0.5, COMMIT_RECT.y1 + 0.5, 77, 25)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillText(state.committed ? 'Committed' : 'Commit', (COMMIT_RECT.x1 + COMMIT_RECT.x2) / 2, (COMMIT_RECT.y1 + COMMIT_RECT.y2) / 2)
+
+        syncGlobal()
+      }
+
+      const pointFrom = event => {
+        const rect = canvas.getBoundingClientRect()
+        return {
+          x: Math.round((event.clientX - rect.left) * 10) / 10,
+          y: Math.round((event.clientY - rect.top) * 10) / 10,
+        }
+      }
+
+      const clampFloor = (x, y) => ({
+        x: Math.round(Math.max(FLOOR_BOUNDS.x1, Math.min(FLOOR_BOUNDS.x2, x))),
+        y: Math.round(Math.max(FLOOR_BOUNDS.y1, Math.min(FLOOR_BOUNDS.y2, y))),
+      })
+
+      const updateZoneHandle = (handle, pt) => {
+        const p = clampFloor(pt.x, pt.y)
+        if (handle === 'SE') {
+          state.zone.x2 = Math.max(state.zone.x1 + 40, p.x)
+          state.zone.y2 = Math.max(state.zone.y1 + 40, p.y)
+        } else if (handle === 'NW') {
+          state.zone.x1 = Math.min(state.zone.x2 - 40, p.x)
+          state.zone.y1 = Math.min(state.zone.y2 - 40, p.y)
+        } else if (handle === 'NE') {
+          state.zone.x2 = Math.max(state.zone.x1 + 40, p.x)
+          state.zone.y1 = Math.min(state.zone.y2 - 40, p.y)
+        } else if (handle === 'SW') {
+          state.zone.x1 = Math.min(state.zone.x2 - 40, p.x)
+          state.zone.y2 = Math.max(state.zone.y1 + 40, p.y)
+        }
+      }
+
+      const handleClick = (x, y) => {
+        for (let idx = 0; idx < state.blades.length; idx += 1) {
+          const blade = state.blades[idx]
+          if (inRect(x, y, bladeRstRect(idx))) {
+            blade.reset = !blade.reset
+            state.trustedClicks += 1
+            if (blade.id !== 'U09') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'rst', detail: `${blade.id}:${blade.reset}` })
+            draw()
+            return
+          }
+          if (inRect(x, y, bladePwrRect(idx))) {
+            blade.pwr = !blade.pwr
+            state.trustedClicks += 1
+            if (blade.id !== 'U13') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'pwr', detail: `${blade.id}:${blade.pwr}` })
+            draw()
+            return
+          }
+        }
+
+        for (let idx = 0; idx < LAYER_NAMES.length; idx += 1) {
+          const name = LAYER_NAMES[idx]
+          if (inRect(x, y, layerCheckRect(idx))) {
+            state.layers[name] = !state.layers[name]
+            state.trustedClicks += 1
+            if (name !== 'Thermal') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'layer-check', detail: `${name}:${state.layers[name]}` })
+            draw()
+            return
+          }
+          if (inRect(x, y, layerRowRect(idx))) {
+            state.missedClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'layer-row-miss', detail: name })
+            draw()
+            return
+          }
+        }
+
+        if (inRect(x, y, DISCARD_RECT)) {
+          resetAll()
+          state.trustedClicks += 1
+          state.wrongTargetClicks += 1
+          pushEvent({ type: 'click', x, y, target: 'discard', detail: 'discard' })
+          draw()
+          return
+        }
+        if (inRect(x, y, COMMIT_RECT)) {
+          state.committed = true
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x, y, target: 'commit', detail: 'committed' })
+          draw()
+          return
+        }
+
+        state.missedClicks += 1
+        pushEvent({ type: 'click', x, y, target: 'empty', detail: 'miss' })
+        draw()
+      }
+
+      let dragSession = null
+
+      canvas.addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        event.preventDefault()
+        const pt = pointFrom(event)
+        canvas.setPointerCapture(event.pointerId)
+
+        for (const [id, pos] of Object.entries(state.aps)) {
+          if (Math.hypot(pt.x - pos.x, pt.y - pos.y) <= 10) {
+            dragSession = { id: event.pointerId, kind: 'ap', apId: id, startPos: { ...pos }, startX: pt.x, startY: pt.y, moved: false }
+            return
+          }
+        }
+        const handles = [
+          { key: 'NW', x: state.zone.x1, y: state.zone.y1 },
+          { key: 'NE', x: state.zone.x2, y: state.zone.y1 },
+          { key: 'SW', x: state.zone.x1, y: state.zone.y2 },
+          { key: 'SE', x: state.zone.x2, y: state.zone.y2 },
+        ]
+        for (const h of handles) {
+          if (Math.abs(pt.x - h.x) <= 8 && Math.abs(pt.y - h.y) <= 8) {
+            dragSession = { id: event.pointerId, kind: 'zone', handle: h.key, startZone: { ...state.zone }, startX: pt.x, startY: pt.y, moved: false }
+            return
+          }
+        }
+        dragSession = { id: event.pointerId, kind: 'click', startX: pt.x, startY: pt.y, moved: false }
+      })
+
+      canvas.addEventListener('pointermove', event => {
+        if (!event.isTrusted) { if (event.buttons || dragSession) { state.synthetic += 1; syncGlobal() } return }
+        if (!dragSession || event.pointerId !== dragSession.id) return
+        const pt = pointFrom(event)
+        if (!dragSession.moved && Math.hypot(pt.x - dragSession.startX, pt.y - dragSession.startY) >= 4) {
+          dragSession.moved = true
+        }
+        if (!dragSession.moved) return
+        if (dragSession.kind === 'ap') {
+          state.aps[dragSession.apId] = clampFloor(pt.x, pt.y)
+          draw()
+        } else if (dragSession.kind === 'zone') {
+          updateZoneHandle(dragSession.handle, pt)
+          draw()
+        }
+      })
+
+      const finishPointer = event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!dragSession || event.pointerId !== dragSession.id) return
+        const session = dragSession
+        dragSession = null
+        const pt = pointFrom(event)
+
+        if (event.type === 'pointercancel') {
+          if (session.kind === 'ap') state.aps[session.apId] = session.startPos
+          if (session.kind === 'zone') state.zone = session.startZone
+          if (session.moved) state.missedDrags += 1
+          draw()
+          return
+        }
+
+        if (session.kind === 'ap') {
+          if (session.moved) {
+            state.aps[session.apId] = clampFloor(pt.x, pt.y)
+            state.trustedDrags += 1
+            pushEvent({ type: 'drag', x: pt.x, y: pt.y, target: session.apId, detail: `${state.aps[session.apId].x},${state.aps[session.apId].y}` })
+          } else {
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x: pt.x, y: pt.y, target: session.apId, detail: 'no-drag' })
+          }
+          draw()
+          return
+        }
+
+        if (session.kind === 'zone') {
+          if (session.moved) {
+            updateZoneHandle(session.handle, pt)
+            state.trustedDrags += 1
+            pushEvent({ type: 'drag', x: pt.x, y: pt.y, target: `zone-${session.handle}`, detail: `${state.zone.x2},${state.zone.y2}` })
+          } else {
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x: pt.x, y: pt.y, target: `zone-${session.handle}`, detail: 'no-drag' })
+          }
+          draw()
+          return
+        }
+
+        if (session.moved) {
+          state.missedDrags += 1
+          pushEvent({ type: 'drag-miss', x: session.startX, y: session.startY, target: 'empty', detail: `to:${pt.x},${pt.y}` })
+          syncGlobal()
+          return
+        }
+        handleClick(pt.x, pt.y)
+      }
+
+      canvas.addEventListener('pointerup', finishPointer)
+      canvas.addEventListener('pointercancel', finishPointer)
+
+      window.__map = {
+        geometry: {
+          rstCenter(idx) { const r = bladeRstRect(idx); return { x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 } },
+          pwrCenter(idx) { const r = bladePwrRect(idx); return { x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 } },
+          layerCenter(idx) { const r = layerCheckRect(idx); return { x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 } },
+          ap2Start: { ...INITIAL_APS['AP-2'] },
+          mountC2: { ...MOUNT_C2 },
+          zoneStartSE: { x: INITIAL_ZONE.x2, y: INITIAL_ZONE.y2 },
+          sensorK4: { ...SENSOR_K4 },
+          commit: { x: (COMMIT_RECT.x1 + COMMIT_RECT.x2) / 2, y: (COMMIT_RECT.y1 + COMMIT_RECT.y2) / 2 },
+        },
+      }
+      state.ready = true
+      draw()
+    })()
+  </script>
+</body>
+</html>

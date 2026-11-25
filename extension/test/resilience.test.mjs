@@ -13,8 +13,11 @@ import {
   parsePressKeyArgs,
   parseWaitForArgs,
   resolveLabelSignature,
+  scrollPage,
   staleScrollInfo,
   viewportCapturePlan,
+  waitForConditionsPage,
+  waitForTabConditions,
 } from '../sidepanel/browser.js'
 
 /* ---------------------------------------------------------------- */
@@ -76,6 +79,8 @@ test('staleScrollInfo flags scroll drift above 40px only', () => {
   assert.equal(staleScrollInfo(undefined, { y: 10 }), undefined)
   assert.equal(staleScrollInfo({ y: 10 }, undefined), undefined)
   assert.deepEqual(staleScrollInfo({ y: 0 }, { y: 41 }, 40), { fromY: 0, toY: 41, dy: 41 })
+  assert.equal(staleScrollInfo({ y: 0, container: 'document' }, { y: 400, container: 'div.feed' }), undefined, 'mismatched scroll containers do not flag document drift')
+  assert.deepEqual(staleScrollInfo({ y: 0, container: 'div.feed' }, { y: 120, container: 'div.feed' }), { fromY: 0, toY: 120, dy: 120 })
 })
 
 /* ---------------------------------------------------------------- */
@@ -511,4 +516,155 @@ test('parseWaitForArgs expands only omitted timeouts and rejects explicit timeou
     () => parseWaitForArgs({ ms: 20_000, timeout_ms: 19_999 }),
     error => error.code === 'BAD_WAIT',
   )
+})
+
+/* ---------------------------------------------------------------- */
+/* scrollPage: default overflow:visible & atCssX/atCssY targeting    */
+/* ---------------------------------------------------------------- */
+
+function setupScrollDom(t, { docOverflowY = 'visible', docScrollHeight = 2000, docScrollTop = 0, bodyOverflowY = 'visible' } = {}) {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  const makeEl = (tag, opts = {}) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag,
+      id: opts.id ?? '',
+      className: opts.className ?? '',
+      clientHeight: opts.clientHeight ?? 600,
+      scrollHeight: opts.scrollHeight ?? 600,
+      clientWidth: opts.clientWidth ?? 1000,
+      scrollWidth: opts.scrollWidth ?? 1000,
+      scrollTop: opts.scrollTop ?? 0,
+      scrollLeft: opts.scrollLeft ?? 0,
+      overflowY: opts.overflowY ?? 'visible',
+      overflowX: opts.overflowX ?? 'visible',
+      rect: opts.rect ?? { left: 0, top: 0, right: 1000, bottom: 600 },
+      parentElement: null,
+      getAttribute: () => opts.role ?? null,
+      getBoundingClientRect: () => ({ ...el.rect }),
+      scrollTo({ top, left }) {
+        if (typeof top === 'number') el.scrollTop = Math.max(0, Math.min(Math.max(0, el.scrollHeight - el.clientHeight), top))
+        if (typeof left === 'number') el.scrollLeft = Math.max(0, Math.min(Math.max(0, el.scrollWidth - el.clientWidth), left))
+      },
+    }
+    return el
+  }
+  const html = makeEl('HTML', { clientHeight: 600, scrollHeight: docScrollHeight, scrollTop: docScrollTop, overflowY: docOverflowY })
+  const body = makeEl('BODY', { overflowY: bodyOverflowY })
+  body.parentElement = html
+  const leftPane = makeEl('DIV', { id: 'left', overflowY: 'auto', clientHeight: 400, scrollHeight: 1600, rect: { left: 0, top: 100, right: 300, bottom: 500 } })
+  const rightPane = makeEl('DIV', { id: 'right', overflowY: 'auto', clientHeight: 400, scrollHeight: 2400, rect: { left: 320, top: 100, right: 980, bottom: 500 } })
+  leftPane.parentElement = body
+  rightPane.parentElement = body
+  const leafLeft = makeEl('SPAN', { rect: { left: 20, top: 150, right: 200, bottom: 200 } })
+  leafLeft.parentElement = leftPane
+  const leafRight = makeEl('SPAN', { rect: { left: 400, top: 150, right: 800, bottom: 200 } })
+  leafRight.parentElement = rightPane
+
+  globalThis.window = { innerWidth: 1000, innerHeight: 600 }
+  globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
+  globalThis.getComputedStyle = el => ({ overflowY: el.overflowY ?? 'visible', overflowX: el.overflowX ?? 'visible' })
+  globalThis.document = {
+    scrollingElement: html,
+    documentElement: html,
+    body,
+    elementFromPoint: (x, y) => {
+      if (x < 300 && y >= 100) return leafLeft
+      if (x >= 320 && y >= 100) return leafRight
+      return body
+    },
+  }
+  return { html, body, leftPane, rightPane }
+}
+
+test('scrollPage scrolls default overflow:visible document and targets nested container under atCssX/atCssY', async t => {
+  const visibleDoc = setupScrollDom(t, { docOverflowY: 'visible', docScrollHeight: 2000 })
+  const resDoc = await scrollPage('down', 0.5, 250)
+  assert.equal(resDoc.container, 'document')
+  assert.equal(resDoc.moved.dy, 250)
+  assert.equal(visibleDoc.html.scrollTop, 250)
+
+  // Pointing inside leftPane scrolls leftPane even though rightPane is larger and doc can scroll.
+  const targeted = setupScrollDom(t, { docOverflowY: 'visible', docScrollHeight: 2000 })
+  const resLeft = await scrollPage('down', 0.5, 180, 50, 160)
+  assert.equal(resLeft.container, 'div#left')
+  assert.equal(resLeft.moved.dy, 180)
+  assert.equal(targeted.leftPane.scrollTop, 180)
+  assert.equal(targeted.html.scrollTop, 0)
+
+  // overflowY:hidden on body blocks doc scrolling and falls back to largest scrollable pane.
+  const lockedDoc = setupScrollDom(t, { docOverflowY: 'visible', bodyOverflowY: 'hidden', docScrollHeight: 2000 })
+  const resFallback = await scrollPage('down', 0.5, 200)
+  assert.equal(resFallback.container, 'div#right')
+  assert.equal(lockedDoc.rightPane.scrollTop, 200)
+  assert.equal(lockedDoc.html.scrollTop, 0)
+})
+
+/* ---------------------------------------------------------------- */
+/* waitForConditionsPage & waitForTabConditions                      */
+/* ---------------------------------------------------------------- */
+
+test('waitForConditionsPage matches bare domains on origin+pathname while query/hash substrings check full href', async t => {
+  const prev = { location: globalThis.location, document: globalThis.document }
+  t.after(() => {
+    globalThis.location = prev.location
+    globalThis.document = prev.document
+  })
+  globalThis.document = { body: { innerText: 'Ready' }, documentElement: {} }
+
+  // Google search containing target domain in query param must NOT match bare-domain wait.
+  globalThis.location = { href: 'https://www.google.com/search?q=example.com' }
+  assert.equal((await waitForConditionsPage({ text: null, url: 'example.com', idle: false }, 0)).found, false)
+
+  // Direct landing on the domain/path matches even with extra query params, and query waits still work.
+  globalThis.location = { href: 'https://example.com/dashboard?tab=2#section' }
+  assert.equal((await waitForConditionsPage({ text: null, url: 'example.com', idle: false }, 0)).found, true)
+  assert.equal((await waitForConditionsPage({ text: null, url: '/dashboard', idle: false }, 0)).found, true)
+  assert.equal((await waitForConditionsPage({ text: null, url: '?tab=2', idle: false }, 0)).found, true)
+  assert.equal((await waitForConditionsPage({ text: null, url: '#section', idle: false }, 0)).found, true)
+})
+
+test('waitForTabConditions recovers across multiple redirect hops within timeout', async t => {
+  const prev = globalThis.chrome
+  t.after(() => { globalThis.chrome = prev })
+  const urls = ['https://start.test/', 'https://hop1.test/', 'https://hop2.test/', 'https://final.test/done']
+  let step = 0
+  const evt = () => ({ addListener() {}, removeListener() {} })
+  globalThis.chrome = {
+    windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: {
+      onUpdated: evt(),
+      onRemoved: evt(),
+      get: async id => ({ id, windowId: 1, url: urls[Math.min(step, urls.length - 1)], status: 'complete' }),
+    },
+    scripting: {
+      executeScript: async () => {
+        if (step < urls.length - 1) {
+          step += 1
+          const err = new Error('Frame was removed.')
+          err.code = 'SCRIPT_FAILED'
+          throw err
+        }
+        return [{ result: { found: true, elapsedMs: 10 } }]
+      },
+    },
+  }
+  const res = await waitForTabConditions(
+    { id: 9, windowId: 1, url: urls[0], status: 'complete' },
+    { conditions: { url: 'final.test', ms: 0 }, timeoutMs: 5_000 },
+  )
+  assert.equal(res.found, true)
+  assert.equal(res.timedOut, false)
+  assert.deepEqual(res.navigatedDuringWait, { from: 'https://start.test/', to: 'https://final.test/done' })
 })

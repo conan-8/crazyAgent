@@ -18,6 +18,9 @@ test('screenshot args preserve the viewport default and accept capture options',
     detail: 'high', delayMs: 250, scope: 'region', region: { x: 10, y: 20, width: 300, height: 200 }, space: 'image', viewId: 4, toClipboard: true,
   })
   assert.equal(parseScreenshotArgs({ scope: 'full_page' }).scope, 'full_page')
+  assert.deepEqual(parseScreenshotArgs({ region: { x: 10, y: 20, width: 30, height: 40 } }), {
+    detail: 'normal', delayMs: 0, scope: 'region', region: { x: 10, y: 20, width: 30, height: 40 }, space: 'image', viewId: undefined, toClipboard: false,
+  })
 })
 
 test('screenshot args reject malformed and mismatched fields before capture', () => {
@@ -29,6 +32,7 @@ test('screenshot args reject malformed and mismatched fields before capture', ()
     [{ scope: 'region' }, 'BAD_REGION'],
     [{ scope: 'region', region: { x: 0, y: 0, width: 0, height: 2 } }, 'BAD_REGION'],
     [{ scope: 'region', region: { x: 0, y: 0, width: 2, height: 2, label: 3 } }, 'BAD_REGION'],
+    [{ scope: 'viewport', region: { x: 0, y: 0, width: 2, height: 2 } }, 'BAD_REGION'],
     [{ scope: 'full_page', region: { x: 0, y: 0, width: 2, height: 2 } }, 'BAD_REGION'],
     [{ scope: 'region', region: { x: 0, y: 0, width: 2, height: 2 }, view_id: 0 }, 'BAD_VIEW'],
     [{ to_clipboard: 'yes' }, 'BAD_SCREENSHOT'],

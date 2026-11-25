@@ -157,10 +157,47 @@ export function resolveImageBasis(request, history) {
 }
 
 /**
+ * Whether two captured view bases share the same page context (same document,
+ * URL, viewport, scroll, and non-drifting control layout). Only checks fields
+ * present on both bases so minimal test fixtures keep working. Pure.
+ * @param {Record<string, any>} basis
+ * @param {Record<string, any>} other
+ * @returns {boolean}
+ */
+export function sameCoordinateContext(basis, other) {
+  if (!basis || !other) return false
+  if (basis.url !== undefined && other.url !== undefined && String(basis.url) !== String(other.url)) {
+    return false
+  }
+  if (Number.isFinite(basis?.timeOrigin) && Number.isFinite(other?.timeOrigin)
+    && basis.timeOrigin !== other.timeOrigin) {
+    return false
+  }
+  if (basis?.viewport && other?.viewport) {
+    if (Math.abs((Number(basis.viewport.width) || 0) - (Number(other.viewport.width) || 0)) > 1
+      || Math.abs((Number(basis.viewport.height) || 0) - (Number(other.viewport.height) || 0)) > 1) {
+      return false
+    }
+  }
+  if (basis?.scroll && other?.scroll) {
+    if (Math.abs((Number(basis.scroll.x) || 0) - (Number(other.scroll.x) || 0)) > 2
+      || Math.abs((Number(basis.scroll.y) || 0) - (Number(other.scroll.y) || 0)) > 2) {
+      return false
+    }
+  }
+  if (Array.isArray(basis?.fingerprint?.layout) && Array.isArray(other?.fingerprint?.layout)) {
+    const layout = compareLayoutFingerprints(other.fingerprint.layout, basis.fingerprint.layout)
+    if (layout.layoutChanged || layout.structural) return false
+  }
+  return true
+}
+
+/**
  * Detect coordinates measured on a different captured view. Off-screen under
  * the selected basis but valid under another is stale evidence; materially
- * different mappings that fit two bases are ambiguous. Callers reject both
- * before input. Same-scale bases are ignored because they map identically. Pure.
+ * different mappings where every point also fits a competing same-context basis
+ * are ambiguous. Callers reject both before input. Same-scale bases are ignored
+ * because they map identically. Pure.
  * @param {Array<{x: number, y: number}>} points
  * @param {{viewId: number, imageWidth: number, imageHeight: number, viewport: {width: number, height: number}}} basis
  * @param {Array<Record<string, any>>} history newest first
@@ -179,18 +216,22 @@ export function findCoordinateBasisMismatch(points, basis, history, margin = 2) 
     && mapped.x <= (Number(item?.viewport?.width) || 0) + margin
     && mapped.y <= (Number(item?.viewport?.height) || 0) + margin
   const baseScale = scaleOf(basis)
+  const finitePoints = points.filter(point => Number.isFinite(Number(point?.x)) && Number.isFinite(Number(point?.y)))
   const others = (Array.isArray(history) ? history : [])
     .filter(item => item && Number(item.viewId) !== Number(basis.viewId) && Number(item.imageWidth) > 0)
     .filter(item => Math.abs(scaleOf(item) - baseScale) >= baseScale * 0.01)
+    .filter(item => sameCoordinateContext(basis, item))
+  const fitsAllPoints = new Map(others.map(other => [other, finitePoints.every(point => inside(mapPoint(point, other), other))]))
   for (const [index, point] of points.entries()) {
     if (!Number.isFinite(Number(point?.x)) || !Number.isFinite(Number(point?.y))) continue
     const mapped = mapPoint(point, basis)
     const onScreen = inside(mapped, basis)
     const alternatives = []
+    const fullFitAlternatives = []
     for (const other of others) {
       const mappedOther = mapPoint(point, other)
       if (!inside(mappedOther, other)) continue
-      alternatives.push({
+      const candidate = {
         viewId: Number(other.viewId),
         imageWidth: Number(other.imageWidth),
         imageHeight: Number(other.imageHeight),
@@ -198,7 +239,9 @@ export function findCoordinateBasisMismatch(points, basis, history, margin = 2) 
         cssY: Math.round(mappedOther.y),
         dx: Math.round(mappedOther.x - mapped.x),
         dy: Math.round(mappedOther.y - mapped.y),
-      })
+      }
+      alternatives.push(candidate)
+      if (fitsAllPoints.get(other)) fullFitAlternatives.push(candidate)
     }
     if (alternatives.length === 0) continue
     if (!onScreen) {
@@ -212,9 +255,9 @@ export function findCoordinateBasisMismatch(points, basis, history, margin = 2) 
       })
       continue
     }
-    // Both bases put the point on screen: only report the ones that differ
-    // enough that the click would land on a visibly different target.
-    const differing = alternatives.filter(item => Math.abs(item.dx) >= 8 || Math.abs(item.dy) >= 8)
+    // Both bases put all points on screen: only report the ones that differ
+    // enough that the click/drag would land on a visibly different target.
+    const differing = fullFitAlternatives.filter(item => Math.abs(item.dx) >= 8 || Math.abs(item.dy) >= 8)
     if (differing.length === 0) continue
     result.ambiguous.push({
       index,

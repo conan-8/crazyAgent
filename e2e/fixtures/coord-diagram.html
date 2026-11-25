@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Signal Patchbay — Canvas Controls</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #11161f;
+      color: #e2e8f0;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+    }
+    body {
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    #patchbay {
+      display: block;
+      width: 1020px;
+      height: 650px;
+      touch-action: none;
+      user-select: none;
+      border: 1px solid #2b3446;
+      border-radius: 6px;
+      background: #171d29;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="patchbay" width="1020" height="650"></canvas>
+  <script>
+    (() => {
+      const canvas = document.getElementById('patchbay')
+      const ctx = canvas.getContext('2d')
+
+      const PORT_HIT_RADIUS = 8
+      const PUCK_HIT_RADIUS = 8
+      const CURVE_HIT_RADIUS = 7
+      const TRACK_LEFT = 84
+      const TRACK_RIGHT = 604
+      const TRACK_Y = 548
+      const PAD_LEFT = 742
+      const PAD_TOP = 146
+      const PAD_SIZE = 220
+      const CURVE_START = { x: 774, y: 586 }
+      const CURVE_TARGET = { x: 918, y: 514 }
+
+      const MODULES = [
+        {
+          id: 'Oscillator',
+          x: 42, y: 92, w: 140, h: 104, accent: '#38bdf8',
+          inputs: [],
+          outputs: [
+            { id: 'Oscillator.SIG', name: 'SIG', x: 182, y: 131 },
+            { id: 'Oscillator.MOD', name: 'MOD', x: 182, y: 153 },
+          ],
+        },
+        {
+          id: 'Filter',
+          x: 274, y: 158, w: 144, h: 118, accent: '#a78bfa',
+          inputs: [
+            { id: 'Filter.IN', name: 'IN', x: 274, y: 197 },
+            { id: 'Filter.CV', name: 'CV', x: 274, y: 219 },
+          ],
+          outputs: [
+            { id: 'Filter.OUT', name: 'OUT', x: 418, y: 197 },
+            { id: 'Filter.DRY', name: 'DRY', x: 418, y: 219 },
+          ],
+        },
+        {
+          id: 'Delay',
+          x: 266, y: 316, w: 144, h: 96, accent: '#fb923c',
+          inputs: [
+            { id: 'Delay.IN', name: 'IN', x: 266, y: 358 },
+          ],
+          outputs: [
+            { id: 'Delay.OUT', name: 'OUT', x: 410, y: 358 },
+          ],
+        },
+        {
+          id: 'Output',
+          x: 508, y: 108, w: 144, h: 116, accent: '#4ade80',
+          inputs: [
+            { id: 'Output.L', name: 'L', x: 508, y: 149 },
+            { id: 'Output.R', name: 'R', x: 508, y: 171 },
+          ],
+          outputs: [],
+        },
+      ]
+
+      const TARGET_CONNECTIONS = new Set([
+        'Oscillator.SIG->Filter.IN',
+        'Filter.OUT->Output.L',
+      ])
+
+      const ALL_PORTS = MODULES.flatMap(mod => [
+        ...mod.inputs.map(port => ({ ...port, kind: 'in', module: mod.id, accent: mod.accent })),
+        ...mod.outputs.map(port => ({ ...port, kind: 'out', module: mod.id, accent: mod.accent })),
+      ])
+
+      const state = {
+        ready: false,
+        connections: [], // { from, to }
+        start: 15,
+        end: 85,
+        cutoff: 20,
+        resonance: 80,
+        curveHandle: { ...CURVE_START },
+        trustedDrags: 0,
+        missedDrags: 0,
+        missedPresses: 0,
+        synthetic: 0,
+        events: [],
+      }
+
+      const pushEvent = entry => {
+        state.events.push(entry)
+        if (state.events.length > 50) state.events.shift()
+      }
+
+      const thumbX = val => TRACK_LEFT + (TRACK_RIGHT - TRACK_LEFT) * val / 100
+      const puckPos = (cutoff = state.cutoff, resonance = state.resonance) => ({
+        x: PAD_LEFT + PAD_SIZE * cutoff / 100,
+        y: PAD_TOP + PAD_SIZE - PAD_SIZE * resonance / 100,
+      })
+
+      const formattedConnections = () => state.connections
+        .map(conn => `${conn.from}->${conn.to}`)
+        .sort()
+
+      const syncGlobal = () => {
+        const formatted = formattedConnections()
+        const wrongConnections = formatted.filter(item => !TARGET_CONNECTIONS.has(item)).length
+        const curveErrorPx = Math.round(Math.hypot(state.curveHandle.x - CURVE_TARGET.x, state.curveHandle.y - CURVE_TARGET.y) * 10) / 10
+        Object.assign(window.__patchbay, {
+          ready: state.ready,
+          connections: formatted,
+          start: state.start,
+          end: state.end,
+          cutoff: state.cutoff,
+          resonance: state.resonance,
+          curveHandle: { ...state.curveHandle },
+          curveTarget: { ...CURVE_TARGET },
+          curveErrorPx,
+          trustedDrags: state.trustedDrags,
+          missedDrags: state.missedDrags,
+          missedPresses: state.missedPresses,
+          wrongConnections,
+          synthetic: state.synthetic,
+          events: state.events.slice(),
+        })
+      }
+
+      let activeDrag = null // { kind: 'cable-out'|'cable-in'|'start'|'end'|'puck'|'miss', port?, cursorX, cursorY, ... }
+
+      const drawBezier = (x1, y1, x2, y2, color, dashed = false) => {
+        ctx.save()
+        ctx.strokeStyle = color
+        ctx.lineWidth = 3
+        if (dashed) ctx.setLineDash([6, 4])
+        const dx = Math.max(40, Math.abs(x2 - x1) * 0.5)
+        ctx.beginPath()
+        ctx.moveTo(x1, y1)
+        ctx.bezierCurveTo(x1 + dx, y1, x2 - dx, y2, x2, y2)
+        ctx.stroke()
+        ctx.restore()
+      }
+
+      function draw() {
+        ctx.clearRect(0, 0, 1020, 650)
+        ctx.fillStyle = '#151b26'
+        ctx.fillRect(0, 0, 1020, 650)
+
+        // Header bar (0..42)
+        ctx.fillStyle = '#1d2433'
+        ctx.fillRect(0, 0, 1020, 42)
+        ctx.strokeStyle = '#2d374c'
+        ctx.lineWidth = 1
+        ctx.beginPath(); ctx.moveTo(0, 42); ctx.lineTo(1020, 42); ctx.stroke()
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = '700 15px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('Signal Patchbay & Filter Rack', 18, 21)
+        ctx.fillStyle = '#94a3b8'
+        ctx.font = '12px ui-monospace, monospace'
+        ctx.textAlign = 'right'
+        ctx.fillText(
+          `Cables: ${state.connections.length} · Range: ${state.start}–${state.end} · Cutoff: ${state.cutoff} · Res: ${state.resonance}`,
+          1002,
+          21,
+        )
+
+        // Panel A: Patchbay (18..672, 52..438)
+        ctx.fillStyle = '#1b2230'
+        ctx.fillRect(18, 52, 654, 386)
+        ctx.strokeStyle = '#2e384d'
+        ctx.strokeRect(18.5, 52.5, 653, 385)
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.fillText('Audio Patchbay', 32, 72)
+        ctx.fillStyle = '#64748b'
+        ctx.font = '11px system-ui, sans-serif'
+        ctx.fillText('Drag output ports to input ports to connect cables', 146, 72)
+
+        // Draw modules
+        for (const mod of MODULES) {
+          ctx.fillStyle = '#222b3d'
+          ctx.fillRect(mod.x, mod.y, mod.w, mod.h)
+          ctx.strokeStyle = '#3b4963'
+          ctx.lineWidth = 1.2
+          ctx.strokeRect(mod.x + 0.5, mod.y + 0.5, mod.w - 1, mod.h - 1)
+
+          ctx.fillStyle = '#2b364c'
+          ctx.fillRect(mod.x + 1, mod.y + 1, mod.w - 2, 26)
+          ctx.fillStyle = mod.accent
+          ctx.fillRect(mod.x + 1, mod.y + 1, 4, 26)
+          ctx.fillStyle = '#f8fafc'
+          ctx.font = '700 12px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(mod.id, mod.x + 12, mod.y + 14)
+
+          for (const port of mod.inputs) {
+            ctx.fillStyle = '#0f172a'
+            ctx.beginPath()
+            ctx.arc(port.x, port.y, 7, 0, Math.PI * 2)
+            ctx.fill()
+            ctx.strokeStyle = mod.accent
+            ctx.lineWidth = 2
+            ctx.stroke()
+            ctx.fillStyle = '#cbd5e1'
+            ctx.font = '600 11px ui-monospace, monospace'
+            ctx.textAlign = 'left'
+            ctx.fillText(port.name, port.x + 12, port.y)
+          }
+
+          for (const port of mod.outputs) {
+            ctx.fillStyle = '#0f172a'
+            ctx.beginPath()
+            ctx.arc(port.x, port.y, 7, 0, Math.PI * 2)
+            ctx.fill()
+            ctx.strokeStyle = mod.accent
+            ctx.lineWidth = 2
+            ctx.stroke()
+            ctx.fillStyle = '#cbd5e1'
+            ctx.font = '600 11px ui-monospace, monospace'
+            ctx.textAlign = 'right'
+            ctx.fillText(port.name, port.x - 12, port.y)
+          }
+        }
+
+        // Draw connected cables
+        for (const conn of state.connections) {
+          const from = ALL_PORTS.find(p => p.id === conn.from)
+          const to = ALL_PORTS.find(p => p.id === conn.to)
+          if (from && to) drawBezier(from.x, from.y, to.x, to.y, '#38bdf8', false)
+        }
+        if (activeDrag && activeDrag.kind === 'cable-out') {
+          drawBezier(activeDrag.port.x, activeDrag.port.y, activeDrag.cursorX, activeDrag.cursorY, '#fbbf24', true)
+        }
+
+        // Panel B: Dual-Thumb Range Timeline (18..672, 458..632)
+        ctx.fillStyle = '#1b2230'
+        ctx.fillRect(18, 458, 654, 174)
+        ctx.strokeStyle = '#2e384d'
+        ctx.lineWidth = 1
+        ctx.strokeRect(18.5, 458.5, 653, 173)
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('Loop Range Timeline', 32, 480)
+        ctx.fillStyle = '#93c5fd'
+        ctx.font = '700 13px ui-monospace, monospace'
+        ctx.textAlign = 'right'
+        ctx.fillText(`Range: ${state.start} – ${state.end}`, 654, 480)
+
+        // Track
+        ctx.fillStyle = '#334155'
+        ctx.fillRect(TRACK_LEFT, TRACK_Y - 3, TRACK_RIGHT - TRACK_LEFT, 6)
+        const sx = thumbX(state.start)
+        const ex = thumbX(state.end)
+        ctx.fillStyle = '#38bdf8'
+        ctx.fillRect(sx, TRACK_Y - 3, ex - sx, 6)
+
+        // Ticks every 5 and labeled ticks every 10
+        for (let tick = 0; tick <= 100; tick += 5) {
+          const tx = thumbX(tick)
+          const major = tick % 10 === 0
+          ctx.fillStyle = major ? '#94a3b8' : '#475569'
+          ctx.fillRect(tx - 0.5, TRACK_Y + 14, 1, major ? 10 : 6)
+          if (major) {
+            ctx.fillStyle = '#94a3b8'
+            ctx.font = '11px ui-monospace, monospace'
+            ctx.textAlign = 'center'
+            ctx.fillText(String(tick), tx, TRACK_Y + 34)
+          }
+        }
+
+        // Start & End handles (10x24)
+        const drawHandle = (x, color, badge) => {
+          ctx.fillStyle = color
+          ctx.fillRect(x - 5, TRACK_Y - 12, 10, 24)
+          ctx.strokeStyle = '#f8fafc'
+          ctx.lineWidth = 1.5
+          ctx.strokeRect(x - 4.5, TRACK_Y - 11.5, 9, 23)
+          ctx.fillStyle = '#0f172a'
+          ctx.font = '800 9px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(badge, x, TRACK_Y)
+        }
+        drawHandle(sx, '#38bdf8', 'S')
+        drawHandle(ex, '#fb923c', 'E')
+
+        // Panel C: 2D XY Filter Pad (694..1002, 52..632)
+        ctx.fillStyle = '#1b2230'
+        ctx.fillRect(694, 52, 308, 580)
+        ctx.strokeStyle = '#2e384d'
+        ctx.lineWidth = 1
+        ctx.strokeRect(694.5, 52.5, 307, 579)
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '700 13px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('2D XY Filter Pad', 710, 74)
+        ctx.fillStyle = '#64748b'
+        ctx.font = '11px system-ui, sans-serif'
+        ctx.fillText('Drag the puck to set Cutoff & Resonance', 710, 96)
+
+        // Pad background (742..962, 146..366)
+        ctx.fillStyle = '#0f172a'
+        ctx.fillRect(PAD_LEFT, PAD_TOP, PAD_SIZE, PAD_SIZE)
+        ctx.strokeStyle = '#475569'
+        ctx.strokeRect(PAD_LEFT + 0.5, PAD_TOP + 0.5, PAD_SIZE - 1, PAD_SIZE - 1)
+
+        // Gridlines & axis numbers every 20
+        for (let val = 0; val <= 100; val += 20) {
+          const gx = PAD_LEFT + PAD_SIZE * val / 100
+          const gy = PAD_TOP + PAD_SIZE - PAD_SIZE * val / 100
+          ctx.strokeStyle = val === 0 || val === 100 ? '#475569' : '#1e293b'
+          ctx.beginPath(); ctx.moveTo(gx, PAD_TOP); ctx.lineTo(gx, PAD_TOP + PAD_SIZE); ctx.stroke()
+          ctx.beginPath(); ctx.moveTo(PAD_LEFT, gy); ctx.lineTo(PAD_LEFT + PAD_SIZE, gy); ctx.stroke()
+
+          ctx.fillStyle = '#94a3b8'
+          ctx.font = '10px ui-monospace, monospace'
+          ctx.textAlign = 'center'
+          ctx.fillText(String(val), gx, PAD_TOP + PAD_SIZE + 14)
+          ctx.textAlign = 'right'
+          ctx.fillText(String(val), PAD_LEFT - 8, gy)
+        }
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '600 11px system-ui, sans-serif'
+        ctx.textAlign = 'center'
+        ctx.fillText('Cutoff →', PAD_LEFT + PAD_SIZE / 2, PAD_TOP + PAD_SIZE + 34)
+        ctx.save()
+        ctx.translate(PAD_LEFT - 32, PAD_TOP + PAD_SIZE / 2)
+        ctx.rotate(-Math.PI / 2)
+        ctx.fillText('Resonance →', 0, 0)
+        ctx.restore()
+
+        // Puck (12px diameter)
+        const puck = puckPos()
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)'
+        ctx.beginPath(); ctx.moveTo(puck.x, PAD_TOP); ctx.lineTo(puck.x, PAD_TOP + PAD_SIZE); ctx.stroke()
+        ctx.beginPath(); ctx.moveTo(PAD_LEFT, puck.y); ctx.lineTo(PAD_LEFT + PAD_SIZE, puck.y); ctx.stroke()
+        ctx.fillStyle = '#38bdf8'
+        ctx.beginPath()
+        ctx.arc(puck.x, puck.y, 6, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.strokeStyle = '#ffffff'
+        ctx.lineWidth = 1.6
+        ctx.stroke()
+
+        // Readout below pad
+        ctx.fillStyle = '#0f172a'
+        ctx.fillRect(716, 424, 264, 44)
+        ctx.strokeStyle = '#334155'
+        ctx.lineWidth = 1
+        ctx.strokeRect(716.5, 424.5, 263, 43)
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = '700 13px ui-monospace, monospace'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(`Cutoff: ${state.cutoff} · Resonance: ${state.resonance}`, 848, 446)
+
+        // Bezier Curve Handle box (x: 716..980, y: 486..614)
+        ctx.fillStyle = '#0f172a'
+        ctx.fillRect(716, 486, 264, 128)
+        ctx.strokeStyle = '#334155'
+        ctx.lineWidth = 1
+        ctx.strokeRect(716.5, 486.5, 263, 127)
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '700 11px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('Envelope Curve', 724, 500)
+
+        // Target M crosshair at (918, 514)
+        ctx.save()
+        ctx.strokeStyle = '#fbbf24'
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.moveTo(CURVE_TARGET.x - 9, CURVE_TARGET.y)
+        ctx.lineTo(CURVE_TARGET.x + 9, CURVE_TARGET.y)
+        ctx.moveTo(CURVE_TARGET.x, CURVE_TARGET.y - 9)
+        ctx.lineTo(CURVE_TARGET.x, CURVE_TARGET.y + 9)
+        ctx.stroke()
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        ctx.arc(CURVE_TARGET.x, CURVE_TARGET.y, 2, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = '#fbbf24'
+        ctx.font = '700 11px system-ui, sans-serif'
+        ctx.textAlign = 'right'
+        ctx.fillText('Target M', CURVE_TARGET.x - 12, CURVE_TARGET.y - 10)
+        ctx.restore()
+
+        // Quadratic Bezier curve from (726, 594) to (970, 594)
+        ctx.save()
+        ctx.strokeStyle = '#475569'
+        ctx.setLineDash([4, 3])
+        ctx.beginPath()
+        ctx.moveTo(726, 594)
+        ctx.lineTo(state.curveHandle.x, state.curveHandle.y)
+        ctx.lineTo(970, 594)
+        ctx.stroke()
+        ctx.setLineDash([])
+        ctx.strokeStyle = '#a78bfa'
+        ctx.lineWidth = 2.5
+        ctx.beginPath()
+        ctx.moveTo(726, 594)
+        ctx.quadraticCurveTo(state.curveHandle.x, state.curveHandle.y, 970, 594)
+        ctx.stroke()
+        // Endpoints
+        ctx.fillStyle = '#64748b'
+        ctx.beginPath(); ctx.arc(726, 594, 3.5, 0, Math.PI * 2); ctx.fill()
+        ctx.beginPath(); ctx.arc(970, 594, 3.5, 0, Math.PI * 2); ctx.fill()
+        // Diamond handle (10x10 rotated)
+        ctx.translate(state.curveHandle.x, state.curveHandle.y)
+        ctx.rotate(Math.PI / 4)
+        ctx.fillStyle = '#f8fafc'
+        ctx.fillRect(-5, -5, 10, 10)
+        ctx.strokeStyle = '#a78bfa'
+        ctx.lineWidth = 2
+        ctx.strokeRect(-5, -5, 10, 10)
+        ctx.restore()
+
+        syncGlobal()
+      }
+
+      const pointFrom = event => {
+        const rect = canvas.getBoundingClientRect()
+        return {
+          x: Math.round((event.clientX - rect.left) * 10) / 10,
+          y: Math.round((event.clientY - rect.top) * 10) / 10,
+        }
+      }
+
+      const snapTrack = x => Math.round(Math.max(0, Math.min(100, (x - TRACK_LEFT) / (TRACK_RIGHT - TRACK_LEFT) * 100)))
+      const snapPad = (x, y) => ({
+        cutoff: Math.round(Math.max(0, Math.min(100, (x - PAD_LEFT) / PAD_SIZE * 100))),
+        resonance: Math.round(Math.max(0, Math.min(100, (PAD_TOP + PAD_SIZE - y) / PAD_SIZE * 100))),
+      })
+      const clampCurve = (x, y) => ({
+        x: Math.round(Math.max(722, Math.min(974, x))),
+        y: Math.round(Math.max(492, Math.min(608, y))),
+      })
+
+      canvas.addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        event.preventDefault()
+        const pt = pointFrom(event)
+        canvas.setPointerCapture(event.pointerId)
+
+        // 1. Check ports
+        const port = ALL_PORTS.find(candidate => Math.hypot(pt.x - candidate.x, pt.y - candidate.y) <= PORT_HIT_RADIUS)
+        if (port) {
+          activeDrag = {
+            id: event.pointerId,
+            kind: port.kind === 'out' ? 'cable-out' : 'cable-in',
+            port,
+            startX: pt.x,
+            startY: pt.y,
+            cursorX: pt.x,
+            cursorY: pt.y,
+            moved: false,
+          }
+          draw()
+          return
+        }
+
+        // 2. Check range handles (Start / End)
+        const sx = thumbX(state.start)
+        const ex = thumbX(state.end)
+        const hitStart = Math.abs(pt.x - sx) <= 6 && Math.abs(pt.y - TRACK_Y) <= 13
+        const hitEnd = Math.abs(pt.x - ex) <= 6 && Math.abs(pt.y - TRACK_Y) <= 13
+        if (hitStart || hitEnd) {
+          const which = hitStart && (!hitEnd || Math.abs(pt.x - sx) <= Math.abs(pt.x - ex)) ? 'start' : 'end'
+          activeDrag = {
+            id: event.pointerId,
+            kind: which,
+            startVal: state[which],
+            startX: pt.x,
+            startY: pt.y,
+            cursorX: pt.x,
+            cursorY: pt.y,
+            moved: false,
+          }
+          draw()
+          return
+        }
+
+        // 3. Check XY puck
+        const puck = puckPos()
+        if (Math.hypot(pt.x - puck.x, pt.y - puck.y) <= PUCK_HIT_RADIUS) {
+          activeDrag = {
+            id: event.pointerId,
+            kind: 'puck',
+            startCutoff: state.cutoff,
+            startResonance: state.resonance,
+            startX: pt.x,
+            startY: pt.y,
+            cursorX: pt.x,
+            cursorY: pt.y,
+            moved: false,
+          }
+          draw()
+          return
+        }
+
+        // 4. Check Bezier curve handle
+        if (Math.hypot(pt.x - state.curveHandle.x, pt.y - state.curveHandle.y) <= CURVE_HIT_RADIUS) {
+          activeDrag = {
+            id: event.pointerId,
+            kind: 'curve',
+            startCurve: { ...state.curveHandle },
+            startX: pt.x,
+            startY: pt.y,
+            cursorX: pt.x,
+            cursorY: pt.y,
+            moved: false,
+          }
+          draw()
+          return
+        }
+
+        // Missed press (track, pad background, or empty area)
+        state.missedPresses += 1
+        activeDrag = {
+          id: event.pointerId,
+          kind: 'miss',
+          startX: pt.x,
+          startY: pt.y,
+          cursorX: pt.x,
+          cursorY: pt.y,
+          moved: false,
+        }
+        pushEvent({ type: 'miss-press', x: pt.x, y: pt.y, target: 'none', detail: 'missed-press' })
+        syncGlobal()
+      })
+
+      canvas.addEventListener('pointermove', event => {
+        if (!event.isTrusted) { if (event.buttons || activeDrag) { state.synthetic += 1; syncGlobal() } return }
+        if (!activeDrag || event.pointerId !== activeDrag.id) return
+        const pt = pointFrom(event)
+        activeDrag.cursorX = pt.x
+        activeDrag.cursorY = pt.y
+        if (!activeDrag.moved && Math.hypot(pt.x - activeDrag.startX, pt.y - activeDrag.startY) >= 4) {
+          activeDrag.moved = true
+        }
+        if (activeDrag.kind === 'start') {
+          state.start = Math.min(state.end - 5, snapTrack(pt.x))
+          draw()
+        } else if (activeDrag.kind === 'end') {
+          state.end = Math.max(state.start + 5, snapTrack(pt.x))
+          draw()
+        } else if (activeDrag.kind === 'puck') {
+          const next = snapPad(pt.x, pt.y)
+          state.cutoff = next.cutoff
+          state.resonance = next.resonance
+          draw()
+        } else if (activeDrag.kind === 'curve') {
+          state.curveHandle = clampCurve(pt.x, pt.y)
+          draw()
+        } else if (activeDrag.kind === 'cable-out') {
+          draw()
+        }
+      })
+
+      const finishPointer = event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!activeDrag || event.pointerId !== activeDrag.id) return
+        const drag = activeDrag
+        activeDrag = null
+        const pt = pointFrom(event)
+
+        if (event.type === 'pointercancel') {
+          if (drag.kind === 'start' || drag.kind === 'end') state[drag.kind] = drag.startVal
+          if (drag.kind === 'puck') { state.cutoff = drag.startCutoff; state.resonance = drag.startResonance }
+          if (drag.kind === 'curve') { state.curveHandle = drag.startCurve }
+          if (drag.moved) state.missedDrags += 1
+          draw()
+          return
+        }
+
+        if (drag.kind === 'miss') {
+          if (drag.moved) {
+            state.missedDrags += 1
+            pushEvent({ type: 'miss-drag', x: drag.startX, y: drag.startY, target: 'none', detail: `to:${pt.x},${pt.y}` })
+          }
+          syncGlobal()
+          return
+        }
+
+        if (drag.kind === 'cable-out') {
+          const target = ALL_PORTS.find(candidate => candidate.kind === 'in'
+            && Math.hypot(pt.x - candidate.x, pt.y - candidate.y) <= PORT_HIT_RADIUS)
+          if (target) {
+            state.connections = state.connections.filter(conn => conn.to !== target.id)
+            state.connections.push({ from: drag.port.id, to: target.id })
+            state.trustedDrags += 1
+            pushEvent({ type: 'cable', x: pt.x, y: pt.y, target: `${drag.port.id}->${target.id}`, detail: 'connected' })
+          } else {
+            state.missedDrags += 1
+            pushEvent({ type: 'cable-miss', x: pt.x, y: pt.y, target: drag.port.id, detail: 'no-input-port' })
+          }
+          draw()
+          return
+        }
+
+        if (drag.kind === 'cable-in') {
+          const existing = state.connections.find(conn => conn.to === drag.port.id)
+          if (existing && drag.moved) {
+            state.connections = state.connections.filter(conn => conn.to !== drag.port.id)
+            state.trustedDrags += 1
+            pushEvent({ type: 'cable-disconnect', x: pt.x, y: pt.y, target: drag.port.id, detail: 'disconnected' })
+          } else if (drag.moved) {
+            state.missedDrags += 1
+            pushEvent({ type: 'cable-miss', x: pt.x, y: pt.y, target: drag.port.id, detail: 'input-port-empty' })
+          }
+          draw()
+          return
+        }
+
+        if (drag.kind === 'start') {
+          state.start = Math.min(state.end - 5, snapTrack(pt.x))
+          if (state.start !== drag.startVal) state.trustedDrags += 1
+          else if (drag.moved) state.missedDrags += 1
+          pushEvent({ type: 'range', x: pt.x, y: pt.y, target: 'start', detail: String(state.start) })
+          draw()
+          return
+        }
+
+        if (drag.kind === 'end') {
+          state.end = Math.max(state.start + 5, snapTrack(pt.x))
+          if (state.end !== drag.startVal) state.trustedDrags += 1
+          else if (drag.moved) state.missedDrags += 1
+          pushEvent({ type: 'range', x: pt.x, y: pt.y, target: 'end', detail: String(state.end) })
+          draw()
+          return
+        }
+
+        if (drag.kind === 'puck') {
+          const next = snapPad(pt.x, pt.y)
+          state.cutoff = next.cutoff
+          state.resonance = next.resonance
+          if (state.cutoff !== drag.startCutoff || state.resonance !== drag.startResonance) state.trustedDrags += 1
+          else if (drag.moved) state.missedDrags += 1
+          pushEvent({ type: 'xy', x: pt.x, y: pt.y, target: 'puck', detail: `${state.cutoff},${state.resonance}` })
+          draw()
+        } else if (drag.kind === 'curve') {
+          state.curveHandle = clampCurve(pt.x, pt.y)
+          if (state.curveHandle.x !== drag.startCurve.x || state.curveHandle.y !== drag.startCurve.y) state.trustedDrags += 1
+          else if (drag.moved) state.missedDrags += 1
+          pushEvent({ type: 'curve', x: pt.x, y: pt.y, target: 'curve', detail: `${state.curveHandle.x},${state.curveHandle.y}` })
+          draw()
+        }
+      }
+
+      canvas.addEventListener('pointerup', finishPointer)
+      canvas.addEventListener('pointercancel', finishPointer)
+
+      window.__patchbay = {
+        geometry: {
+          ports: Object.fromEntries(ALL_PORTS.map(p => [p.id, { x: p.x, y: p.y }])),
+          trackY: TRACK_Y,
+          thumbX,
+          padPoint(cutoff, resonance) { return puckPos(cutoff, resonance) },
+          curveStart: { ...CURVE_START },
+          curveTarget: { ...CURVE_TARGET },
+        },
+      }
+      state.ready = true
+      draw()
+    })()
+  </script>
+</body>
+</html>

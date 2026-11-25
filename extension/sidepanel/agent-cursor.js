@@ -206,18 +206,17 @@ export function agentCursorPage(command, options = {}) {
       async hide() {
         state.hidden += 1
         if (document.hidden) return cursor.read()
-        fade(0, 60)
+        mover.style.transition = 'none'
+        mover.style.opacity = '0'
         await Promise.race([
-          new Promise(resolve => setTimeout(() => {
-            requestAnimationFrame(() => requestAnimationFrame(resolve))
-          }, 64)),
-          new Promise(resolve => setTimeout(resolve, 130)),
+          new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+          new Promise(resolve => setTimeout(resolve, 40)),
         ])
         return cursor.read()
       },
       show() {
         state.hidden = Math.max(0, state.hidden - 1)
-        if (state.hidden === 0) fade(1, 180)
+        if (state.hidden === 0) fade(1, 120)
         return cursor.read()
       },
       dispose() {

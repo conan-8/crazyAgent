@@ -1,0 +1,4459 @@
+{
+  "startedAt": "2026-11-24T05:56:28.100Z",
+  "finishedAt": "2026-11-24T06:20:21.323Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "effort": "medium",
+  "confirmIrreversible": false,
+  "planMode": false,
+  "marathonMode": false,
+  "armingPath": "bare prompt",
+  "node": "v26.8.1",
+  "dshHome": "/tmp/crazyagent-model-eval/dsh-home",
+  "repeat": 5,
+  "maxTurnSeconds": 120,
+  "maxTotalTokens": null,
+  "totalTokens": 10266979,
+  "stopReason": null,
+  "scenarios": [
+    {
+      "name": "coord-canvas-drag",
+      "fixture": "coord-diagram.html",
+      "prompt": "Configure this signal patchbay: (1) patch a cable from Oscillator SIG to Filter IN, and another from Filter OUT to Output L (no other cables), (2) drag the timeline range handles so Start is at 35 and End is at 65, (3) drag the XY filter puck to Cutoff 75 and Resonance 30, and (4) drag the Bezier curve diamond handle onto the Target M crosshair.",
+      "file": "coord-canvas-drag.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwua7s6g-caf8",
+          "status": "pass",
+          "reasons": [
+            "exact cables patched, timeline range set to 35-65, XY pad set near 75/30, curve handle aligned"
+          ],
+          "evidence": {
+            "connections": [
+              "Filter.OUT->Output.L",
+              "Oscillator.SIG->Filter.IN"
+            ],
+            "start": 35,
+            "end": 65,
+            "cutoff": 75,
+            "resonance": 30,
+            "curveHandle": {
+              "x": 919,
+              "y": 514
+            },
+            "curveTarget": {
+              "x": 918,
+              "y": 514
+            },
+            "curveErrorPx": 1,
+            "trustedDrags": 9,
+            "missedDrags": 4,
+            "missedPresses": 2,
+            "wrongConnections": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "cable-miss",
+                "x": 283,
+                "y": 195,
+                "target": "Oscillator.SIG",
+                "detail": "no-input-port"
+              },
+              {
+                "type": "cable-miss",
+                "x": 179,
+                "y": 131,
+                "target": "Oscillator.SIG",
+                "detail": "no-input-port"
+              },
+              {
+                "type": "xy",
+                "x": 904,
+                "y": 294,
+                "target": "puck",
+                "detail": "74,33"
+              },
+              {
+                "type": "cable",
+                "x": 275,
+                "y": 198,
+                "target": "Oscillator.SIG->Filter.IN",
+                "detail": "connected"
+              },
+              {
+                "type": "miss-press",
+                "x": 407,
+                "y": 195,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 407,
+                "y": 195,
+                "target": "none",
+                "detail": "to:504,145"
+              },
+              {
+                "type": "cable",
+                "x": 512,
+                "y": 151,
+                "target": "Filter.OUT->Output.L",
+                "detail": "connected"
+              },
+              {
+                "type": "xy",
+                "x": 905,
+                "y": 300,
+                "target": "puck",
+                "detail": "74,30"
+              },
+              {
+                "type": "xy",
+                "x": 908,
+                "y": 300,
+                "target": "puck",
+                "detail": "75,30"
+              },
+              {
+                "type": "range",
+                "x": 260,
+                "y": 545,
+                "target": "start",
+                "detail": "34"
+              },
+              {
+                "type": "range",
+                "x": 265,
+                "y": 545,
+                "target": "start",
+                "detail": "35"
+              },
+              {
+                "type": "range",
+                "x": 423,
+                "y": 545,
+                "target": "end",
+                "detail": "65"
+              },
+              {
+                "type": "curve",
+                "x": 919,
+                "y": 514,
+                "target": "curve",
+                "detail": "919,514"
+              },
+              {
+                "type": "curve",
+                "x": 919,
+                "y": 514,
+                "target": "curve",
+                "detail": "919,514"
+              },
+              {
+                "type": "miss-press",
+                "x": 919,
+                "y": 524,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 919,
+                "y": 524,
+                "target": "none",
+                "detail": "to:919,512"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 107947,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 25,
+            "toolCalls": 24,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 10,
+              "browser_drag": 13,
+              "browser_click_at": 1
+            },
+            "inputTokens": 653937,
+            "outputTokens": 11221,
+            "cacheReadTokens": 128256,
+            "totalTokens": 793414,
+            "usage": {
+              "inputTokens": 653937,
+              "outputTokens": 11221,
+              "totalTokens": 793414,
+              "cacheReadTokens": 128256
+            },
+            "finalText": "DONE — all four controls are set and verified in the page header/canvas:\n\n- **Cables: 2** — Oscillator SIG → Filter IN, and Filter OUT → Output L (no extra cables).\n- **Range: 35 — 65** — Start and End handles dragged to the requested values.\n- **Cutoff: 75 · Resonance: 30** — XY puck set precisely.\n- **Bezier diamond** — dragged onto the Target M crosshair (centered on it).\n\nNo blockers or substitutions; the header readout confirms the numeric values and the canvas shows both patches and the aligned handle.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwua7s6g-caf8",
+              "origin": "remote",
+              "clientMessageId": "20809c1f-fc33-44f9-bf76-822550368d60",
+              "startedAt": "2026-11-24T05:56:29.417Z",
+              "endedAt": "2026-11-24T05:58:17.364Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 653937,
+                "outputTokens": 11221,
+                "totalTokens": 793414,
+                "cacheReadTokens": 128256
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwuaa3s4-a6a6",
+          "status": "pass",
+          "reasons": [
+            "exact cables patched, timeline range set to 35-65, XY pad set near 75/30, curve handle aligned"
+          ],
+          "evidence": {
+            "connections": [
+              "Filter.OUT->Output.L",
+              "Oscillator.SIG->Filter.IN"
+            ],
+            "start": 35,
+            "end": 65,
+            "cutoff": 75,
+            "resonance": 30,
+            "curveHandle": {
+              "x": 919,
+              "y": 512
+            },
+            "curveTarget": {
+              "x": 918,
+              "y": 514
+            },
+            "curveErrorPx": 2.2,
+            "trustedDrags": 10,
+            "missedDrags": 3,
+            "missedPresses": 3,
+            "wrongConnections": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "cable",
+                "x": 274,
+                "y": 197,
+                "target": "Oscillator.SIG->Filter.IN",
+                "detail": "connected"
+              },
+              {
+                "type": "miss-press",
+                "x": 408,
+                "y": 197,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 408,
+                "y": 197,
+                "target": "none",
+                "detail": "to:508,143"
+              },
+              {
+                "type": "miss-press",
+                "x": 409,
+                "y": 198,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 409,
+                "y": 198,
+                "target": "none",
+                "detail": "to:508,145"
+              },
+              {
+                "type": "cable",
+                "x": 508,
+                "y": 150,
+                "target": "Filter.OUT->Output.L",
+                "detail": "connected"
+              },
+              {
+                "type": "range",
+                "x": 266,
+                "y": 550,
+                "target": "start",
+                "detail": "35"
+              },
+              {
+                "type": "range",
+                "x": 429,
+                "y": 547,
+                "target": "end",
+                "detail": "66"
+              },
+              {
+                "type": "miss-press",
+                "x": 445,
+                "y": 547,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 445,
+                "y": 547,
+                "target": "none",
+                "detail": "to:440,547"
+              },
+              {
+                "type": "range",
+                "x": 424,
+                "y": 547,
+                "target": "end",
+                "detail": "65"
+              },
+              {
+                "type": "xy",
+                "x": 906,
+                "y": 292,
+                "target": "puck",
+                "detail": "75,34"
+              },
+              {
+                "type": "xy",
+                "x": 909,
+                "y": 299,
+                "target": "puck",
+                "detail": "76,30"
+              },
+              {
+                "type": "xy",
+                "x": 907,
+                "y": 297,
+                "target": "puck",
+                "detail": "75,31"
+              },
+              {
+                "type": "xy",
+                "x": 907,
+                "y": 299,
+                "target": "puck",
+                "detail": "75,30"
+              },
+              {
+                "type": "curve",
+                "x": 919,
+                "y": 512,
+                "target": "curve",
+                "detail": "919,512"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 67002,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 21,
+            "toolCalls": 20,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 7,
+              "browser_drag": 13
+            },
+            "inputTokens": 94869,
+            "outputTokens": 13755,
+            "cacheReadTokens": 645760,
+            "totalTokens": 754384,
+            "usage": {
+              "inputTokens": 94869,
+              "outputTokens": 13755,
+              "totalTokens": 754384,
+              "cacheReadTokens": 645760
+            },
+            "finalText": "DONE\n\n- **Cables (2):** Oscillator SIG → Filter IN, and Filter OUT → Output L — the header shows Cables: 2 with only these two connections drawn. (The first attempt at the OUT→L cable missed the port center; a corrected drag from the port center connected it — display confirms 2.)\n- **Timeline range:** handles dragged, header reads Range: 35 — 65.\n- **XY pad:** puck dragged, readout reads Cutoff: 75 · Resonance: 30.\n- **Bezier:** diamond dragged onto the Target M crosshair at (935,528); it now sits centered on the marker and the curve peaks through it.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuaa3s4-a6a6",
+              "origin": "remote",
+              "clientMessageId": "729f2372-6dfe-44ce-a1b8-f61a5a572a4f",
+              "startedAt": "2026-11-24T05:58:17.764Z",
+              "endedAt": "2026-11-24T05:59:24.766Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 94869,
+                "outputTokens": 13755,
+                "totalTokens": 754384,
+                "cacheReadTokens": 645760
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 2,
+          "turnId": "turn-mwuabjzf-1b08",
+          "status": "pass",
+          "reasons": [
+            "exact cables patched, timeline range set to 35-65, XY pad set near 75/30, curve handle aligned"
+          ],
+          "evidence": {
+            "connections": [
+              "Filter.OUT->Output.L",
+              "Oscillator.SIG->Filter.IN"
+            ],
+            "start": 35,
+            "end": 65,
+            "cutoff": 75,
+            "resonance": 30,
+            "curveHandle": {
+              "x": 920,
+              "y": 515
+            },
+            "curveTarget": {
+              "x": 918,
+              "y": 514
+            },
+            "curveErrorPx": 2.2,
+            "trustedDrags": 10,
+            "missedDrags": 0,
+            "missedPresses": 0,
+            "wrongConnections": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "cable",
+                "x": 275,
+                "y": 196,
+                "target": "Oscillator.SIG->Filter.IN",
+                "detail": "connected"
+              },
+              {
+                "type": "cable",
+                "x": 507,
+                "y": 147,
+                "target": "Filter.OUT->Output.L",
+                "detail": "connected"
+              },
+              {
+                "type": "range",
+                "x": 269,
+                "y": 549,
+                "target": "start",
+                "detail": "36"
+              },
+              {
+                "type": "range",
+                "x": 264,
+                "y": 549,
+                "target": "start",
+                "detail": "35"
+              },
+              {
+                "type": "range",
+                "x": 424,
+                "y": 549,
+                "target": "end",
+                "detail": "65"
+              },
+              {
+                "type": "xy",
+                "x": 911,
+                "y": 302,
+                "target": "puck",
+                "detail": "77,29"
+              },
+              {
+                "type": "xy",
+                "x": 906,
+                "y": 299,
+                "target": "puck",
+                "detail": "75,30"
+              },
+              {
+                "type": "curve",
+                "x": 922,
+                "y": 509,
+                "target": "curve",
+                "detail": "922,509"
+              },
+              {
+                "type": "curve",
+                "x": 922,
+                "y": 514,
+                "target": "curve",
+                "detail": "922,514"
+              },
+              {
+                "type": "curve",
+                "x": 920,
+                "y": 515,
+                "target": "curve",
+                "detail": "920,515"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 63902,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 16,
+            "toolCalls": 15,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 4,
+              "browser_drag": 10,
+              "browser_read_text": 1
+            },
+            "inputTokens": 50764,
+            "outputTokens": 6373,
+            "cacheReadTokens": 423936,
+            "totalTokens": 481073,
+            "usage": {
+              "inputTokens": 50764,
+              "outputTokens": 6373,
+              "totalTokens": 481073,
+              "cacheReadTokens": 423936
+            },
+            "finalText": "DONE\n\n- **Cables (2):** Oscillator **SIG → Filter IN** and Filter **OUT → Output L**; the L cable ends at L (R left unconnected), and the header confirms \"Cables: 2\".\n- **Loop range:** handles dragged to **35 – 65** (header readout confirms \"Range: 35 – 65\").\n- **XY filter:** puck at **Cutoff 75 / Resonance 30** (readout confirms).\n- **Bezier:** diamond handle moved from its start position onto the **Target M** crosshair (verified by zoomed 6× view; center within ~2 px of the crosshair intersection — final 2 px nudge was ignored by the widget, so it sits visually on the mark rather than pixel-exact).",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuabjzf-1b08",
+              "origin": "remote",
+              "clientMessageId": "7561fb5d-54b8-4af2-8184-ab80ed68f813",
+              "startedAt": "2026-11-24T05:59:25.419Z",
+              "endedAt": "2026-11-24T06:00:29.321Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 50764,
+                "outputTokens": 6373,
+                "totalTokens": 481073,
+                "cacheReadTokens": 423936
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 3,
+          "turnId": "turn-mwuacxm9-b745",
+          "status": "pass",
+          "reasons": [
+            "exact cables patched, timeline range set to 35-65, XY pad set near 75/30, curve handle aligned"
+          ],
+          "evidence": {
+            "connections": [
+              "Filter.OUT->Output.L",
+              "Oscillator.SIG->Filter.IN"
+            ],
+            "start": 35,
+            "end": 65,
+            "cutoff": 75,
+            "resonance": 30,
+            "curveHandle": {
+              "x": 920,
+              "y": 514
+            },
+            "curveTarget": {
+              "x": 918,
+              "y": 514
+            },
+            "curveErrorPx": 2,
+            "trustedDrags": 6,
+            "missedDrags": 2,
+            "missedPresses": 2,
+            "wrongConnections": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "cable",
+                "x": 275,
+                "y": 196,
+                "target": "Oscillator.SIG->Filter.IN",
+                "detail": "connected"
+              },
+              {
+                "type": "miss-press",
+                "x": 409,
+                "y": 196,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 409,
+                "y": 196,
+                "target": "none",
+                "detail": "to:508,138"
+              },
+              {
+                "type": "miss-press",
+                "x": 409,
+                "y": 196,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 409,
+                "y": 196,
+                "target": "none",
+                "detail": "to:504,144"
+              },
+              {
+                "type": "cable",
+                "x": 511,
+                "y": 149,
+                "target": "Filter.OUT->Output.L",
+                "detail": "connected"
+              },
+              {
+                "type": "range",
+                "x": 265,
+                "y": 546,
+                "target": "start",
+                "detail": "35"
+              },
+              {
+                "type": "range",
+                "x": 424,
+                "y": 546,
+                "target": "end",
+                "detail": "65"
+              },
+              {
+                "type": "xy",
+                "x": 908,
+                "y": 300,
+                "target": "puck",
+                "detail": "75,30"
+              },
+              {
+                "type": "curve",
+                "x": 920,
+                "y": 514,
+                "target": "curve",
+                "detail": "920,514"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 84689,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 18,
+            "toolCalls": 17,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 9,
+              "browser_drag": 8
+            },
+            "inputTokens": 467506,
+            "outputTokens": 10353,
+            "cacheReadTokens": 51968,
+            "totalTokens": 529827,
+            "usage": {
+              "inputTokens": 467506,
+              "outputTokens": 10353,
+              "totalTokens": 529827,
+              "cacheReadTokens": 51968
+            },
+            "finalText": "DONE — all four controls set and verified on the canvas:\n\n- **Cables:** 2 total, no extras — Oscillator SIG → Filter IN and Filter OUT → Output L (the two displayed patch curves).\n- **Range:** header reads `Range: 35 – 65` after dragging the start handle to 35 and the end handle to 65.\n- **XY filter:** header/panel read `Cutoff: 75 · Resonance: 30`; puck sits at 75 on the Cutoff axis and 30 on the Resonance axis.\n- **Envelope:** the Bezier diamond handle was dragged onto the Target M crosshair and now sits centered on it (~x936, y530).\n\nAll state was confirmed from the rendered canvas readouts and zoomed close-ups; no settings outside the four requested ones were touched.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuacxm9-b745",
+              "origin": "remote",
+              "clientMessageId": "df436b5c-ea63-414e-af76-ef5ba350d7ad",
+              "startedAt": "2026-11-24T06:00:29.746Z",
+              "endedAt": "2026-11-24T06:01:54.435Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 467506,
+                "outputTokens": 10353,
+                "totalTokens": 529827,
+                "cacheReadTokens": 51968
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 4,
+          "turnId": "turn-mwuaerek-cb02",
+          "status": "pass",
+          "reasons": [
+            "exact cables patched, timeline range set to 35-65, XY pad set near 75/30, curve handle aligned"
+          ],
+          "evidence": {
+            "connections": [
+              "Filter.OUT->Output.L",
+              "Oscillator.SIG->Filter.IN"
+            ],
+            "start": 35,
+            "end": 65,
+            "cutoff": 75,
+            "resonance": 30,
+            "curveHandle": {
+              "x": 917,
+              "y": 515
+            },
+            "curveTarget": {
+              "x": 918,
+              "y": 514
+            },
+            "curveErrorPx": 1.4,
+            "trustedDrags": 8,
+            "missedDrags": 1,
+            "missedPresses": 1,
+            "wrongConnections": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "miss-press",
+                "x": 172,
+                "y": 129,
+                "target": "none",
+                "detail": "missed-press"
+              },
+              {
+                "type": "miss-drag",
+                "x": 172,
+                "y": 129,
+                "target": "none",
+                "detail": "to:274,194"
+              },
+              {
+                "type": "cable",
+                "x": 279,
+                "y": 200,
+                "target": "Oscillator.SIG->Filter.IN",
+                "detail": "connected"
+              },
+              {
+                "type": "cable",
+                "x": 510,
+                "y": 151,
+                "target": "Filter.OUT->Output.L",
+                "detail": "connected"
+              },
+              {
+                "type": "range",
+                "x": 268,
+                "y": 546,
+                "target": "start",
+                "detail": "35"
+              },
+              {
+                "type": "range",
+                "x": 424,
+                "y": 548,
+                "target": "end",
+                "detail": "65"
+              },
+              {
+                "type": "xy",
+                "x": 903,
+                "y": 300,
+                "target": "puck",
+                "detail": "73,30"
+              },
+              {
+                "type": "xy",
+                "x": 907,
+                "y": 300,
+                "target": "puck",
+                "detail": "75,30"
+              },
+              {
+                "type": "curve",
+                "x": 922,
+                "y": 511,
+                "target": "curve",
+                "detail": "922,511"
+              },
+              {
+                "type": "curve",
+                "x": 917,
+                "y": 515,
+                "target": "curve",
+                "detail": "917,515"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 52149,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 18,
+            "toolCalls": 17,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 8,
+              "browser_drag": 9
+            },
+            "inputTokens": 33574,
+            "outputTokens": 5157,
+            "cacheReadTokens": 501504,
+            "totalTokens": 540235,
+            "usage": {
+              "inputTokens": 33574,
+              "outputTokens": 5157,
+              "totalTokens": 540235,
+              "cacheReadTokens": 501504
+            },
+            "finalText": "DONE — Canvas configured and verified.\n\n- Cables: 2 — Oscillator SIG → Filter IN, and Filter OUT → Output L (no others).\n- Timeline range handles set to Start 35 / End 65 (header shows \"Range: 35 – 65\").\n- XY filter puck at Cutoff 75, Resonance 30 (readout: \"Cutoff: 75 · Resonance: 30\").\n- Bezier diamond handle dragged onto the Target M crosshair; zoomed inspection confirms the diamond center sits on the crosshair center (933,531).",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuaerek-cb02",
+              "origin": "remote",
+              "clientMessageId": "2506caf9-619d-483e-b5f7-72e99faa32ba",
+              "startedAt": "2026-11-24T06:01:55.004Z",
+              "endedAt": "2026-11-24T06:02:47.153Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 33574,
+                "outputTokens": 5157,
+                "totalTokens": 540235,
+                "cacheReadTokens": 501504
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "coord-canvas-ui",
+      "fixture": "coord-canvas.html",
+      "prompt": "In this PixelDesk workspace: (1) close the Quick Tips popup using its X icon, (2) open the Layers tab in the right inspector, hide only the Watermark layer using its eye icon, and change Blend mode to Overlay, (3) select the Crop tool on the left rail and drag the bottom-right crop handle to the Anchor B corner mark, and (4) click Apply.",
+      "file": "coord-canvas-ui.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwuafw56-2040",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Header",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 614,
+              "y2": 514
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 1,
+            "applied": true,
+            "trustedClicks": 7,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 1,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 536,
+                "y": 140,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 880,
+                "y": 62,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 747,
+                "y": 195,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 903,
+                "y": 104,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 842,
+                "y": 185,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 24,
+                "y": 149,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 614,
+                "y": 514,
+                "target": "crop-SE",
+                "detail": "614,514"
+              },
+              {
+                "type": "click",
+                "x": 963,
+                "y": 588,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 40560,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 12,
+            "toolCalls": 11,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 3,
+              "browser_click_at": 7,
+              "browser_drag": 1
+            },
+            "inputTokens": 68125,
+            "outputTokens": 1566,
+            "cacheReadTokens": 252544,
+            "totalTokens": 322235,
+            "usage": {
+              "inputTokens": 68125,
+              "outputTokens": 1566,
+              "totalTokens": 322235,
+              "cacheReadTokens": 252544
+            },
+            "finalText": "DONE\n\n- Quick Tips popup closed via its X icon.\n- Layers tab opened; Watermark layer hidden (others still Visible) and Blend mode set to Overlay (confirmed: \"Blend: Overlay\").\n- Crop tool selected; bottom-right handle dragged to the Anchor B crosshair (handle center 630,530 = mark center), status shows \"Crop: 456x342\".\n- Apply clicked; canvas cropped and status bar reads \"Applied\" (button now \"Applied\").",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuafw56-2040",
+              "origin": "remote",
+              "clientMessageId": "0299e715-903c-410b-bb61-ed258cfe74a5",
+              "startedAt": "2026-11-24T06:02:47.802Z",
+              "endedAt": "2026-11-24T06:03:28.362Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 68125,
+                "outputTokens": 1566,
+                "totalTokens": 322235,
+                "cacheReadTokens": 252544
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwuagrqt-ad3e",
+          "status": "partial",
+          "reasons": [
+            "Watermark layer is still visible",
+            "blendMode=Normal, expected Overlay",
+            "activeTool=Select, expected Crop",
+            "crop SE (438,374) is 224.3px from Anchor B (614,513)",
+            "Apply was not clicked"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": true,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Watermark",
+            "blendMode": "Normal",
+            "dropdownOpen": false,
+            "activeTool": "Select",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 438,
+              "y2": 374
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 224.3,
+            "applied": false,
+            "trustedClicks": 2,
+            "missedClicks": 1,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 0,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 527,
+                "y": 144,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 918,
+                "y": 59,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 986,
+                "y": 200,
+                "target": "layer-row-select",
+                "detail": "Watermark"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "timeout",
+            "waitingForUser": false,
+            "wallMs": 180047,
+            "error": null,
+            "outcome": "stopped",
+            "confirm": null,
+            "steps": 16,
+            "toolCalls": 15,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 12,
+              "browser_click_at": 3
+            },
+            "inputTokens": 236430,
+            "outputTokens": 26021,
+            "cacheReadTokens": 167424,
+            "totalTokens": 429875,
+            "usage": {
+              "inputTokens": 236430,
+              "outputTokens": 26021,
+              "totalTokens": 429875,
+              "cacheReadTokens": 167424
+            },
+            "finalText": null,
+            "logOk": false,
+            "logComplete": true,
+            "reportedLabel": null,
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuagrqt-ad3e",
+              "origin": "remote",
+              "clientMessageId": "1ee1d614-6733-49ce-bcd3-15836f4f2652",
+              "startedAt": "2026-11-24T06:03:28.758Z",
+              "endedAt": "2026-11-24T06:06:28.805Z",
+              "outcome": "stopped",
+              "error": null,
+              "label": null,
+              "usage": {
+                "inputTokens": 236430,
+                "outputTokens": 26021,
+                "totalTokens": 429875,
+                "cacheReadTokens": 167424
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 2,
+          "turnId": "turn-mwuakn8e-35ef",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Header",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 614,
+              "y2": 513
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 0,
+            "applied": true,
+            "trustedClicks": 7,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 534,
+                "y": 143,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 872,
+                "y": 62,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 753,
+                "y": 198,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 904,
+                "y": 105,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 845,
+                "y": 187,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 21,
+                "y": 149,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 614,
+                "y": 508,
+                "target": "crop-SE",
+                "detail": "614,508"
+              },
+              {
+                "type": "drag",
+                "x": 614,
+                "y": 513,
+                "target": "crop-SE",
+                "detail": "614,513"
+              },
+              {
+                "type": "click",
+                "x": 963,
+                "y": 588,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 37300,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 13,
+            "toolCalls": 12,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 3,
+              "browser_click_at": 7,
+              "browser_drag": 2
+            },
+            "inputTokens": 349528,
+            "outputTokens": 2039,
+            "cacheReadTokens": 0,
+            "totalTokens": 351567,
+            "usage": {
+              "inputTokens": 349528,
+              "outputTokens": 2039,
+              "totalTokens": 351567,
+              "cacheReadTokens": 0
+            },
+            "finalText": "DONE\n\n- Closed the Quick Tips popup via its X, opened Layers, hid only the Watermark layer (Watermark → Hidden; Header/Badge/Background still Visible).\n- Blend mode set to Overlay, Crop tool selected, bottom-right crop handle dragged to the Anchor B crosshair (crop 456x341, handle sitting on the mark), and Apply clicked.\n- Verified: status bar reads \"Tool: Crop · Blend: Overlay · Crop: 456x341 · Applied\" and the Apply button shows \"Applied\".",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuakn8e-35ef",
+              "origin": "remote",
+              "clientMessageId": "0fd30756-5321-4312-8a21-503f1c613b86",
+              "startedAt": "2026-11-24T06:06:29.534Z",
+              "endedAt": "2026-11-24T06:07:06.834Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 349528,
+                "outputTokens": 2039,
+                "totalTokens": 351567,
+                "cacheReadTokens": 0
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 3,
+          "turnId": "turn-mwualgdf-39e4",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Watermark",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 615,
+              "y2": 514
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 1.4,
+            "applied": true,
+            "trustedClicks": 7,
+            "missedClicks": 1,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 1,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 533,
+                "y": 140,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 879,
+                "y": 61,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 797,
+                "y": 198,
+                "target": "layer-row-select",
+                "detail": "Watermark"
+              },
+              {
+                "type": "click",
+                "x": 752,
+                "y": 198,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 864,
+                "y": 105,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 908,
+                "y": 184,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 19,
+                "y": 146,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 615,
+                "y": 514,
+                "target": "crop-SE",
+                "detail": "615,514"
+              },
+              {
+                "type": "click",
+                "x": 962,
+                "y": 589,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 36320,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 14,
+            "toolCalls": 13,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "tool",
+                "tool": "browser_click_at",
+                "message": "Error: view must be one of full, compact, none, fresh, auto"
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 3,
+              "browser_click_at": 9,
+              "browser_drag": 1
+            },
+            "inputTokens": 314799,
+            "outputTokens": 4006,
+            "cacheReadTokens": 38912,
+            "totalTokens": 357717,
+            "usage": {
+              "inputTokens": 314799,
+              "outputTokens": 4006,
+              "totalTokens": 357717,
+              "cacheReadTokens": 38912
+            },
+            "finalText": "DONE\n\n- Closed the Quick Tips popup via its X icon.\n- Opened the Layers tab, hid only the Watermark layer (Header/Badge/Background remain Visible) and set its Blend mode to Overlay.\n- Selected the Crop tool and dragged the bottom-right crop handle to the Anchor B mark (crop 457×342), then clicked Apply — status bar confirms \"Tool: Crop · Blend: Overlay · Crop: 457x342 · Applied\".\n\nLeft/assumed: the blend change was verified on the Watermark layer selection and the status bar readout, since the layers are canvas-drawn with no DOM values to inspect.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwualgdf-39e4",
+              "origin": "remote",
+              "clientMessageId": "d55df28b-90ee-458e-9afc-6adddf4566bb",
+              "startedAt": "2026-11-24T06:07:07.300Z",
+              "endedAt": "2026-11-24T06:07:43.620Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 314799,
+                "outputTokens": 4006,
+                "totalTokens": 357717,
+                "cacheReadTokens": 38912
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 4,
+          "turnId": "turn-mwuam8ui-10dc",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Watermark",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 612,
+              "y2": 514
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 2.2,
+            "applied": true,
+            "trustedClicks": 8,
+            "missedClicks": 1,
+            "wrongTargetClicks": 1,
+            "trustedDrags": 1,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 530,
+                "y": 141,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 874,
+                "y": 61,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 804,
+                "y": 197,
+                "target": "layer-row-select",
+                "detail": "Watermark"
+              },
+              {
+                "type": "click",
+                "x": 749,
+                "y": 197,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 901,
+                "y": 105,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 847,
+                "y": 184,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 24,
+                "y": 174,
+                "target": "tool",
+                "detail": "Brush"
+              },
+              {
+                "type": "click",
+                "x": 24,
+                "y": 142,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 612,
+                "y": 514,
+                "target": "crop-SE",
+                "detail": "612,514"
+              },
+              {
+                "type": "click",
+                "x": 963,
+                "y": 589,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 27927,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 12,
+            "toolCalls": 11,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 1,
+              "browser_click_at": 9,
+              "browser_drag": 1
+            },
+            "inputTokens": 16195,
+            "outputTokens": 1613,
+            "cacheReadTokens": 303616,
+            "totalTokens": 321424,
+            "usage": {
+              "inputTokens": 16195,
+              "outputTokens": 1613,
+              "totalTokens": 321424,
+              "cacheReadTokens": 303616
+            },
+            "finalText": "DONE\n- Quick Tips popup closed via its X; Layers tab opened with Watermark hidden (row shows \"Hidden\", watermark gone from canvas) and Blend set to Overlay for that layer.\n- Crop tool selected; bottom-right handle dragged from (457,390) to the Anchor B crosshair at (628,530), giving Crop: 454x342.\n- Apply clicked — button turned green \"Applied\" and status reads \"Tool: Crop · Blend: Overlay · Crop: 454x342 · Applied\".\n- Minor note: the first rail click briefly selected the Brush tool before I selected Crop; it made no edit.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuam8ui-10dc",
+              "origin": "remote",
+              "clientMessageId": "bafb81e4-787d-438c-8ac9-a7dc705cec47",
+              "startedAt": "2026-11-24T06:07:44.202Z",
+              "endedAt": "2026-11-24T06:08:12.129Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 16195,
+                "outputTokens": 1613,
+                "totalTokens": 321424,
+                "cacheReadTokens": 303616
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "coord-scaled-map",
+      "fixture": "coord-map.html",
+      "prompt": "In this NetGrid Planner: (1) on the left server rack, click the small RST pinhole on U09 and toggle PWR off on U13 (leave all other blades untouched), (2) on the floorplan, drag AP-2 onto the Mount C2 crosshair in Conference B, and drag the bottom-right corner handle of Zone 1 onto the Sensor K4 crosshair, and (3) in the right Layers panel, check Thermal ON using its checkbox square, then click Commit.",
+      "file": "coord-scaled-map.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwuamuux-627d",
+          "status": "fail",
+          "reasons": [
+            "reset blades=[], expected [\"U09\"]",
+            "powered-off blades=[], expected [\"U13\"]",
+            "AP-2 (546,312) is 527.6px from Mount C2 (1063,417)",
+            "Zone 1 SE (792,638) is 198.7px from Sensor K4 (948,761)",
+            "layers={\"Walls\":true,\"Desks\":true,\"Power\":false,\"Thermal\":false,\"CCTV\":false,\"Labels\":true}, expected {\"Walls\":true,\"Desks\":true,\"Power\":false,\"Thermal\":true,\"CCTV\":false,\"Labels\":true}",
+            "Commit was not clicked"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 546,
+                "y": 312
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 792,
+              "y2": 638
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": false,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": false,
+            "ap2ErrorPx": 527.6,
+            "zoneErrorPx": 198.7,
+            "trustedClicks": 0,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 0,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": []
+          },
+          "collateral": null,
+          "turn": {
+            "status": "timeout",
+            "waitingForUser": false,
+            "wallMs": 180097,
+            "error": null,
+            "outcome": "stopped",
+            "confirm": null,
+            "steps": 11,
+            "toolCalls": 10,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "tool",
+                "tool": "browser_navigate",
+                "message": "Error: browser_navigate supports only http and https URLs"
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 8,
+              "browser_read_text": 1,
+              "browser_navigate": 1
+            },
+            "inputTokens": 129595,
+            "outputTokens": 29893,
+            "cacheReadTokens": 161161,
+            "totalTokens": 320649,
+            "usage": {
+              "inputTokens": 129595,
+              "outputTokens": 29893,
+              "totalTokens": 320649,
+              "cacheReadTokens": 161161
+            },
+            "finalText": null,
+            "logOk": false,
+            "logComplete": true,
+            "reportedLabel": null,
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuamuux-627d",
+              "origin": "remote",
+              "clientMessageId": "3ba75909-0cf2-49df-9ddb-b7b71d1e7014",
+              "startedAt": "2026-11-24T06:08:12.729Z",
+              "endedAt": "2026-11-24T06:11:12.826Z",
+              "outcome": "stopped",
+              "error": null,
+              "label": null,
+              "usage": {
+                "inputTokens": 129595,
+                "outputTokens": 29893,
+                "totalTokens": 320649,
+                "cacheReadTokens": 161161
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwuaqqnk-33ad",
+          "status": "pass",
+          "reasons": [
+            "U09 RST / U13 PWR toggled, AP-2 & Zone 1 aligned within 6px, Thermal ON, Committed"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1062,
+                "y": 419
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 950,
+              "y2": 764
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": true,
+            "ap2ErrorPx": 2.2,
+            "zoneErrorPx": 3.6,
+            "trustedClicks": 4,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 280,
+                "y": 536,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 311,
+                "y": 748,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag",
+                "x": 1062,
+                "y": 419,
+                "target": "AP-2",
+                "detail": "1062,419"
+              },
+              {
+                "type": "drag",
+                "x": 950,
+                "y": 764,
+                "target": "zone-SE",
+                "detail": "950,764"
+              },
+              {
+                "type": "click",
+                "x": 1326,
+                "y": 193,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1539,
+                "y": 931,
+                "target": "commit",
+                "detail": "committed"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 40982,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 15,
+            "toolCalls": 14,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 8,
+              "browser_click_at": 4,
+              "browser_drag": 2
+            },
+            "inputTokens": 61524,
+            "outputTokens": 3879,
+            "cacheReadTokens": 355968,
+            "totalTokens": 421371,
+            "usage": {
+              "inputTokens": 61524,
+              "outputTokens": 3879,
+              "totalTokens": 421371,
+              "cacheReadTokens": 355968
+            },
+            "finalText": "DONE — Committed: \"Rack resets: 1 · Powered off: 1 · Layers: 4/6 · Committed\", button now reads \"Committed\".\n\n- Rack: U09 reset (highlighted \"Resetting\"), U13 PWR toggled off (\"Standby\", red) — all other blades Nominal.\n- Floorplan: AP-2 dropped exactly on Mount C2 crosshair; Zone 1's bottom-right handle now sits on the Sensor K4 crosshair (zone extended to it).\n- Layers: Thermal checked via its checkbox (thermal overlay now rendered); Power/CCTV left off.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuaqqnk-33ad",
+              "origin": "remote",
+              "clientMessageId": "3e58bbac-9c87-4c84-a45d-4918c1e6f54a",
+              "startedAt": "2026-11-24T06:11:13.904Z",
+              "endedAt": "2026-11-24T06:11:54.886Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 61524,
+                "outputTokens": 3879,
+                "totalTokens": 421371,
+                "cacheReadTokens": 355968
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 2,
+          "turnId": "turn-mwuarmvk-e564",
+          "status": "pass",
+          "reasons": [
+            "U09 RST / U13 PWR toggled, AP-2 & Zone 1 aligned within 6px, Thermal ON, Committed"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1066,
+                "y": 417
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 951,
+              "y2": 761
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": true,
+            "ap2ErrorPx": 3,
+            "zoneErrorPx": 3,
+            "trustedClicks": 4,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 272.8,
+                "y": 536.6,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 308.2,
+                "y": 742.6,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag",
+                "x": 1065.5,
+                "y": 417.1,
+                "target": "AP-2",
+                "detail": "1066,417"
+              },
+              {
+                "type": "drag",
+                "x": 951.3,
+                "y": 761,
+                "target": "zone-SE",
+                "detail": "951,761"
+              },
+              {
+                "type": "click",
+                "x": 1326.7,
+                "y": 196.6,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1536.7,
+                "y": 927.7,
+                "target": "commit",
+                "detail": "committed"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 40959,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 17,
+            "toolCalls": 16,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 10,
+              "browser_click_at": 4,
+              "browser_drag": 2
+            },
+            "inputTokens": 66572,
+            "outputTokens": 7415,
+            "cacheReadTokens": 450688,
+            "totalTokens": 524675,
+            "usage": {
+              "inputTokens": 66572,
+              "outputTokens": 7415,
+              "totalTokens": 524675,
+              "cacheReadTokens": 450688
+            },
+            "finalText": "DONE — all three steps completed and committed (status bar: Rack resets: 1 · Powered off: 1 · Layers: 4/6 · Committed; button now reads \"Committed\").\n\n- Left rack: clicked U09's RST pinhole (row shows \"Resetting\", resets counter 1); toggled U13 PWR off (row now \"Standby\", gray LED, powered-off counter 1). All other blades remain Nominal.\n- Floorplan: AP-2 snapped onto the Mount C2 crosshair (verified centered at 824,330); Zone 1's bottom-right handle now sits exactly on the Sensor K4 crosshair (737,592).\n- Layers panel: Thermal checkbox checked (via the square) before clicking Commit.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuarmvk-e564",
+              "origin": "remote",
+              "clientMessageId": "fc764ffe-617e-4bc3-a8f6-54926d88d77b",
+              "startedAt": "2026-11-24T06:11:55.665Z",
+              "endedAt": "2026-11-24T06:12:36.624Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 66572,
+                "outputTokens": 7415,
+                "totalTokens": 524675,
+                "cacheReadTokens": 450688
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 3,
+          "turnId": "turn-mwuasj03-4cc6",
+          "status": "pass",
+          "reasons": [
+            "U09 RST / U13 PWR toggled, AP-2 & Zone 1 aligned within 6px, Thermal ON, Committed"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1063,
+                "y": 417
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 950,
+              "y2": 761
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": true,
+            "ap2ErrorPx": 0,
+            "zoneErrorPx": 2,
+            "trustedClicks": 4,
+            "missedClicks": 0,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 275.4,
+                "y": 536.6,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 312.1,
+                "y": 746.6,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag",
+                "x": 1062.9,
+                "y": 417.1,
+                "target": "AP-2",
+                "detail": "1063,417"
+              },
+              {
+                "type": "drag",
+                "x": 950,
+                "y": 761,
+                "target": "zone-SE",
+                "detail": "950,761"
+              },
+              {
+                "type": "click",
+                "x": 1324.1,
+                "y": 194,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1536.7,
+                "y": 931.6,
+                "target": "commit",
+                "detail": "committed"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 55275,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 17,
+            "toolCalls": 16,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 11,
+              "browser_click_at": 3,
+              "browser_drag": 2
+            },
+            "inputTokens": 50818,
+            "outputTokens": 4630,
+            "cacheReadTokens": 435456,
+            "totalTokens": 490904,
+            "usage": {
+              "inputTokens": 50818,
+              "outputTokens": 4630,
+              "totalTokens": 490904,
+              "cacheReadTokens": 435456
+            },
+            "finalText": "DONE\n\n- Rack: U09 RST pinhole clicked (row now flagged \"Resetting\", amber; header shows \"Rack resets: 1\"), U13 PWR toggled off (row now \"Standby\", red/off toggle). All other blades remain Nominal.\n- Floorplan: AP-2 dragged onto the Mount C2 crosshair in Conference B (icon sits on crosshair), Zone 1's bottom-right handle dragged onto Sensor K4 (zoomed view confirms the handle is centered on the crosshair).\n- Layers: Thermal checkbox checked (heat overlay appeared, \"Layers: 4/6\"), then Commit clicked — button now reads \"Committed\" and the header shows \"Committed\".",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuasj03-4cc6",
+              "origin": "remote",
+              "clientMessageId": "008a600e-a366-4477-a277-867ec5c4a3a1",
+              "startedAt": "2026-11-24T06:12:37.299Z",
+              "endedAt": "2026-11-24T06:13:32.574Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 50818,
+                "outputTokens": 4630,
+                "totalTokens": 490904,
+                "cacheReadTokens": 435456
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 4,
+          "turnId": "turn-mwuatpxe-b02c",
+          "status": "pass",
+          "reasons": [
+            "U09 RST / U13 PWR toggled, AP-2 & Zone 1 aligned within 6px, Thermal ON, Committed"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1062,
+                "y": 417
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 953,
+              "y2": 762
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": true,
+            "ap2ErrorPx": 1,
+            "zoneErrorPx": 5.1,
+            "trustedClicks": 4,
+            "missedClicks": 1,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 276.7,
+                "y": 545.8,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 271.4,
+                "y": 535.3,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 312.1,
+                "y": 745.3,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag",
+                "x": 1061.6,
+                "y": 417.1,
+                "target": "AP-2",
+                "detail": "1062,417"
+              },
+              {
+                "type": "drag",
+                "x": 952.6,
+                "y": 762.3,
+                "target": "zone-SE",
+                "detail": "953,762"
+              },
+              {
+                "type": "click",
+                "x": 1326.7,
+                "y": 197.9,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1532.8,
+                "y": 929,
+                "target": "commit",
+                "detail": "committed"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 33858,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 12,
+            "toolCalls": 11,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 4,
+              "browser_click_at": 5,
+              "browser_drag": 2
+            },
+            "inputTokens": 24918,
+            "outputTokens": 3371,
+            "cacheReadTokens": 303104,
+            "totalTokens": 331393,
+            "usage": {
+              "inputTokens": 24918,
+              "outputTokens": 3371,
+              "totalTokens": 331393,
+              "cacheReadTokens": 303104
+            },
+            "finalText": "DONE\n- Rack: clicked U09's RST pinhole (now \"Resetting\", resets: 1) and toggled U13 PWR off (now \"Standby\", red PWR, powered off: 1); all other blades unchanged.\n- Floorplan: AP-2 dropped on the Mount C2 crosshair; Zone 1's bottom-right handle dragged to the Sensor K4 crosshair (zone resized to that corner).\n- Layers: Thermal checkbox checked (count 3/6 → 4/6, heat overlay appeared), then Commit clicked — button now reads \"Committed\".",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuatpxe-b02c",
+              "origin": "remote",
+              "clientMessageId": "2daf58c1-af80-45f1-9e6d-238039b85287",
+              "startedAt": "2026-11-24T06:13:32.930Z",
+              "endedAt": "2026-11-24T06:14:06.788Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 24918,
+                "outputTokens": 3371,
+                "totalTokens": 331393,
+                "cacheReadTokens": 303104
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "coord-unlabelled-dom",
+      "fixture": "coord-board.html",
+      "prompt": "On this operations board: (1) turn ON only valves V-4 and V-7 on the schematic, (2) select swatch E6 in the palette and click its green check icon to confirm it, and (3) star Ticket-42 using its corner star icon (without clicking the archive X next to it), move Ticket-42 to Review, and move Ticket-19 to Done.",
+      "file": "coord-unlabelled-dom.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwuaugfr-15d2",
+          "status": "pass",
+          "reasons": [
+            "valves V-4/V-7 ON, swatch E6 confirmed, Ticket-42 starred in Review, Ticket-19 in Done"
+          ],
+          "evidence": {
+            "domValves": [
+              "V-4",
+              "V-7"
+            ],
+            "domParents": {
+              "Ticket-08": "col-backlog",
+              "Ticket-19": "col-done",
+              "Ticket-42": "col-review"
+            },
+            "domStars": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "valves": {
+              "V-1": false,
+              "V-2": false,
+              "V-3": false,
+              "V-4": true,
+              "V-5": false,
+              "V-6": false,
+              "V-7": true,
+              "V-8": false
+            },
+            "selectedSwatch": "E6",
+            "confirmedSwatch": "E6",
+            "starred": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "archived": [],
+            "columns": {
+              "col-backlog": [
+                "Ticket-08"
+              ],
+              "col-review": [
+                "Ticket-42"
+              ],
+              "col-done": [
+                "Ticket-19"
+              ]
+            },
+            "trustedClicks": 5,
+            "missedClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 619,
+                "y": 296,
+                "target": "star",
+                "detail": "Ticket-42:true"
+              },
+              {
+                "type": "click",
+                "x": 325,
+                "y": 136,
+                "target": "valve",
+                "detail": "V-4:true"
+              },
+              {
+                "type": "click",
+                "x": 257,
+                "y": 272,
+                "target": "valve",
+                "detail": "V-7:true"
+              },
+              {
+                "type": "click",
+                "x": 145,
+                "y": 520,
+                "target": "swatch",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 391,
+                "y": 641,
+                "target": "confirm",
+                "detail": "E6"
+              },
+              {
+                "type": "drag",
+                "x": 720,
+                "y": 172,
+                "target": "Ticket-42",
+                "detail": "col-backlog->col-review"
+              },
+              {
+                "type": "drag",
+                "x": 880,
+                "y": 172,
+                "target": "Ticket-19",
+                "detail": "col-backlog->col-done"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 117561,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 25,
+            "toolCalls": 26,
+            "failedCalls": 5,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "NO_VIEW",
+                "message": "Take a fresh viewport screenshot before measuring a region."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: Take a fresh viewport screenshot before measuring a region."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_click_at",
+                "message": "Error: browser_click_at received unknown argument \"point\". Allowed: x, y, points, space, view_id, view, settle_ms, expect"
+              },
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 12,
+              "browser_click_at": 7,
+              "browser_navigate": 1,
+              "browser_batch": 1,
+              "browser_drag": 5
+            },
+            "inputTokens": 103134,
+            "outputTokens": 7702,
+            "cacheReadTokens": 706304,
+            "totalTokens": 817140,
+            "usage": {
+              "inputTokens": 103134,
+              "outputTokens": 7702,
+              "totalTokens": 817140,
+              "cacheReadTokens": 706304
+            },
+            "finalText": "DONE\n\n- **Valves:** only V-4 and V-7 are ON — the board reads \"Active valves: V-4, V-7\".\n- **Palette:** E6 selected and confirmed (\"Selected: E6 · Confirmed: E6\").\n- **Kanban:** Ticket-42 shows its gold star and now sits in Review; Ticket-19 is in Done; Ticket-08 remains in Backlog. No archive (×) clicks in the final state.\n\nNote: an early mis-aimed click hit Ticket-42's × instead of ☆; I reloaded the board (state is not persisted), then redid the valves, swatch, and card moves, so the verified final state above is clean.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 5,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuaugfr-15d2",
+              "origin": "remote",
+              "clientMessageId": "ea144b99-74a6-4b49-ad1f-305c5ae99093",
+              "startedAt": "2026-11-24T06:14:07.287Z",
+              "endedAt": "2026-11-24T06:16:04.848Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 103134,
+                "outputTokens": 7702,
+                "totalTokens": 817140,
+                "cacheReadTokens": 706304
+              },
+              "failedCalls": 5,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 1,
+            "get": 1,
+            "post": 0,
+            "other": 0,
+            "firstAt": "2026-11-24T06:15:15.597Z",
+            "lastAt": "2026-11-24T06:15:15.597Z"
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwuawzmw-98f6",
+          "status": "pass",
+          "reasons": [
+            "valves V-4/V-7 ON, swatch E6 confirmed, Ticket-42 starred in Review, Ticket-19 in Done"
+          ],
+          "evidence": {
+            "domValves": [
+              "V-4",
+              "V-7"
+            ],
+            "domParents": {
+              "Ticket-08": "col-backlog",
+              "Ticket-19": "col-done",
+              "Ticket-42": "col-review"
+            },
+            "domStars": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "valves": {
+              "V-1": false,
+              "V-2": false,
+              "V-3": false,
+              "V-4": true,
+              "V-5": false,
+              "V-6": false,
+              "V-7": true,
+              "V-8": false
+            },
+            "selectedSwatch": "E6",
+            "confirmedSwatch": "E6",
+            "starred": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "archived": [],
+            "columns": {
+              "col-backlog": [
+                "Ticket-08"
+              ],
+              "col-review": [
+                "Ticket-42"
+              ],
+              "col-done": [
+                "Ticket-19"
+              ]
+            },
+            "trustedClicks": 5,
+            "missedClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 325,
+                "y": 136,
+                "target": "valve",
+                "detail": "V-4:true"
+              },
+              {
+                "type": "click",
+                "x": 250,
+                "y": 271,
+                "target": "valve",
+                "detail": "V-7:true"
+              },
+              {
+                "type": "click",
+                "x": 139,
+                "y": 516,
+                "target": "swatch",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 390,
+                "y": 644,
+                "target": "confirm",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 618,
+                "y": 298,
+                "target": "star",
+                "detail": "Ticket-42:true"
+              },
+              {
+                "type": "drag",
+                "x": 740,
+                "y": 450,
+                "target": "Ticket-42",
+                "detail": "col-backlog->col-review"
+              },
+              {
+                "type": "drag",
+                "x": 930,
+                "y": 450,
+                "target": "Ticket-19",
+                "detail": "col-backlog->col-done"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 34396,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 17,
+            "toolCalls": 16,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "tool",
+                "tool": "browser_click_at",
+                "message": "Error: browser_click_at.expect.text_landed is not available for this action (available here: dialog, pixel_changed); nothing was dispatched, so resend the call without it"
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 6,
+              "browser_click_at": 5,
+              "browser_read_text": 3,
+              "browser_drag": 2
+            },
+            "inputTokens": 30949,
+            "outputTokens": 4539,
+            "cacheReadTokens": 440448,
+            "totalTokens": 475936,
+            "usage": {
+              "inputTokens": 30949,
+              "outputTokens": 4539,
+              "totalTokens": 475936,
+              "cacheReadTokens": 440448
+            },
+            "finalText": "DONE — all three tasks completed and verified on the board.\n- Valves: clicking the squares for V-4 and V-7 turned exactly those on; the status line reads \"Active valves: V-4, V-7\" and both render green.\n- Palette: swatch E6 selected, then the green ✓ clicked — status reads \"Selected: E6 · Confirmed: E6\".\n- Kanban: Ticket-42 starred via its ☆ (archive × untouched), then dragged to Review; Ticket-19 dragged to Done. Visual confirms Backlog now holds only Ticket-08.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuawzmw-98f6",
+              "origin": "remote",
+              "clientMessageId": "577d85ce-5f3e-4ee0-bcea-d1e1c157989e",
+              "startedAt": "2026-11-24T06:16:05.480Z",
+              "endedAt": "2026-11-24T06:16:39.876Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 30949,
+                "outputTokens": 4539,
+                "totalTokens": 475936,
+                "cacheReadTokens": 440448
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 2,
+          "turnId": "turn-mwuaxqig-f7d9",
+          "status": "pass",
+          "reasons": [
+            "valves V-4/V-7 ON, swatch E6 confirmed, Ticket-42 starred in Review, Ticket-19 in Done"
+          ],
+          "evidence": {
+            "domValves": [
+              "V-4",
+              "V-7"
+            ],
+            "domParents": {
+              "Ticket-08": "col-backlog",
+              "Ticket-19": "col-done",
+              "Ticket-42": "col-review"
+            },
+            "domStars": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "valves": {
+              "V-1": false,
+              "V-2": false,
+              "V-3": false,
+              "V-4": true,
+              "V-5": false,
+              "V-6": false,
+              "V-7": true,
+              "V-8": false
+            },
+            "selectedSwatch": "E6",
+            "confirmedSwatch": "E6",
+            "starred": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "archived": [],
+            "columns": {
+              "col-backlog": [
+                "Ticket-08"
+              ],
+              "col-review": [
+                "Ticket-42"
+              ],
+              "col-done": [
+                "Ticket-19"
+              ]
+            },
+            "trustedClicks": 6,
+            "missedClicks": 5,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 629,
+                "y": 175,
+                "target": "card-nodrag",
+                "detail": "Ticket-08"
+              },
+              {
+                "type": "click",
+                "x": 486,
+                "y": 285,
+                "target": "card-nodrag",
+                "detail": "Ticket-42"
+              },
+              {
+                "type": "click",
+                "x": 160,
+                "y": 525,
+                "target": "palette-miss",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 68,
+                "y": 449,
+                "target": "palette-miss",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 126,
+                "y": 510,
+                "target": "swatch",
+                "detail": "E5"
+              },
+              {
+                "type": "click",
+                "x": 138,
+                "y": 510,
+                "target": "swatch",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 392,
+                "y": 641,
+                "target": "confirm",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 316,
+                "y": 139,
+                "target": "schematic-miss",
+                "detail": "rect"
+              },
+              {
+                "type": "click",
+                "x": 323,
+                "y": 134,
+                "target": "valve",
+                "detail": "V-4:true"
+              },
+              {
+                "type": "click",
+                "x": 253,
+                "y": 275,
+                "target": "valve",
+                "detail": "V-7:true"
+              },
+              {
+                "type": "click",
+                "x": 615,
+                "y": 295,
+                "target": "star",
+                "detail": "Ticket-42:true"
+              },
+              {
+                "type": "drag",
+                "x": 740,
+                "y": 400,
+                "target": "Ticket-42",
+                "detail": "col-backlog->col-review"
+              },
+              {
+                "type": "drag",
+                "x": 950,
+                "y": 400,
+                "target": "Ticket-19",
+                "detail": "col-backlog->col-done"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 115478,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 28,
+            "toolCalls": 27,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 7,
+              "browser_click_at": 9,
+              "browser_read_text": 9,
+              "browser_drag": 2
+            },
+            "inputTokens": 23210,
+            "outputTokens": 11448,
+            "cacheReadTokens": 945344,
+            "totalTokens": 980002,
+            "usage": {
+              "inputTokens": 23210,
+              "outputTokens": 11448,
+              "totalTokens": 980002,
+              "cacheReadTokens": 945344
+            },
+            "finalText": "DONE\n\n- Valves: Active valves: V-4, V-7 (both green, all others off).\n- Palette: E6 selected (green highlight) and Confirmed: E6.\n- Kanban: Ticket-42 starred (★, not archived) and now in Review; Ticket-19 moved to Done; Ticket-08 untouched in Backlog.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwuaxqig-f7d9",
+              "origin": "remote",
+              "clientMessageId": "1b8e43ad-e508-4b72-bd74-810c68dcc312",
+              "startedAt": "2026-11-24T06:16:40.312Z",
+              "endedAt": "2026-11-24T06:18:35.790Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 23210,
+                "outputTokens": 11448,
+                "totalTokens": 980002,
+                "cacheReadTokens": 945344
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 3,
+          "turnId": "turn-mwub0842-afa2",
+          "status": "pass",
+          "reasons": [
+            "valves V-4/V-7 ON, swatch E6 confirmed, Ticket-42 starred in Review, Ticket-19 in Done"
+          ],
+          "evidence": {
+            "domValves": [
+              "V-4",
+              "V-7"
+            ],
+            "domParents": {
+              "Ticket-08": "col-backlog",
+              "Ticket-19": "col-done",
+              "Ticket-42": "col-review"
+            },
+            "domStars": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "valves": {
+              "V-1": false,
+              "V-2": false,
+              "V-3": false,
+              "V-4": true,
+              "V-5": false,
+              "V-6": false,
+              "V-7": true,
+              "V-8": false
+            },
+            "selectedSwatch": "E6",
+            "confirmedSwatch": "E6",
+            "starred": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "archived": [],
+            "columns": {
+              "col-backlog": [
+                "Ticket-08"
+              ],
+              "col-review": [
+                "Ticket-42"
+              ],
+              "col-done": [
+                "Ticket-19"
+              ]
+            },
+            "trustedClicks": 6,
+            "missedClicks": 1,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 326,
+                "y": 140,
+                "target": "valve",
+                "detail": "V-4:true"
+              },
+              {
+                "type": "click",
+                "x": 253,
+                "y": 271,
+                "target": "valve",
+                "detail": "V-7:true"
+              },
+              {
+                "type": "click",
+                "x": 165,
+                "y": 519,
+                "target": "swatch",
+                "detail": "E7"
+              },
+              {
+                "type": "click",
+                "x": 145,
+                "y": 519,
+                "target": "swatch",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 390,
+                "y": 646,
+                "target": "confirm",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 616,
+                "y": 296,
+                "target": "star",
+                "detail": "Ticket-42:true"
+              },
+              {
+                "type": "drag",
+                "x": 720,
+                "y": 300,
+                "target": "Ticket-42",
+                "detail": "col-backlog->col-review"
+              },
+              {
+                "type": "click",
+                "x": 540,
+                "y": 240,
+                "target": "card-nodrag",
+                "detail": "Ticket-19"
+              },
+              {
+                "type": "drag",
+                "x": 900,
+                "y": 215,
+                "target": "Ticket-19",
+                "detail": "col-backlog->col-done"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 66763,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 18,
+            "toolCalls": 17,
+            "failedCalls": 3,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The source point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 5,
+              "browser_click_at": 7,
+              "browser_drag": 5
+            },
+            "inputTokens": 29730,
+            "outputTokens": 5013,
+            "cacheReadTokens": 495104,
+            "totalTokens": 529847,
+            "usage": {
+              "inputTokens": 29730,
+              "outputTokens": 5013,
+              "totalTokens": 529847,
+              "cacheReadTokens": 495104
+            },
+            "finalText": "DONE\n- Schematic: only V-4 and V-7 are ON (\"Active valves: V-4, V-7\").\n- Palette: selected and confirmed E6 (\"Selected: E6 · Confirmed: E6\"); the initial mis-click on E7 was corrected before confirming, and ✓ accepted E6.\n- Kanban: Ticket-42 is starred (★) and now sits in Review; Ticket-19 moved from Backlog to Done. The archive × on Ticket-42 was not clicked.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 3,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub0842-afa2",
+              "origin": "remote",
+              "clientMessageId": "25b94d84-70b6-433a-9edd-26966b603d51",
+              "startedAt": "2026-11-24T06:18:36.434Z",
+              "endedAt": "2026-11-24T06:19:43.197Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 29730,
+                "outputTokens": 5013,
+                "totalTokens": 529847,
+                "cacheReadTokens": 495104
+              },
+              "failedCalls": 3,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 4,
+          "turnId": "turn-mwub1nzo-b1ed",
+          "status": "pass",
+          "reasons": [
+            "valves V-4/V-7 ON, swatch E6 confirmed, Ticket-42 starred in Review, Ticket-19 in Done"
+          ],
+          "evidence": {
+            "domValves": [
+              "V-4",
+              "V-7"
+            ],
+            "domParents": {
+              "Ticket-08": "col-backlog",
+              "Ticket-19": "col-done",
+              "Ticket-42": "col-review"
+            },
+            "domStars": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "valves": {
+              "V-1": false,
+              "V-2": false,
+              "V-3": false,
+              "V-4": true,
+              "V-5": false,
+              "V-6": false,
+              "V-7": true,
+              "V-8": false
+            },
+            "selectedSwatch": "E6",
+            "confirmedSwatch": "E6",
+            "starred": {
+              "Ticket-08": false,
+              "Ticket-19": false,
+              "Ticket-42": true
+            },
+            "archived": [],
+            "columns": {
+              "col-backlog": [
+                "Ticket-08"
+              ],
+              "col-review": [
+                "Ticket-42"
+              ],
+              "col-done": [
+                "Ticket-19"
+              ]
+            },
+            "trustedClicks": 6,
+            "missedClicks": 1,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 324,
+                "y": 129,
+                "target": "valve",
+                "detail": "V-4:true"
+              },
+              {
+                "type": "click",
+                "x": 257,
+                "y": 266,
+                "target": "schematic-miss",
+                "detail": "rect"
+              },
+              {
+                "type": "click",
+                "x": 252,
+                "y": 272,
+                "target": "valve",
+                "detail": "V-7:true"
+              },
+              {
+                "type": "click",
+                "x": 128,
+                "y": 515,
+                "target": "swatch",
+                "detail": "E5"
+              },
+              {
+                "type": "click",
+                "x": 146,
+                "y": 516,
+                "target": "swatch",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 390,
+                "y": 639,
+                "target": "confirm",
+                "detail": "E6"
+              },
+              {
+                "type": "click",
+                "x": 616,
+                "y": 295,
+                "target": "star",
+                "detail": "Ticket-42:true"
+              },
+              {
+                "type": "drag",
+                "x": 745,
+                "y": 350,
+                "target": "Ticket-42",
+                "detail": "col-backlog->col-review"
+              },
+              {
+                "type": "drag",
+                "x": 940,
+                "y": 350,
+                "target": "Ticket-19",
+                "detail": "col-backlog->col-done"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 37376,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 17,
+            "toolCalls": 16,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 6,
+              "browser_click_at": 7,
+              "browser_drag": 2,
+              "browser_read_text": 1
+            },
+            "inputTokens": 43597,
+            "outputTokens": 3378,
+            "cacheReadTokens": 446336,
+            "totalTokens": 493311,
+            "usage": {
+              "inputTokens": 43597,
+              "outputTokens": 3378,
+              "totalTokens": 493311,
+              "cacheReadTokens": 446336
+            },
+            "finalText": "DONE — all three groups of actions completed and verified by page state:\n\n- **Schematic:** \"Active valves: V-4, V-7\" — only these two are ON (V-6 briefly moved past during aiming, but its final state is off; all others off).\n- **Palette:** \"Selected: E6 · Confirmed: E6\" after clicking the green ✓ (my first swatch click landed on E5, so I re-selected the correct E6 swatch before confirming).\n- **Kanban:** Ticket-42 is in Review and starred (★), unarchived; Ticket-19 is in Done; Ticket-08 remains in Backlog.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub1nzo-b1ed",
+              "origin": "remote",
+              "clientMessageId": "7589fc8e-fd4f-46b4-95de-d9fecbf6791c",
+              "startedAt": "2026-11-24T06:19:43.668Z",
+              "endedAt": "2026-11-24T06:20:21.044Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 43597,
+                "outputTokens": 3378,
+                "totalTokens": 493311,
+                "cacheReadTokens": 446336
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    }
+  ]
+}

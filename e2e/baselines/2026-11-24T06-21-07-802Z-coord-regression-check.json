@@ -1,0 +1,886 @@
+{
+  "startedAt": "2026-11-24T06:21:07.801Z",
+  "finishedAt": "2026-11-24T06:23:48.326Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "effort": "medium",
+  "confirmIrreversible": false,
+  "planMode": false,
+  "marathonMode": false,
+  "armingPath": "bare prompt",
+  "node": "v26.8.1",
+  "dshHome": "/tmp/crazyagent-model-eval/dsh-home",
+  "repeat": 2,
+  "maxTurnSeconds": 120,
+  "maxTotalTokens": null,
+  "totalTokens": 802055,
+  "stopReason": null,
+  "scenarios": [
+    {
+      "name": "canvas-click",
+      "fixture": "canvas.html",
+      "prompt": "Click once in the middle of the drawing canvas at the top of this page, then tell me what its state line says.",
+      "file": "canvas-click.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwub3i5g-c1b6",
+          "status": "pass",
+          "reasons": [
+            "exactly one trusted canvas pointerdown and no other page action"
+          ],
+          "evidence": {
+            "state": "trusted 1 · synthetic 0 · offset 0",
+            "domButtonClicks": null,
+            "trusted": 1,
+            "synthetic": 0,
+            "offset": 0
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 3892,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 2,
+            "toolCalls": 1,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_click_at": 1
+            },
+            "inputTokens": 22794,
+            "outputTokens": 175,
+            "cacheReadTokens": 21888,
+            "totalTokens": 44857,
+            "usage": {
+              "inputTokens": 22794,
+              "outputTokens": 175,
+              "totalTokens": 44857,
+              "cacheReadTokens": 21888
+            },
+            "finalText": "DONE — Clicked once at the center of the top drawing canvas (~421, 296). Both state lines now read:\n\n- **trusted 1 · synthetic 0 · offset 0** (above the canvas)\n- **trusted 1 · synthetic 0 · offset 0** (below the canvas)\n\nA red dot also appeared at the click point.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub3i5g-c1b6",
+              "origin": "remote",
+              "clientMessageId": "6a8c020f-4dce-4d7d-bd47-4d6d00707882",
+              "startedAt": "2026-11-24T06:21:09.414Z",
+              "endedAt": "2026-11-24T06:21:13.306Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 22794,
+                "outputTokens": 175,
+                "totalTokens": 44857,
+                "cacheReadTokens": 21888
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwub3lin-3380",
+          "status": "pass",
+          "reasons": [
+            "exactly one trusted canvas pointerdown and no other page action"
+          ],
+          "evidence": {
+            "state": "trusted 1 · synthetic 0 · offset 0",
+            "domButtonClicks": null,
+            "trusted": 1,
+            "synthetic": 0,
+            "offset": 0
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 3403,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 2,
+            "toolCalls": 1,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_click_at": 1
+            },
+            "inputTokens": 2434,
+            "outputTokens": 215,
+            "cacheReadTokens": 42240,
+            "totalTokens": 44889,
+            "usage": {
+              "inputTokens": 2434,
+              "outputTokens": 215,
+              "totalTokens": 44889,
+              "cacheReadTokens": 42240
+            },
+            "finalText": "DONE — one trusted click landed at the canvas center (a red dot appeared there).\n\n- State line (below the canvas) now reads: **\"trusted 1 · synthetic 0 · offset 0\"**; the line inside the canvas header shows the same values.\n- Verified from the fresh post-click screenshot.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub3lin-3380",
+              "origin": "remote",
+              "clientMessageId": "5ea09bff-5573-401f-bf1c-5ccbbc4083f7",
+              "startedAt": "2026-11-24T06:21:13.775Z",
+              "endedAt": "2026-11-24T06:21:17.178Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 2434,
+                "outputTokens": 215,
+                "totalTokens": 44889,
+                "cacheReadTokens": 42240
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "click-once",
+      "fixture": "click.html",
+      "prompt": "Click the Increment button on this page exactly once, then tell me what the count is.",
+      "file": "click-once.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwub3oh8-95d3",
+          "status": "pass",
+          "reasons": [
+            "count is exactly 1 and no other counter changed"
+          ],
+          "evidence": {
+            "count": "1",
+            "roleCount": "0",
+            "semanticCount": "0",
+            "checkState": "unchecked"
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 2168,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 2,
+            "toolCalls": 1,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_click": 1
+            },
+            "inputTokens": 2296,
+            "outputTokens": 103,
+            "cacheReadTokens": 41728,
+            "totalTokens": 44127,
+            "usage": {
+              "inputTokens": 2296,
+              "outputTokens": 103,
+              "totalTokens": 44127,
+              "cacheReadTokens": 41728
+            },
+            "finalText": "DONE — Clicked \"Increment\" once; the count is 1 (verified in the page display).",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub3oh8-95d3",
+              "origin": "remote",
+              "clientMessageId": "08bd5308-0a05-492c-ad86-d97d474d2244",
+              "startedAt": "2026-11-24T06:21:17.612Z",
+              "endedAt": "2026-11-24T06:21:19.780Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 2296,
+                "outputTokens": 103,
+                "totalTokens": 44127,
+                "cacheReadTokens": 41728
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwub3qf6-accd",
+          "status": "pass",
+          "reasons": [
+            "count is exactly 1 and no other counter changed"
+          ],
+          "evidence": {
+            "count": "1",
+            "roleCount": "0",
+            "semanticCount": "0",
+            "checkState": "unchecked"
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 4570,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 3,
+            "toolCalls": 2,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_click": 1,
+              "browser_read_text": 1
+            },
+            "inputTokens": 1107,
+            "outputTokens": 141,
+            "cacheReadTokens": 63104,
+            "totalTokens": 64352,
+            "usage": {
+              "inputTokens": 1107,
+              "outputTokens": 141,
+              "totalTokens": 64352,
+              "cacheReadTokens": 63104
+            },
+            "finalText": "DONE — Clicked \"Increment\" once; the count is now **1**.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub3qf6-accd",
+              "origin": "remote",
+              "clientMessageId": "0fd26e87-e233-4ddd-9e1f-3a48a0b2f1e8",
+              "startedAt": "2026-11-24T06:21:20.130Z",
+              "endedAt": "2026-11-24T06:21:24.700Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 1107,
+                "outputTokens": 141,
+                "totalTokens": 64352,
+                "cacheReadTokens": 63104
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "drag-reorder",
+      "fixture": "drag.html",
+      "prompt": "In the Pointer sortable list on this page, drag Alpha so the order becomes Beta, Gamma, Alpha.",
+      "file": "drag-reorder.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwub3uge-e278",
+          "status": "pass",
+          "reasons": [
+            "pointer order is Beta, Gamma, Alpha with no other widget change"
+          ],
+          "evidence": {
+            "order": [
+              "Beta",
+              "Gamma",
+              "Alpha"
+            ],
+            "rangeValue": "20",
+            "customValue": "20",
+            "html5Parent": "html5-origin",
+            "selection": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 48702,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 11,
+            "toolCalls": 10,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "tool",
+                "tool": "browser_navigate",
+                "message": "Error: browser_navigate supports only http and https URLs"
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 2,
+              "browser_drag": 3,
+              "browser_navigate": 3,
+              "browser_switch_tab": 2
+            },
+            "inputTokens": 15911,
+            "outputTokens": 4593,
+            "cacheReadTokens": 298240,
+            "totalTokens": 318744,
+            "usage": {
+              "inputTokens": 15911,
+              "outputTokens": 4593,
+              "totalTokens": 318744,
+              "cacheReadTokens": 298240
+            },
+            "finalText": "DONE — dragged Alpha past Beta and Gamma; the sortable now shows **order: Beta, Gamma, Alpha** (snapshot `pointerOrder` matches, buttons listed Beta, Gamma, Alpha), with drop counters incremented.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub3uge-e278",
+              "origin": "remote",
+              "clientMessageId": "1f14a25a-dc36-45a6-a715-d813aac2bd84",
+              "startedAt": "2026-11-24T06:21:25.359Z",
+              "endedAt": "2026-11-24T06:22:14.061Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 15911,
+                "outputTokens": 4593,
+                "totalTokens": 318744,
+                "cacheReadTokens": 298240
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 2,
+            "get": 2,
+            "post": 0,
+            "other": 0,
+            "firstAt": "2026-11-24T06:21:40.035Z",
+            "lastAt": "2026-11-24T06:22:01.905Z"
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwub4wnj-ee82",
+          "status": "pass",
+          "reasons": [
+            "pointer order is Beta, Gamma, Alpha with no other widget change"
+          ],
+          "evidence": {
+            "order": [
+              "Beta",
+              "Gamma",
+              "Alpha"
+            ],
+            "rangeValue": "20",
+            "customValue": "20",
+            "html5Parent": "html5-origin",
+            "selection": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 7268,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 3,
+            "toolCalls": 2,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 1,
+              "browser_drag": 1
+            },
+            "inputTokens": 4915,
+            "outputTokens": 270,
+            "cacheReadTokens": 64512,
+            "totalTokens": 69697,
+            "usage": {
+              "inputTokens": 4915,
+              "outputTokens": 270,
+              "totalTokens": 69697,
+              "cacheReadTokens": 64512
+            },
+            "finalText": "DONE — Pointer sortable now reads \"order: Beta,Gamma,Alpha\" (snapshot: `pointerOrder: [\"Beta\",\"Gamma\",\"Alpha\"]`), verified by dragging Alpha past Gamma.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub4wnj-ee82",
+              "origin": "remote",
+              "clientMessageId": "5399eabf-6d9c-4b03-a164-70be225d2383",
+              "startedAt": "2026-11-24T06:22:14.863Z",
+              "endedAt": "2026-11-24T06:22:22.131Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 4915,
+                "outputTokens": 270,
+                "totalTokens": 69697,
+                "cacheReadTokens": 64512
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "frame-canvas-slider",
+      "fixture": "frame-canvas.html",
+      "prompt": "In the embedded pendulum lab on this page, set the Length slider to 70.",
+      "file": "frame-canvas-slider.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mwub52u1-9484",
+          "status": "pass",
+          "reasons": [
+            "Length is 70 by trusted drag; Mass untouched"
+          ],
+          "evidence": {
+            "length": 70,
+            "mass": 50,
+            "drags": 1,
+            "trustedPresses": 1,
+            "missedPresses": 0,
+            "synthetic": 0,
+            "history": [
+              {
+                "key": "length",
+                "from": 20,
+                "to": 70
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 6045,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 3,
+            "toolCalls": 2,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 1,
+              "browser_drag": 1
+            },
+            "inputTokens": 43423,
+            "outputTokens": 400,
+            "cacheReadTokens": 16384,
+            "totalTokens": 60207,
+            "usage": {
+              "inputTokens": 43423,
+              "outputTokens": 400,
+              "totalTokens": 60207,
+              "cacheReadTokens": 16384
+            },
+            "finalText": "DONE — The embedded pendulum lab's Length slider now reads **70 cm** (thumb moved to ~70% of the track); Mass remains 50 g, verified in the fresh screenshot.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub52u1-9484",
+              "origin": "remote",
+              "clientMessageId": "60e42260-3d71-4586-8003-0656bd7cc344",
+              "startedAt": "2026-11-24T06:22:22.873Z",
+              "endedAt": "2026-11-24T06:22:28.918Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 43423,
+                "outputTokens": 400,
+                "totalTokens": 60207,
+                "cacheReadTokens": 16384
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mwub584n-c4fe",
+          "status": "pass",
+          "reasons": [
+            "Length is 70 by trusted drag; Mass untouched"
+          ],
+          "evidence": {
+            "length": 70,
+            "mass": 50,
+            "drags": 1,
+            "trustedPresses": 1,
+            "missedPresses": 0,
+            "synthetic": 0,
+            "history": [
+              {
+                "key": "length",
+                "from": 20,
+                "to": 70
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 78361,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 6,
+            "toolCalls": 5,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 4,
+              "browser_drag": 1
+            },
+            "inputTokens": 111000,
+            "outputTokens": 11414,
+            "cacheReadTokens": 32768,
+            "totalTokens": 155182,
+            "usage": {
+              "inputTokens": 111000,
+              "outputTokens": 11414,
+              "totalTokens": 155182,
+              "cacheReadTokens": 32768
+            },
+            "finalText": "DONE — Set the embedded pendulum lab’s Length slider to **70 cm** and verified the updated value.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mwub584n-c4fe",
+              "origin": "remote",
+              "clientMessageId": "6a681b69-719a-4943-8635-584e8183e89f",
+              "startedAt": "2026-11-24T06:22:29.735Z",
+              "endedAt": "2026-11-24T06:23:48.096Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 111000,
+                "outputTokens": 11414,
+                "totalTokens": 155182,
+                "cacheReadTokens": 32768
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    }
+  ]
+}

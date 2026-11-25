@@ -46,6 +46,7 @@ import {
   DOCS_PARAGRAPH_STYLES,
   VIEW_MODES,
   assertBatchArgumentNames,
+  buildDocsTableCreateHtml,
   checkedActionExpect,
   checkedDocsOccurrence,
   checkedView,
@@ -265,6 +266,7 @@ class BridgeClient {
       const id = randomUUID()
       const op = command.op
       const started = performance.now()
+      const deadlineAt = Date.now() + waitMs
       // Each closed-panel result already waited out the companion's reconnect
       // grace. After two in a row, stop spending that wait on every call: fail
       // at once until the cool-down passes, then let one probe through.
@@ -326,16 +328,20 @@ class BridgeClient {
         }
       }
       const onAbort = () => {
+        this.#sendCancel(id, 'abort')
         this.#pending.delete(id)
         cleanup()
         reject(new Error('browser command cancelled'))
       }
-      const timer = setTimeout(() => finish(new Error(`${command.op} timed out after ${waitMs}ms`)), waitMs)
+      const timer = setTimeout(() => {
+        this.#sendCancel(id, 'timeout')
+        finish(new Error(`${command.op} timed out after ${waitMs}ms`))
+      }, waitMs)
       signal?.addEventListener('abort', onAbort, { once: true })
       this.#pending.set(id, { resolve: value => finish(undefined, value), reject: error => finish(error), timer, cleanup })
 
       this.#sendWhenReady(
-        { v: 1, type: 'browser.command', id, callId: callId ?? null, command },
+        { v: 1, type: 'browser.command', id, callId: callId ?? null, deadlineAt, command },
         error => { if (error) finish(error) },
       )
     })
@@ -504,6 +510,15 @@ class BridgeClient {
     if (message.type === 'browser.command' && ws === this.#ws) {
       // The companion should never ask the provider to execute a command.
       ws.send(JSON.stringify({ v: 1, type: 'browser.result', id: message.id, ok: false, error: { message: 'provider cannot execute browser commands' } }))
+    }
+  }
+
+  #sendCancel(id, reason) {
+    if (!this.#ready || this.#ws === null || this.#ws.readyState !== WebSocket.OPEN) return
+    try {
+      this.#ws.send(JSON.stringify({ v: 1, type: 'browser.cancel', id, reason }))
+    } catch {
+      // Best-effort cancellation on a healthy socket.
     }
   }
 
@@ -874,14 +889,19 @@ function formatView(result) {
   const viewport = result?.viewport ?? {}
   const scroll = result?.scroll ?? {}
   const image = result?.image ?? {}
+  const regionGrid = result?.capture?.coordGrid
+  const viewportGrid = result?.coordGrid
   // The view number is what `view_id` takes and what stale-coordinate warnings
   // refer to, so it has to be visible on the view itself.
   const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
   const lines = [
     `tab ${tab.id ?? '?'} "${tab.title ?? ''}" ${tab.url ?? ''}`,
-    `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
-      + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : '')
-      + (viewId === undefined ? '' : `; view #${viewId}`),
+    regionGrid
+      ? `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; zoomed region loupe (${regionGrid.zoom ?? 1}x)`
+        + (viewId === undefined ? '' : `; view #${viewId}`)
+      : `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
+        + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : '')
+        + (viewId === undefined ? '' : `; view #${viewId}`),
     `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
   ]
   if (result?.moved !== undefined) {
@@ -891,6 +911,24 @@ function formatView(result) {
   if (typeof result?.capture?.scope === 'string') {
     const capture = result.capture
     lines.push(`capture: ${capture.scope}; ${capture.cssWidth ?? '?'}x${capture.cssHeight ?? '?'} CSS px; unlabelled=${capture.unlabelled === true}; not a viewport coordinate basis${capture.region ? `; region=${JSON.stringify(capture.region)}` : ''}`)
+    if (regionGrid) {
+      const stepNote = regionGrid.minorStep
+        ? `major ${regionGrid.majorStep}, minor ${regionGrid.minorStep}`
+        : `step ${regionGrid.majorStep}`
+      if (regionGrid.space === 'image' && Number.isFinite(Number(regionGrid.viewId))) {
+        lines.push(`region grid: 4-edge rulers are view #${regionGrid.viewId} image px (${stepNote}) — read (x,y) directly off the gridlines/rulers and pass with view_id:${regionGrid.viewId} (space:"image"); never derive coords from crop dimensions`)
+      } else {
+        lines.push(`region grid: 4-edge rulers are viewport CSS px (${stepNote}) — read (x,y) directly off the gridlines/rulers and pass with space:"css" (omit view_id); never derive coords from crop dimensions`)
+      }
+    }
+  } else if (viewportGrid) {
+    const stepNote = viewportGrid.minorStep
+      ? `major ${viewportGrid.majorStep}px, minor ${viewportGrid.minorStep}px`
+      : `step ${viewportGrid.majorStep}px`
+    lines.push(`grid: image px on all 4 edges (${stepNote}${viewId === undefined ? '' : `; use directly with view_id:${viewId}`})`)
+  }
+  if (result?.aimMarker?.kind === 'click') {
+    lines.push('aim marker: hollow magenta crosshair marks where the missed click landed (use it to adjust onto the target)')
   }
   if (result?.clipboard?.kind === 'image') {
     const clipboard = result.clipboard
@@ -1133,6 +1171,116 @@ function selectContent(result) {
   return actionContent(result, lines)
 }
 
+function describeDragHit(target) {
+  if (!isRecord(target)) return 'unknown'
+  const tag = typeof target.tag === 'string' && target.tag ? target.tag : 'element'
+  const text = typeof target.text === 'string' ? target.text.replace(/\s+/gu, ' ').trim().slice(0, 60) : ''
+  return `${tag}${text ? ` ${JSON.stringify(text)}` : ''}`
+}
+
+function dragHitDiagnosticLine(drag) {
+  if (!isRecord(drag) || (!isRecord(drag.source) && !isRecord(drag.destination))) return undefined
+  return `hit: source ${describeDragHit(drag.source)} → destination ${describeDragHit(drag.destination)} (diagnostic only; check if you grabbed a container gap instead of the draggable item)`
+}
+
+/**
+ * Validate and normalize standalone or batched drag arguments (`from`/`to` point
+ * aliases, `ref`/`to_ref` -> `label`/`to_label`, range checks).
+ * @param {unknown} rawArgs
+ * @param {string} [prefix]
+ * @returns {{forward: Record<string, any>, aliasNote?: string}}
+ */
+function normalizeDragToolArgs(rawArgs, prefix = 'browser_drag') {
+  const allowed = ['label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy', 'to_position', 'space', 'view_id', 'hold_ms', 'settle_ms', 'view']
+  if (!isRecord(rawArgs)) throw new Error(`${prefix} arguments must be an object. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+  let args = rawArgs
+  let aliasNote
+  if (args.from !== undefined || args.to !== undefined) {
+    const point = (value, name) => {
+      if (!isRecord(value) || Object.keys(value).some(key => key !== 'x' && key !== 'y')
+        || typeof value.x !== 'number' || !Number.isFinite(value.x)
+        || typeof value.y !== 'number' || !Number.isFinite(value.y)) {
+        throw new Error(`${prefix} ${name} must be exactly {x,y} with finite numbers. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+      }
+      return { x: value.x, y: value.y }
+    }
+    const normalized = { ...args }
+    const notes = []
+    if (args.from !== undefined) {
+      if (args.label !== undefined || args.ref !== undefined || args.x !== undefined || args.y !== undefined) {
+        throw new Error(`${prefix} from:{x,y} is an alias for x/y; pass one source shape, not both. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+      }
+      const source = point(args.from, 'from')
+      normalized.x = source.x
+      normalized.y = source.y
+      delete normalized.from
+      notes.push('from:{x,y} was normalized to x/y')
+    }
+    if (args.to !== undefined) {
+      if (args.to_label !== undefined || args.to_ref !== undefined || args.to_x !== undefined || args.to_y !== undefined || args.dx !== undefined || args.dy !== undefined) {
+        throw new Error(`${prefix} to:{x,y} is an alias for to_x/to_y; pass one destination shape, not both. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+      }
+      const destination = point(args.to, 'to')
+      normalized.to_x = destination.x
+      normalized.to_y = destination.y
+      delete normalized.to
+      notes.push('to:{x,y} was normalized to to_x/to_y')
+    }
+    args = normalized
+    aliasNote = `note: ${notes.join(' and ')} (browser_select point aliases); the canonical browser_drag schema is x/y and to_x/to_y.`
+  }
+  rejectUnknownArguments(prefix, args, allowed)
+  const sourcePoint = args.x !== undefined || args.y !== undefined
+  const sourceLabel = args.label !== undefined || args.ref !== undefined
+  if (Number(sourceLabel) + Number(sourcePoint) !== 1 || (args.label !== undefined && args.ref !== undefined)) {
+    throw new Error(`${prefix} requires exactly one source: label, ref, or x/y. Example: {"x":120,"y":300,"to_x":420,"to_y":300} or {"label":4,"dx":80}`)
+  }
+  const destinationLabel = args.to_label !== undefined || args.to_ref !== undefined
+  const destinationPoint = args.to_x !== undefined || args.to_y !== undefined
+  const delta = args.dx !== undefined || args.dy !== undefined
+  if (Number(destinationLabel) + Number(destinationPoint) + Number(delta) !== 1 || (args.to_label !== undefined && args.to_ref !== undefined)) {
+    throw new Error(`${prefix} requires exactly one destination: to_label, to_ref, to_x/to_y, or dx/dy. Example: {"label":4,"to_label":7} or {"x":120,"y":300,"dx":80}`)
+  }
+  if (sourcePoint && (args.x === undefined || args.y === undefined)) throw new Error(`${prefix} source requires both x and y. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+  if (destinationPoint && (args.to_x === undefined || args.to_y === undefined)) throw new Error(`${prefix} destination requires both to_x and to_y. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
+  for (const key of ['x', 'y', 'to_x', 'to_y', 'dx', 'dy']) {
+    if (args[key] !== undefined && (typeof args[key] !== 'number' || !Number.isFinite(args[key]))) throw new Error(`${prefix} ${key} must be a finite number`)
+  }
+  for (const key of ['label', 'to_label']) {
+    if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] <= 0)) throw new Error(`${prefix} ${key} must be a positive integer`)
+  }
+  const ref = (value, name) => {
+    if (Number.isSafeInteger(value) && value > 0) return value
+    if (typeof value === 'string' && /^e?[1-9]\d*$/u.test(value)) {
+      const parsed = Number(value.startsWith('e') ? value.slice(1) : value)
+      if (Number.isSafeInteger(parsed)) return parsed
+    }
+    throw new Error(`${prefix} ${name} must be a positive label/ref`)
+  }
+  if (args.to_position !== undefined && (!destinationLabel || !['center', 'top', 'right', 'bottom', 'left'].includes(args.to_position))) {
+    throw new Error(`${prefix} to_position is valid only with to_label/to_ref and must be center, top, right, bottom, or left`)
+  }
+  if (args.space !== undefined && !['image', 'css'].includes(args.space)) throw new Error(`${prefix} space must be image or css`)
+  if (args.view_id !== undefined && !isPositiveSafeInteger(args.view_id)) throw new Error(`${prefix} view_id must be a positive integer`)
+  for (const [key, maximum] of [['hold_ms', 3_000], ['settle_ms', 2_000]]) {
+    if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0 || args[key] > maximum)) {
+      throw new Error(`${prefix} ${key} must be an integer from 0 to ${maximum}`)
+    }
+  }
+  const forward = { ...args }
+  if (args.ref !== undefined) {
+    forward.label = ref(args.ref, 'ref')
+    delete forward.ref
+  }
+  if (args.to_ref !== undefined) {
+    forward.to_label = ref(args.to_ref, 'to_ref')
+    delete forward.to_ref
+  }
+  const view = checkedView(args.view)
+  if (view !== undefined) forward.view = view
+  return { forward, aliasNote }
+}
+
 function dragContent(result) {
   const refusedContent = refusedWithViewContent(result)
   if (refusedContent) return refusedContent
@@ -1161,6 +1309,10 @@ function dragContent(result) {
     lines.push(`outcome UNVERIFIED: ${sides}, whose content cannot be read from the page; trusted input was dispatched and ${pixelNote}. Read the control's value in the returned view before deciding; do not repeat the drag blindly.`)
   } else if (result.changed === null || drag.status === 'unknown') lines.push('outcome UNVERIFIED: the source or destination could not be measured after input; inspect a fresh view and do not retry blindly.')
   if (result.changed === false) lines.push('no measured drag effect: all applicable source and destination checks stayed unchanged; unrelated page mutations are not proof of a move.')
+  if (result.changed === false || result.error?.code === 'DRAG_NO_EFFECT') {
+    const hitLine = dragHitDiagnosticLine(drag)
+    if (hitLine) lines.push(hitLine)
+  }
   const distance = Number(drag.distancePx)
   if (result.changed !== true && Number.isFinite(distance) && distance > 0 && distance < 10) {
     lines.push(`note: this drag moved only ${distance}px; many widgets ignore movement that short. For a fine slider step, press an arrow key on the focused control or click the track instead.`)
@@ -1741,7 +1893,7 @@ function docsReadContent(result) {
   return { content: [{ type: 'text', text: `${header}${commentNote}\n--- document content ---\n${docs.content ?? ''}` }] }
 }
 
-const BATCH_OPS = ['click', 'click_at', 'hover', 'select', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate']
+const BATCH_OPS = ['click', 'click_at', 'drag', 'hover', 'select', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate']
 const BATCH_FORBIDDEN_OPS = ['batch', 'tabs', 'screenshot', 'snapshot']
 
 /**
@@ -1813,6 +1965,11 @@ function batchOutcomeParts(entry, args) {
       const label = hovered.label ?? args?.label ?? '?'
       const role = hovered.role || hovered.tag
       return { head: role ? `[${label}] ${role}` : `[${label}]`, rest: [batchChangeWord(entry)] }
+    }
+    case 'drag': {
+      const signals = Array.isArray(entry?.signals) && entry.signals.length > 0 ? `signals=${entry.signals.join(',')}` : undefined
+      const status = entry?.changed === true ? 'changed' : entry?.changed === null ? 'unverified' : 'unchanged'
+      return { head: '', rest: [status, ...(signals ? [signals] : [])] }
     }
     case 'scroll': {
       const moved = entry?.moved ?? {}
@@ -1908,6 +2065,9 @@ function batchContent(result, requestedActions) {
     lines.push(batchActionLine(entry, requested, index))
     if ((entry?.op ?? requested.op) === 'click_at') {
       lines.push(...clickDiagnosticLines(entry, Array.isArray(entry?.points) ? entry.points : []).map(line => `    ${line}`))
+    } else if ((entry?.op ?? requested.op) === 'drag' && entry?.ok === false) {
+      const hitLine = dragHitDiagnosticLine(entry?.drag)
+      if (hitLine) lines.push(`    ${hitLine}`)
     }
     for (const evidence of actionEvidenceLines(entry)) {
       lines.push(...evidence.split('\n').map(line => `    ${line}`))
@@ -1992,6 +2152,9 @@ function findContent(result) {
   const count = Math.max(0, Number(summary.matchCount) || 0)
   const countText = summary.countExact === false ? `at least ${count}` : String(count)
   const lines = [`find ${JSON.stringify(summary.query ?? '')}: ${countText} rendered match(es)`]
+  if (summary.scrolled === true) {
+    lines.push(`scrolled ${summary.scrollContainer ?? 'container'} (${Number(summary.scrollSteps) || 0} steps)`)
+  }
   if (summary.occurrence !== undefined) lines.push(`showing occurrence ${summary.occurrence}`)
   for (const match of matches) {
     const details = [match.source ?? 'text', match.role || match.tag || 'element']
@@ -2001,6 +2164,9 @@ function findContent(result) {
     lines.push(`#${match.occurrence ?? '?'} ${JSON.stringify(match.snippet ?? '')} (${details.join(' · ')})`)
   }
   if (count === 0) lines.push('No rendered match found. Refine the query or use a fresh visual view for canvas/image content.')
+  if (summary.scrolled !== true && isRecord(summary.scrollHint)) {
+    lines.push(`note: scrollable container ${summary.scrollHint.container ?? 'container'} (${Math.round(Number(summary.scrollHint.height) || 0)}px) has 0 matches in the current DOM; if it is virtualized, retry browser_find with scroll:true (and reveal:true to jump straight to it).`)
+  }
   if (summary.truncated === true) lines.push('results truncated: refine the query; uniqueness and last-occurrence reveal are not assumed')
   if (summary.revealed === true) {
     lines.push(`reveal: scroll only; target ${result?.reveal?.inViewport === true ? 'is in its frame viewport' : 'visibility is unverified'}; no focus, selection, click, or edit was performed`)
@@ -2203,8 +2369,14 @@ function placesContent(result) {
   for (const place of places) {
     const details = []
     if (Number.isFinite(place.visitCount)) details.push(`${place.visitCount} visits`)
-    const timeName = Number.isFinite(place.lastVisitTime) ? 'last visited' : Number.isFinite(place.dateAdded) ? 'added' : undefined
-    const time = place.lastVisitTime ?? place.dateAdded
+    const timeName = Number.isFinite(place.lastVisitTime)
+      ? 'last visited'
+      : Number.isFinite(place.lastClosedTime)
+        ? 'closed'
+        : Number.isFinite(place.dateAdded)
+          ? 'added'
+          : undefined
+    const time = place.lastVisitTime ?? place.lastClosedTime ?? place.dateAdded
     if (timeName && Number.isFinite(time)) {
       const date = new Date(time)
       if (!Number.isNaN(date.getTime())) details.push(`${timeName} ${date.toISOString()}`)
@@ -2339,7 +2511,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_screenshot',
     rawName: 'browser_screenshot',
-    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view; "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures {x,y,width,height} inside the current viewport without yellow overlays. Region coordinates default to image pixels from a previous viewport screenshot (pass its view_id), or use space:"css". Set to_clipboard:true to also store the clean PNG in the agent virtual clipboard for browser_clipboard paste. detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
+    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view (and draws a 4-edge pixel grid on unlabelled/canvas pages); "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures {x,y,width,height} inside the current viewport and returns a zoomed precision loupe with 4-edge coordinate rulers in the requested space (pass top-level view_id for image px, or top-level space:"css"; never put space/view_id inside region). Set to_clipboard:true to store clean PNG without overlays in the agent virtual clipboard for browser_clipboard paste. detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -2370,7 +2542,9 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       if (args.delay_ms !== undefined && (!Number.isSafeInteger(args.delay_ms) || args.delay_ms < 0 || args.delay_ms > 5_000)) {
         throw new Error('browser_screenshot delay_ms must be an integer from 0 to 5000')
       }
-      const scope = args.scope === undefined ? 'viewport' : args.scope
+      const scope = args.scope === undefined
+        ? (args.region !== undefined ? 'region' : 'viewport')
+        : args.scope
       if (!['viewport', 'full_page', 'region'].includes(scope)) throw new Error('browser_screenshot scope must be viewport, full_page, or region')
       if (scope !== 'region' && (args.region !== undefined || args.space !== undefined || args.view_id !== undefined)) {
         throw new Error('browser_screenshot region, space, and view_id are valid only with scope:"region"')
@@ -2382,7 +2556,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       if (scope === 'region') {
         const value = args.region
         if (!isRecord(value) || Object.keys(value).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
-          throw new Error('browser_screenshot region must contain only x, y, width, and height')
+          throw new Error('browser_screenshot region must contain only x, y, width, and height (pass space and view_id as top-level arguments, e.g. {"scope":"region","region":{"x":100,"y":200,"width":160,"height":120},"space":"css"})')
         }
         const region = Object.fromEntries(['x', 'y', 'width', 'height'].map(key => [key, Number(value[key])]))
         if (Object.values(region).some(number => !Number.isFinite(number)) || region.width <= 0 || region.height <= 0) {
@@ -2408,7 +2582,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_scroll',
     rawName: 'browser_scroll',
-    description: 'Scroll the active tab and return a fresh screenshot. direction is required; pages defaults to 0.85 of the viewport; amount_px overrides. Reports at_top/at_bottom and the scroll container.',
+    description: 'Scroll the active tab (or container under at_x/at_y) and return a fresh screenshot (or compact/none text with view). direction is required; pages defaults to 0.85 of the viewport; amount_px overrides. Reports at_top/at_bottom and the scroll container.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -2417,11 +2591,19 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
         pages: { type: 'number', description: 'Viewport lengths to scroll; default 0.85.' },
         amount_px: { type: 'integer', description: 'Exact CSS pixels to scroll; overrides pages.' },
-        at_x: { type: 'number', description: 'Optional x in screenshot pixels for the wheel centre (canvas apps).' },
-        at_y: { type: 'number', description: 'Optional y in screenshot pixels for the wheel centre (canvas apps).' },
+        at_x: { type: 'number', description: 'Optional x in screenshot pixels for a target scroll container or canvas wheel centre.' },
+        at_y: { type: 'number', description: 'Optional y in screenshot pixels for a target scroll container or canvas wheel centre.' },
+        view: { type: 'string', enum: ['full', 'compact', 'none'], description: 'View mode. full (default) returns a fresh screenshot; compact/none return scroll state without an image.' },
       },
     },
     async call(args, exec) {
+      let view
+      if (args.view !== undefined) {
+        if (typeof args.view !== 'string' || !['full', 'compact', 'none'].includes(args.view)) {
+          throw new Error(`browser_scroll view must be full, compact, or none (got ${JSON.stringify(args.view)})`)
+        }
+        view = args.view
+      }
       const result = await bridge.request({
         op: 'scroll',
         args: {
@@ -2430,8 +2612,18 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           ...args.amount_px === undefined ? {} : { amount_px: args.amount_px },
           ...args.at_x === undefined ? {} : { at_x: args.at_x },
           ...args.at_y === undefined ? {} : { at_y: args.at_y },
+          ...view === undefined ? {} : { view },
         },
       }, exec.callId, exec.signal)
+      if (resultView(result) !== 'full') {
+        const scroll = isRecord(result?.scroll) ? result.scroll : {}
+        const lines = [
+          `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
+          `moved dx=${Math.round(Number(result?.moved?.dx) || 0)} dy=${Math.round(Number(result?.moved?.dy) || 0)}`,
+          ...(result?.wheel === true ? ['scroll handled by a trusted wheel event (canvas app)'] : []),
+        ]
+        return actionContent(result, lines)
+      }
       return viewContent(result)
     },
   }))
@@ -2595,7 +2787,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_drag',
     rawName: 'browser_drag',
-    description: 'Drag one labelled/ref source or coordinate point to a labelled/ref destination, coordinate point, or CSS dx/dy delta. Uses trusted pointer activation, hold, interpolated movement, and native HTML5 drag interception. Source and destination movement/value/selection/child/text evidence is reported separately; drop dispatch alone is not success. x/y and to_x/to_y default to current screenshot pixels with view_id/space guards; space:"css" uses viewport CSS pixels. dx/dy are always CSS pixels. from:{x,y}/to:{x,y} point aliases are accepted and normalized to x/y/to_x/to_y with a note. to_position supports center/top/right/bottom/left for labelled destinations. hold_ms is bounded to 3000. Google Docs drag selection is rejected. Prefer browser_type with an exact value for native range inputs when a spatial drag is not required.',
+    description: 'Drag one labelled/ref source or coordinate point to a labelled/ref destination, coordinate point, or CSS dx/dy delta. Uses trusted pointer activation, hold, interpolated movement, and native HTML5 drag interception. Source and destination movement/value/selection/child/text evidence is reported separately; drop dispatch alone is not success. x/y and to_x/to_y default to current screenshot pixels with view_id/space guards; space:"css" uses viewport CSS pixels. dx/dy are always CSS pixels. from:{x,y}/to:{x,y} point aliases are accepted and normalized to x/y/to_x/to_y with a note. to_position supports center/top/right/bottom/left for labelled destinations. hold_ms is bounded to 3000. Google Docs drag selection is rejected. Prefer browser_type with an exact value for native range inputs when a spatial drag is not required. For exact crosshair or handle alignment on canvas/unlabelled UIs, zoom the target first with browser_screenshot scope:"region" and read coordinates directly from its 4-edge rulers.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -2645,96 +2837,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       },
     },
     async call(args, exec) {
-      const allowed = ['label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy', 'to_position', 'space', 'view_id', 'hold_ms', 'settle_ms', 'view']
-      if (!isRecord(args)) throw new Error('browser_drag arguments must be an object. Example: {"x":120,"y":300,"to_x":420,"to_y":300}')
-      // browser_select uses from/to points, and the model transfers that shape
-      // here (8 recovered shape errors across the Nov baselines). Accept the
-      // two point aliases, normalize to the canonical schema, and say so in
-      // the result; conflicts and malformed points still fail before input.
-      let aliasNote
-      if (args.from !== undefined || args.to !== undefined) {
-        const point = (value, name) => {
-          if (!isRecord(value) || Object.keys(value).some(key => key !== 'x' && key !== 'y')
-            || typeof value.x !== 'number' || !Number.isFinite(value.x)
-            || typeof value.y !== 'number' || !Number.isFinite(value.y)) {
-            throw new Error(`browser_drag ${name} must be exactly {x,y} with finite numbers. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
-          }
-          return { x: value.x, y: value.y }
-        }
-        const normalized = { ...args }
-        const notes = []
-        if (args.from !== undefined) {
-          if (args.label !== undefined || args.ref !== undefined || args.x !== undefined || args.y !== undefined) {
-            throw new Error('browser_drag from:{x,y} is an alias for x/y; pass one source shape, not both. Example: {"x":120,"y":300,"to_x":420,"to_y":300}')
-          }
-          const source = point(args.from, 'from')
-          normalized.x = source.x
-          normalized.y = source.y
-          delete normalized.from
-          notes.push('from:{x,y} was normalized to x/y')
-        }
-        if (args.to !== undefined) {
-          if (args.to_label !== undefined || args.to_ref !== undefined || args.to_x !== undefined || args.to_y !== undefined || args.dx !== undefined || args.dy !== undefined) {
-            throw new Error('browser_drag to:{x,y} is an alias for to_x/to_y; pass one destination shape, not both. Example: {"x":120,"y":300,"to_x":420,"to_y":300}')
-          }
-          const destination = point(args.to, 'to')
-          normalized.to_x = destination.x
-          normalized.to_y = destination.y
-          delete normalized.to
-          notes.push('to:{x,y} was normalized to to_x/to_y')
-        }
-        args = normalized
-        aliasNote = `note: ${notes.join(' and ')} (browser_select point aliases); the canonical browser_drag schema is x/y and to_x/to_y.`
-      }
-      rejectUnknownArguments('browser_drag', args, allowed)
-      const sourcePoint = args.x !== undefined || args.y !== undefined
-      const sourceLabel = args.label !== undefined || args.ref !== undefined
-      if (Number(sourceLabel) + Number(sourcePoint) !== 1 || (args.label !== undefined && args.ref !== undefined)) {
-        throw new Error('browser_drag requires exactly one source: label, ref, or x/y. Example: {"x":120,"y":300,"to_x":420,"to_y":300} or {"label":4,"dx":80}')
-      }
-      const destinationLabel = args.to_label !== undefined || args.to_ref !== undefined
-      const destinationPoint = args.to_x !== undefined || args.to_y !== undefined
-      const delta = args.dx !== undefined || args.dy !== undefined
-      if (Number(destinationLabel) + Number(destinationPoint) + Number(delta) !== 1 || (args.to_label !== undefined && args.to_ref !== undefined)) {
-        throw new Error('browser_drag requires exactly one destination: to_label, to_ref, to_x/to_y, or dx/dy. Example: {"label":4,"to_label":7} or {"x":120,"y":300,"dx":80}')
-      }
-      if (sourcePoint && (args.x === undefined || args.y === undefined)) throw new Error('browser_drag source requires both x and y. Example: {"x":120,"y":300,"to_x":420,"to_y":300}')
-      if (destinationPoint && (args.to_x === undefined || args.to_y === undefined)) throw new Error('browser_drag destination requires both to_x and to_y. Example: {"x":120,"y":300,"to_x":420,"to_y":300}')
-      for (const key of ['x', 'y', 'to_x', 'to_y', 'dx', 'dy']) {
-        if (args[key] !== undefined && (typeof args[key] !== 'number' || !Number.isFinite(args[key]))) throw new Error(`browser_drag ${key} must be a finite number`)
-      }
-      for (const key of ['label', 'to_label']) {
-        if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] <= 0)) throw new Error(`browser_drag ${key} must be a positive integer`)
-      }
-      const ref = (value, name) => {
-        if (Number.isSafeInteger(value) && value > 0) return value
-        if (typeof value === 'string' && /^e?[1-9]\d*$/u.test(value)) {
-          const parsed = Number(value.startsWith('e') ? value.slice(1) : value)
-          if (Number.isSafeInteger(parsed)) return parsed
-        }
-        throw new Error(`browser_drag ${name} must be a positive label/ref`)
-      }
-      if (args.to_position !== undefined && (!destinationLabel || !['center', 'top', 'right', 'bottom', 'left'].includes(args.to_position))) {
-        throw new Error('browser_drag to_position is valid only with to_label/to_ref and must be center, top, right, bottom, or left')
-      }
-      if (args.space !== undefined && !['image', 'css'].includes(args.space)) throw new Error('browser_drag space must be image or css')
-      if (args.view_id !== undefined && !isPositiveSafeInteger(args.view_id)) throw new Error('browser_drag view_id must be a positive integer')
-      for (const [key, maximum] of [['hold_ms', 3_000], ['settle_ms', 2_000]]) {
-        if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0 || args[key] > maximum)) {
-          throw new Error(`browser_drag ${key} must be an integer from 0 to ${maximum}`)
-        }
-      }
-      const forward = { ...args }
-      if (args.ref !== undefined) {
-        forward.label = ref(args.ref, 'ref')
-        delete forward.ref
-      }
-      if (args.to_ref !== undefined) {
-        forward.to_label = ref(args.to_ref, 'to_ref')
-        delete forward.to_ref
-      }
-      const view = checkedView(args.view)
-      if (view !== undefined) forward.view = view
+      const { forward, aliasNote } = normalizeDragToolArgs(args, 'browser_drag')
       const result = await bridge.request({ op: 'drag', args: forward }, exec.callId, exec.signal, 30_000, exec.agent?.session?.id)
       const content = dragContent(result)
       if (aliasNote !== undefined && Array.isArray(content?.content)) {
@@ -2932,7 +3035,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_find',
     rawName: 'browser_find',
-    description: 'Fallback semantic find on ordinary pages when labels, read_text, and dedicated tools are insufficient. Searches rendered text, accessible control names, and non-password values across frames and open shadow roots, including off-screen content. Returns at most 20 bounded matches without a screenshot. reveal:true scrolls only a unique or explicit occurrence into view and returns a fresh view; it never focuses, selects, clicks, or edits. Canvas editors are unsupported.',
+    description: 'Fallback semantic find on ordinary pages when labels, read_text, and dedicated tools are insufficient. Searches rendered text, accessible control names, and non-password values across frames and open shadow roots, including off-screen content. Set scroll:true to scan virtualized lists that unmount off-screen rows. Returns at most 20 bounded matches without a screenshot. reveal:true scrolls only a unique or explicit occurrence into view and returns a fresh view; it never focuses, selects, clicks, or edits. Canvas editors are unsupported.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -2941,11 +3044,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         query: { type: 'string', minLength: 1, maxLength: 200, description: 'Case-insensitive text to find; whitespace is normalized.' },
         occurrence: { ...DOCS_OCCURRENCE_SCHEMA, description: 'Optional first, last, or positive one-based occurrence. Search returns bounded matches when omitted; reveal then requires one unique match.' },
         reveal: { type: 'boolean', description: 'Scroll the unique or explicitly selected match into view. Default false.' },
+        scroll: { type: 'boolean', description: 'Scan through a scrollable/virtualized container to locate off-screen/unmounted matches. Default false.' },
       },
     },
     async call(args, exec) {
       if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('browser_find arguments must be an object. Example: {"query":"Total due"}')
-      rejectUnknownArguments('browser_find', args, ['query', 'occurrence', 'reveal'])
+      rejectUnknownArguments('browser_find', args, ['query', 'occurrence', 'reveal', 'scroll'])
       const query = typeof args.query === 'string' ? args.query.replace(/\s+/gu, ' ').trim() : ''
       if (query.length < 1 || query.length > 200) throw new Error('browser_find query must contain 1 to 200 characters')
       // A digit string is the same explicit ordinal as its number.
@@ -2954,14 +3058,16 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         throw new Error(`browser_find occurrence must be "first", "last", or a positive one-based integer such as 2 (got ${JSON.stringify(args.occurrence)?.slice(0, 40)}). Omit occurrence to list every match. Example: {"query":"Total","occurrence":2,"reveal":true}`)
       }
       if (args.reveal !== undefined && typeof args.reveal !== 'boolean') throw new Error('browser_find reveal must be true or false')
+      if (args.scroll !== undefined && typeof args.scroll !== 'boolean') throw new Error('browser_find scroll must be true or false')
       const result = await bridge.request({
         op: 'find',
         args: {
           query,
           ...occurrence === undefined ? {} : { occurrence },
           ...args.reveal === undefined ? {} : { reveal: args.reveal },
+          ...args.scroll === undefined ? {} : { scroll: args.scroll },
         },
-      }, exec.callId, exec.signal)
+      }, exec.callId, exec.signal, args.scroll === true ? 20_000 : undefined)
       return findContent(result)
     },
   }))
@@ -2982,19 +3088,19 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_places',
     rawName: 'browser_places',
     parallelSafe: true,
-    description: 'Find personal destinations from new-tab shortcuts, bookmarks, and recent browser history without changing anything or taking a screenshot. Use when the user names a usual/personal site without an exact URL. Optionally filter by title/URL query and sources; limit applies per source (default 8). Returns exact HTTP(S) URLs to open with browser_navigate. Does not search the web.',
+    description: 'Find personal destinations from new-tab shortcuts, bookmarks, recent browser history, and recently closed tabs without changing anything or taking a screenshot. Use when the user names a usual/personal site without an exact URL. Optionally filter by title/URL query and sources; limit applies per source (default 8). Returns exact HTTP(S) URLs to open with browser_navigate. Does not search the web.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        query: { type: 'string', maxLength: 200, description: 'Optional case-insensitive title/URL query. Omit to list the browser-ranked shortcuts, bookmarks, and most recent history.' },
+        query: { type: 'string', maxLength: 200, description: 'Optional case-insensitive title/URL query. Omit to list shortcuts, bookmarks, most recent history, and recently closed tabs.' },
         sources: {
           type: 'array',
           minItems: 1,
-          maxItems: 3,
+          maxItems: 4,
           uniqueItems: true,
-          items: { type: 'string', enum: ['shortcuts', 'bookmarks', 'history'] },
-          description: 'Sources to read. Default all three.',
+          items: { type: 'string', enum: ['shortcuts', 'bookmarks', 'history', 'recently_closed'] },
+          description: 'Sources to read. Default all four.',
         },
         limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum results per source, from 1 to 20. Default 8.' },
       },
@@ -3006,10 +3112,10 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         forward.query = args.query.trim()
       }
       if (args.sources !== undefined) {
-        const allowed = ['shortcuts', 'bookmarks', 'history']
+        const allowed = ['shortcuts', 'bookmarks', 'history', 'recently_closed']
         if (!Array.isArray(args.sources) || args.sources.length === 0 || args.sources.length > allowed.length
           || args.sources.some(source => !allowed.includes(source)) || new Set(args.sources).size !== args.sources.length) {
-          throw new Error('browser_places sources must be a non-empty unique subset of shortcuts, bookmarks, and history')
+          throw new Error('browser_places sources must be a non-empty unique subset of shortcuts, bookmarks, history, and recently_closed')
         }
         forward.sources = [...args.sources]
       }
@@ -3804,7 +3910,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
-    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with an optional exact values matrix; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes, or use a dedicated format call with only cell_background edits for native cell shading; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
+    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in one call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes, or use a dedicated format call with only cell_background edits for native cell shading; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3812,9 +3918,41 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       properties: {
         action: { type: 'string', enum: ['read', 'create', 'write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table'] },
         table: { type: 'integer', minimum: 1, description: 'One-based document table index from action:"read".' },
-        rows: { anyOf: [{ type: 'integer', minimum: 1, maximum: 100 }, { type: 'array', minItems: 1, maxItems: 100, items: { type: 'integer', minimum: 1, maximum: 100 } }], description: 'Create row count, or explicit row indexes for delete_rows.' },
-        columns: { anyOf: [{ type: 'integer', minimum: 1, maximum: 20 }, { type: 'array', minItems: 1, maxItems: 20, items: { type: 'integer', minimum: 1, maximum: 20 } }], description: 'Create column count, or explicit column indexes for delete_columns.' },
+        rows: { anyOf: [{ type: 'integer', minimum: 1, maximum: 100 }, { type: 'array', minItems: 1, maxItems: 100, items: { type: 'integer', minimum: 1, maximum: 100 } }], description: 'For create: row count integer (1-100); for delete_rows: array of 1-based row indexes (e.g. [3]). Never use singular "row" for create or delete_rows.' },
+        columns: { anyOf: [{ type: 'integer', minimum: 1, maximum: 20 }, { type: 'array', minItems: 1, maxItems: 20, items: { type: 'integer', minimum: 1, maximum: 20 } }], description: 'For create: column count integer (1-20); for delete_columns: array of 1-based column indexes (e.g. [2]).' },
         values: { type: 'array', description: 'Optional create matrix with exactly rows arrays of columns single-line strings.', items: { type: 'array', items: { type: 'string', maxLength: 2000 } } },
+        merges: {
+          type: 'array', minItems: 1, maxItems: 50,
+          description: 'Optional create-only non-overlapping merge regions {row,column,rowspan,colspan}; covered cells in values must be empty strings.',
+          items: {
+            type: 'object', additionalProperties: false, required: ['row', 'column'],
+            properties: {
+              row: { type: 'integer', minimum: 1, maximum: 100 },
+              column: { type: 'integer', minimum: 1, maximum: 20 },
+              rowspan: { type: 'integer', minimum: 1, maximum: 100 },
+              colspan: { type: 'integer', minimum: 1, maximum: 20 },
+            },
+          },
+        },
+        styles: {
+          type: 'array', minItems: 1, maxItems: 50,
+          description: 'Optional create-only layered style rules {row|rows, column|columns, cell_background, bold, italic, underline, font, font_size, color, highlight} applied in order.',
+          items: {
+            type: 'object', additionalProperties: false,
+            properties: {
+              row: { type: 'integer', minimum: 1, maximum: 100 },
+              rows: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'integer', minimum: 1, maximum: 100 } },
+              column: { type: 'integer', minimum: 1, maximum: 20 },
+              columns: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'integer', minimum: 1, maximum: 20 } },
+              font_size: { type: 'integer', minimum: 1, maximum: 400 },
+              font: { type: 'string', minLength: 1, maxLength: 80 },
+              bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
+              color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+              highlight: { type: 'string', description: 'Six-digit hex highlight or none.' },
+              cell_background: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+            },
+          },
+        },
         edits: {
           type: 'array', minItems: 1, maxItems: 100,
           description: 'For write: {row,column,value}. For text format: optional row/column (omit both for the whole table) plus at least one text-formatting attribute. For native shading, use a dedicated cell_background-only call and one edit per region: {row:1,cell_background:"#d9d9d9"} shades the header; omit row/column for the whole table. Never repeat overlapping regions.',
@@ -3834,27 +3972,17 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             },
           },
         },
-        row: { type: 'integer', minimum: 1, maximum: 100, description: 'Reference row for insert_rows or merge/unmerge; default last for insertion, required for merge/unmerge.' },
-        column: { type: 'integer', minimum: 1, maximum: 20, description: 'Reference column for insert_columns or the left cell for merge/unmerge; default last for insertion, required for merge/unmerge.' },
-        position: { type: 'string', enum: ['before', 'after'], description: 'Insertion side relative to the reference row/column; default after.' },
-        count: { type: 'integer', minimum: 1, maximum: 20, description: 'Insertion count for insert_rows/insert_columns (default 1). merge accepts exactly 2 and defaults to 2; unmerge rejects count.' },
+        row: { type: 'integer', minimum: 1, maximum: 100, description: 'ONLY for insert_rows/merge/unmerge (omit for create/write/format/delete_rows). One-based row.' },
+        column: { type: 'integer', minimum: 1, maximum: 20, description: 'ONLY for insert_columns/merge/unmerge (omit for create/write/format/delete_columns). One-based column.' },
+        position: { type: 'string', enum: ['before', 'after'], description: 'ONLY for insert_rows/insert_columns (omit for other actions): before or after.' },
+        count: { type: 'integer', minimum: 1, maximum: 20, description: 'ONLY for insert_rows/insert_columns (1-20) or merge (2); omit for other actions; unmerge rejects count.' },
       },
     },
     async call(args, exec) {
       const forward = normalizeDocsTableArgs(args)
       const timeoutMs = args.action === 'read' ? 60_000 : args.action === 'create' ? 120_000 : 660_000
       const canOsStage = args.action === 'create' && osClipboard?.isAvailable?.() === true && typeof osClipboard.stageHtml === 'function'
-      const buildTableHtml = req => {
-        const esc = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-        const matrix = Array.isArray(req.values)
-          ? req.values
-          : Array.from({ length: req.rows }, () => Array(req.columns).fill(''))
-        const rows = matrix.map(row => `<tr>${row.map(value => `<td style="border:1px solid #000000;padding:5px;vertical-align:top"><p style="margin:0;padding:0">${esc(value)}</p></td>`).join('')}</tr>`).join('')
-        return {
-          html: `<table style="border-collapse:collapse;width:100%"><tbody>${rows}</tbody></table>`,
-          text: matrix.map(row => row.join('\t')).join('\n'),
-        }
-      }
+      const buildTableHtml = req => buildDocsTableCreateHtml(req)
       const stageAndCreateViaOsClipboard = async (tableHtml, tableText) => {
         let preserved = null
         let restoreError = null
@@ -4092,7 +4220,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_batch',
     rawName: 'browser_batch',
-    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors reject mutating batches.',
+    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors reject mutating batches.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -4165,6 +4293,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           actionArgs = { ...actionArgs, key: chord.key }
           if (chord.modifiers === undefined) delete actionArgs.modifiers
           else actionArgs.modifiers = chord.modifiers
+        } else if (op === 'drag') {
+          const { before, after, ...dragOnly } = actionArgs
+          const { forward } = normalizeDragToolArgs(dragOnly, `browser_batch actions[${index}]`)
+          actionArgs = {
+            ...forward,
+            ...(before !== undefined ? { before } : {}),
+            ...(after !== undefined ? { after } : {}),
+          }
         }
         flatActions.push({ op, ...actionArgs })
         bridgeActions.push({ op, args: actionArgs })
@@ -4729,16 +4865,21 @@ export function apply(ctx, config = {}) {
         if (!config.reasoningEffort || sessionId === undefined) return config
         const key = `${sessionId}:${turn}`
         let effort = resolveTurnEffort(agent, turn)
-        if (reasoningPolicy === 'auto' && effort === 'off') {
-          // The turn started with reasoning off for pure browser work, but the
-          // page keeps refusing to move. Switch to `low` for the rest of the
-          // turn: the effort cache makes this fire once, and a manual operator
-          // policy is never overridden.
+        if (reasoningPolicy === 'auto' && (effort === 'off' || effort === 'minimal')) {
+          // The turn started with reasoning off or minimal for direct browser
+          // work, but the page keeps refusing to move. Switch to `low` for
+          // the rest of the turn: the effort cache makes this fire once, and
+          // a manual operator policy is never overridden.
           const noProgress = Number.isSafeInteger(turn) ? noProgressByTurn.get(turn) ?? 0 : 0
           if (shouldEscalate(noProgress)) {
+            const from = effort
             effort = escalateEffort(effort)
             effortByTurn.set(key, effort)
-            bridge.logEvent('reasoning.escalated', { turn, from: 'off', to: 'low', noProgress }, 'info')
+            const current = agent?.model?.current?.()
+            if (current !== undefined) {
+              try { agent.model.select({ ...current, reasoningEffort: effort }) } catch {}
+            }
+            bridge.logEvent('reasoning.escalated', { turn, from, to: effort, noProgress }, 'info')
             bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification: 'escalated', effort })
           }
         }

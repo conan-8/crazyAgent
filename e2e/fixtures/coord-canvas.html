@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>PixelDesk — Canvas Workspace</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #141821;
+      color: #e2e8f0;
+      font: 13px/1.4 system-ui, -apple-system, sans-serif;
+    }
+    body {
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    #studio {
+      display: block;
+      width: 1020px;
+      height: 650px;
+      touch-action: none;
+      user-select: none;
+      border: 1px solid #2b3344;
+      border-radius: 6px;
+      background: #1b2130;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="studio" width="1020" height="650"></canvas>
+  <script>
+    (() => {
+      const canvas = document.getElementById('studio')
+      const ctx = canvas.getContext('2d')
+
+      const TOOLS = [
+        { id: 'Select', label: 'Sel', cy: 79 },
+        { id: 'Move', label: 'Mov', cy: 113 },
+        { id: 'Crop', label: 'Crop', cy: 147 },
+        { id: 'Brush', label: 'Brsh', cy: 181 },
+        { id: 'Stamp', label: 'Stmp', cy: 215 },
+        { id: 'Text', label: 'Text', cy: 249 },
+      ]
+
+      const TABS = [
+        { id: 'Adjust', x1: 736, x2: 826 },
+        { id: 'Layers', x1: 830, x2: 920 },
+        { id: 'Export', x1: 924, x2: 1010 },
+      ]
+
+      const LAYER_NAMES = ['Header', 'Watermark', 'Badge', 'Background']
+      const BLEND_OPTIONS = ['Normal', 'Multiply', 'Screen', 'Overlay', 'Darken']
+
+      const TIPS_RECT = { x1: 248, y1: 126, x2: 548, y2: 218 }
+      const TIPS_CLOSE_RECT = { x1: 525, y1: 135, x2: 539, y2: 149 }
+      const DROPDOWN_TRIGGER_RECT = { x1: 816, y1: 95, x2: 996, y2: 119 }
+      const DROPDOWN_MENU_RECT = { x1: 816, y1: 119, x2: 996, y2: 214 }
+      const RESET_RECT = { x1: 852, y1: 578, x2: 920, y2: 604 }
+      const APPLY_RECT = { x1: 928, y1: 578, x2: 996, y2: 604 }
+      const ARTBOARD = { x1: 44, y1: 42, x2: 726, y2: 624 }
+      const ANCHOR_B = { x: 614, y: 513 }
+      const INITIAL_CROP = { x1: 158, y1: 172, x2: 438, y2: 374 }
+
+      const inRect = (x, y, r) => x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2
+
+      const state = {
+        ready: false,
+        tipsClosed: false,
+        activeTab: 'Adjust',
+        layers: { Header: true, Watermark: true, Badge: true, Background: true },
+        selectedLayer: 'Header',
+        blendMode: 'Normal',
+        dropdownOpen: false,
+        activeTool: 'Select',
+        crop: { ...INITIAL_CROP },
+        anchorB: { ...ANCHOR_B },
+        applied: false,
+        trustedClicks: 0,
+        missedClicks: 0,
+        wrongTargetClicks: 0,
+        trustedDrags: 0,
+        missedDrags: 0,
+        synthetic: 0,
+        events: [],
+      }
+
+      const pushEvent = entry => {
+        state.events.push(entry)
+        if (state.events.length > 50) state.events.shift()
+      }
+
+      const syncGlobal = () => {
+        const cropErrorPx = Math.round(Math.hypot(state.crop.x2 - ANCHOR_B.x, state.crop.y2 - ANCHOR_B.y) * 10) / 10
+        Object.assign(window.__studio, {
+          ready: state.ready,
+          tipsClosed: state.tipsClosed,
+          activeTab: state.activeTab,
+          layers: { ...state.layers },
+          selectedLayer: state.selectedLayer,
+          blendMode: state.blendMode,
+          dropdownOpen: state.dropdownOpen,
+          activeTool: state.activeTool,
+          crop: { ...state.crop },
+          anchorB: { ...ANCHOR_B },
+          cropErrorPx,
+          applied: state.applied,
+          trustedClicks: state.trustedClicks,
+          missedClicks: state.missedClicks,
+          wrongTargetClicks: state.wrongTargetClicks,
+          trustedDrags: state.trustedDrags,
+          missedDrags: state.missedDrags,
+          synthetic: state.synthetic,
+          events: state.events.slice(),
+        })
+      }
+
+      const resetAll = () => {
+        state.tipsClosed = false
+        state.activeTab = 'Adjust'
+        state.layers = { Header: true, Watermark: true, Badge: true, Background: true }
+        state.selectedLayer = 'Header'
+        state.blendMode = 'Normal'
+        state.dropdownOpen = false
+        state.activeTool = 'Select'
+        state.crop = { ...INITIAL_CROP }
+        state.applied = false
+      }
+
+      const layerRowRect = index => {
+        const y1 = 146 + index * 36
+        return { x1: 736, y1, x2: 1008, y2: y1 + 34 }
+      }
+
+      const layerEyeRect = index => {
+        const cy = 146 + index * 36 + 17
+        return { x1: 744, y1: cy - 7, x2: 758, y2: cy + 7 }
+      }
+
+      const cropHandleAt = (x, y) => {
+        if (state.activeTool !== 'Crop') return null
+        const handles = [
+          { key: 'NW', x: state.crop.x1, y: state.crop.y1 },
+          { key: 'NE', x: state.crop.x2, y: state.crop.y1 },
+          { key: 'SW', x: state.crop.x1, y: state.crop.y2 },
+          { key: 'SE', x: state.crop.x2, y: state.crop.y2 },
+        ]
+        for (const handle of handles) {
+          if (Math.abs(x - handle.x) <= 7 && Math.abs(y - handle.y) <= 7) return handle.key
+        }
+        return null
+      }
+
+      const drawEyeIcon = (cx, cy, visible) => {
+        ctx.save()
+        ctx.strokeStyle = visible ? '#38bdf8' : '#64748b'
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.moveTo(cx - 6, cy)
+        ctx.quadraticCurveTo(cx, cy - 5, cx + 6, cy)
+        ctx.quadraticCurveTo(cx, cy + 5, cx - 6, cy)
+        ctx.stroke()
+        if (visible) {
+          ctx.fillStyle = '#38bdf8'
+          ctx.beginPath()
+          ctx.arc(cx, cy, 2, 0, Math.PI * 2)
+          ctx.fill()
+        } else {
+          ctx.strokeStyle = '#f87171'
+          ctx.beginPath()
+          ctx.moveTo(cx - 5, cy + 4)
+          ctx.lineTo(cx + 5, cy - 4)
+          ctx.stroke()
+        }
+        ctx.restore()
+      }
+
+      const drawToolGlyph = (id, cx, cy, active) => {
+        ctx.save()
+        ctx.strokeStyle = active ? '#f8fafc' : '#cbd5e1'
+        ctx.fillStyle = active ? '#f8fafc' : '#cbd5e1'
+        ctx.lineWidth = 1.6
+        const gy = cy - 4
+        if (id === 'Select') {
+          ctx.beginPath()
+          ctx.moveTo(cx - 4, gy - 6)
+          ctx.lineTo(cx - 4, gy + 5)
+          ctx.lineTo(cx - 1, gy + 2)
+          ctx.lineTo(cx + 3, gy + 6)
+          ctx.lineTo(cx + 4, gy + 1)
+          ctx.closePath()
+          ctx.fill()
+        } else if (id === 'Move') {
+          ctx.beginPath()
+          ctx.moveTo(cx - 6, gy); ctx.lineTo(cx + 6, gy)
+          ctx.moveTo(cx, gy - 6); ctx.lineTo(cx, gy + 6)
+          ctx.stroke()
+        } else if (id === 'Crop') {
+          ctx.beginPath()
+          ctx.moveTo(cx - 5, gy - 2); ctx.lineTo(cx - 5, gy + 4); ctx.lineTo(cx + 2, gy + 4)
+          ctx.moveTo(cx - 2, gy - 4); ctx.lineTo(cx + 5, gy - 4); ctx.lineTo(cx + 5, gy + 2)
+          ctx.stroke()
+        } else if (id === 'Brush') {
+          ctx.beginPath()
+          ctx.moveTo(cx - 5, gy + 5); ctx.lineTo(cx + 4, gy - 4)
+          ctx.stroke()
+          ctx.beginPath()
+          ctx.arc(cx - 5, gy + 5, 2, 0, Math.PI * 2)
+          ctx.fill()
+        } else if (id === 'Stamp') {
+          ctx.fillRect(cx - 5, gy + 1, 10, 3)
+          ctx.fillRect(cx - 2, gy - 4, 4, 5)
+        } else if (id === 'Text') {
+          ctx.font = '700 11px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('T', cx, gy)
+        }
+        ctx.restore()
+      }
+
+      function draw() {
+        ctx.clearRect(0, 0, 1020, 650)
+
+        // App background
+        ctx.fillStyle = '#181e29'
+        ctx.fillRect(0, 0, 1020, 650)
+
+        // Top bar (0..42)
+        ctx.fillStyle = '#202737'
+        ctx.fillRect(0, 0, 1020, 42)
+        ctx.strokeStyle = '#2e374b'
+        ctx.lineWidth = 1
+        ctx.beginPath(); ctx.moveTo(0, 42); ctx.lineTo(1020, 42); ctx.stroke()
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = '700 15px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('PixelDesk', 16, 21)
+        ctx.fillStyle = '#94a3b8'
+        ctx.font = '12px system-ui, sans-serif'
+        ctx.fillText('Studio Canvas Workspace', 102, 21)
+        ctx.fillStyle = '#283247'
+        ctx.fillRect(884, 10, 118, 22)
+        ctx.fillStyle = '#93c5fd'
+        ctx.font = '600 11px system-ui, sans-serif'
+        ctx.textAlign = 'center'
+        ctx.fillText('Poster-04.psd', 943, 21)
+
+        // Left tool rail (x: 0..44, y: 42..624)
+        ctx.fillStyle = '#1f2534'
+        ctx.fillRect(0, 42, 44, 582)
+        ctx.strokeStyle = '#2e374b'
+        ctx.beginPath(); ctx.moveTo(44, 42); ctx.lineTo(44, 624); ctx.stroke()
+        for (const tool of TOOLS) {
+          const active = state.activeTool === tool.id
+          ctx.fillStyle = active ? '#2563eb' : '#2a3244'
+          ctx.fillRect(9, tool.cy - 13, 26, 26)
+          ctx.strokeStyle = active ? '#60a5fa' : '#3e4a63'
+          ctx.strokeRect(9.5, tool.cy - 12.5, 25, 25)
+          drawToolGlyph(tool.id, 22, tool.cy, active)
+          ctx.fillStyle = active ? '#ffffff' : '#94a3b8'
+          ctx.font = '600 7.5px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(tool.label, 22, tool.cy + 8)
+        }
+
+        // Center artboard background
+        ctx.fillStyle = '#12161f'
+        ctx.fillRect(44, 42, 682, 582)
+
+        // Poster frame (x: 92..678, y: 84..584)
+        const poster = { x: 92, y: 84, w: 586, h: 500 }
+        ctx.fillStyle = '#0f131b'
+        ctx.fillRect(poster.x, poster.y, poster.w, poster.h)
+        ctx.strokeStyle = '#334155'
+        ctx.strokeRect(poster.x + 0.5, poster.y + 0.5, poster.w - 1, poster.h - 1)
+
+        if (state.layers.Background) {
+          const grad = ctx.createLinearGradient(poster.x, poster.y, poster.x + poster.w, poster.y + poster.h)
+          grad.addColorStop(0, '#1e3a5f')
+          grad.addColorStop(0.55, '#2b2248')
+          grad.addColorStop(1, '#3b1f34')
+          ctx.fillStyle = grad
+          ctx.fillRect(poster.x + 1, poster.y + 1, poster.w - 2, poster.h - 2)
+          ctx.fillStyle = 'rgba(255,255,255,0.06)'
+          ctx.beginPath()
+          ctx.arc(poster.x + 430, poster.y + 280, 145, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.beginPath()
+          ctx.arc(poster.x + 210, poster.y + 370, 95, 0, Math.PI * 2)
+          ctx.fill()
+        }
+
+        if (state.layers.Header) {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.72)'
+          ctx.fillRect(poster.x + 24, poster.y + 24, poster.w - 48, 74)
+          ctx.fillStyle = '#f8fafc'
+          ctx.font = '800 28px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('AUTUMN DESIGN EXPO', poster.x + 42, poster.y + 52)
+          ctx.fillStyle = '#cbd5e1'
+          ctx.font = '13px system-ui, sans-serif'
+          ctx.fillText('Vector & Layout Showcase', poster.x + 44, poster.y + 78)
+        }
+
+        if (state.layers.Badge) {
+          ctx.save()
+          ctx.fillStyle = '#f59e0b'
+          ctx.beginPath()
+          ctx.arc(poster.x + 86, poster.y + 426, 36, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.strokeStyle = '#fef3c7'
+          ctx.lineWidth = 2
+          ctx.stroke()
+          ctx.fillStyle = '#1e1b4b'
+          ctx.font = '700 11px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('EDITION', poster.x + 86, poster.y + 419)
+          ctx.fillText('2026', poster.x + 86, poster.y + 434)
+          ctx.restore()
+        }
+
+        if (state.layers.Watermark) {
+          ctx.save()
+          ctx.translate(poster.x + poster.w / 2, poster.y + poster.h / 2)
+          ctx.rotate(-0.34)
+          ctx.fillStyle = 'rgba(248, 250, 252, 0.24)'
+          ctx.font = '800 44px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('DRAFT WATERMARK', 0, 0)
+          ctx.restore()
+        }
+
+        // Visual registration corner Anchor B at (614, 513)
+        ctx.save()
+        ctx.strokeStyle = '#fbbf24'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.moveTo(ANCHOR_B.x - 16, ANCHOR_B.y)
+        ctx.lineTo(ANCHOR_B.x, ANCHOR_B.y)
+        ctx.lineTo(ANCHOR_B.x, ANCHOR_B.y - 16)
+        ctx.stroke()
+        ctx.strokeStyle = '#fef08a'
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.moveTo(ANCHOR_B.x - 10, ANCHOR_B.y)
+        ctx.lineTo(ANCHOR_B.x + 10, ANCHOR_B.y)
+        ctx.moveTo(ANCHOR_B.x, ANCHOR_B.y - 10)
+        ctx.lineTo(ANCHOR_B.x, ANCHOR_B.y + 10)
+        ctx.stroke()
+        ctx.fillStyle = '#ffffff'
+        ctx.beginPath()
+        ctx.arc(ANCHOR_B.x, ANCHOR_B.y, 2, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = '#fbbf24'
+        ctx.font = '700 12px system-ui, sans-serif'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'top'
+        ctx.fillText('Anchor B', ANCHOR_B.x + 10, ANCHOR_B.y + 10)
+        ctx.restore()
+
+        // Active Crop frame (visible and interactive only when activeTool === 'Crop')
+        if (state.activeTool === 'Crop') {
+          const { x1, y1, x2, y2 } = state.crop
+          ctx.save()
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.28)'
+          ctx.fillRect(poster.x, poster.y, poster.w, Math.max(0, y1 - poster.y))
+          ctx.fillRect(poster.x, y2, poster.w, Math.max(0, poster.y + poster.h - y2))
+          ctx.fillRect(poster.x, y1, Math.max(0, x1 - poster.x), y2 - y1)
+          ctx.fillRect(x2, y1, Math.max(0, poster.x + poster.w - x2), y2 - y1)
+
+          ctx.strokeStyle = '#38bdf8'
+          ctx.lineWidth = 2
+          ctx.setLineDash([6, 4])
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1)
+          ctx.setLineDash([])
+
+          const handles = [
+            [x1, y1], [x2, y1], [x1, y2], [x2, y2],
+          ]
+          for (const [hx, hy] of handles) {
+            ctx.fillStyle = '#f8fafc'
+            ctx.fillRect(hx - 6, hy - 6, 12, 12)
+            ctx.strokeStyle = '#0284c7'
+            ctx.lineWidth = 2
+            ctx.strokeRect(hx - 6, hy - 6, 12, 12)
+          }
+          ctx.restore()
+        }
+
+        // Floating Quick Tips callout (x: 248..548, y: 126..218)
+        if (!state.tipsClosed) {
+          ctx.save()
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.96)'
+          ctx.fillRect(TIPS_RECT.x1, TIPS_RECT.y1, TIPS_RECT.x2 - TIPS_RECT.x1, TIPS_RECT.y2 - TIPS_RECT.y1)
+          ctx.strokeStyle = '#60a5fa'
+          ctx.lineWidth = 1.5
+          ctx.strokeRect(TIPS_RECT.x1 + 0.5, TIPS_RECT.y1 + 0.5, TIPS_RECT.x2 - TIPS_RECT.x1 - 1, TIPS_RECT.y2 - TIPS_RECT.y1 - 1)
+          ctx.fillStyle = '#f8fafc'
+          ctx.font = '700 13px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('Quick Tips', TIPS_RECT.x1 + 14, TIPS_RECT.y1 + 20)
+          ctx.fillStyle = '#cbd5e1'
+          ctx.font = '12px system-ui, sans-serif'
+          ctx.fillText('Use the right inspector to toggle layers', TIPS_RECT.x1 + 14, TIPS_RECT.y1 + 48)
+          ctx.fillText('and pick Crop on the left rail to resize.', TIPS_RECT.x1 + 14, TIPS_RECT.y1 + 68)
+
+          // X close button (14x14 at 525..539, 135..149)
+          ctx.fillStyle = '#ef4444'
+          ctx.fillRect(TIPS_CLOSE_RECT.x1, TIPS_CLOSE_RECT.y1, 14, 14)
+          ctx.strokeStyle = '#ffffff'
+          ctx.lineWidth = 1.8
+          ctx.beginPath()
+          ctx.moveTo(TIPS_CLOSE_RECT.x1 + 3, TIPS_CLOSE_RECT.y1 + 3)
+          ctx.lineTo(TIPS_CLOSE_RECT.x2 - 3, TIPS_CLOSE_RECT.y2 - 3)
+          ctx.moveTo(TIPS_CLOSE_RECT.x2 - 3, TIPS_CLOSE_RECT.y1 + 3)
+          ctx.lineTo(TIPS_CLOSE_RECT.x1 + 3, TIPS_CLOSE_RECT.y2 - 3)
+          ctx.stroke()
+          ctx.restore()
+        }
+
+        // Right Inspector (x: 726..1020, y: 42..624)
+        ctx.fillStyle = '#1f2534'
+        ctx.fillRect(726, 42, 294, 582)
+        ctx.strokeStyle = '#2e374b'
+        ctx.beginPath(); ctx.moveTo(726, 42); ctx.lineTo(726, 624); ctx.stroke()
+
+        // Inspector tabs (y: 48..76)
+        for (const tab of TABS) {
+          const active = state.activeTab === tab.id
+          ctx.fillStyle = active ? '#334155' : '#232b3b'
+          ctx.fillRect(tab.x1, 48, tab.x2 - tab.x1, 28)
+          ctx.strokeStyle = active ? '#60a5fa' : '#334155'
+          ctx.strokeRect(tab.x1 + 0.5, 48.5, tab.x2 - tab.x1 - 1, 27)
+          ctx.fillStyle = active ? '#f8fafc' : '#94a3b8'
+          ctx.font = '600 12px system-ui, sans-serif'
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(tab.id, (tab.x1 + tab.x2) / 2, 62)
+        }
+
+        if (state.activeTab === 'Adjust') {
+          const sliders = [
+            ['Exposure', '+0.25', 0.62],
+            ['Contrast', '+14', 0.57],
+            ['Highlights', '-18', 0.41],
+            ['Saturation', '+6', 0.53],
+          ]
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          sliders.forEach(([label, val, ratio], idx) => {
+            const y = 114 + idx * 54
+            ctx.fillStyle = '#cbd5e1'
+            ctx.font = '12px system-ui, sans-serif'
+            ctx.fillText(label, 742, y)
+            ctx.textAlign = 'right'
+            ctx.fillStyle = '#94a3b8'
+            ctx.fillText(val, 996, y)
+            ctx.textAlign = 'left'
+            ctx.fillStyle = '#334155'
+            ctx.fillRect(742, y + 14, 254, 6)
+            ctx.fillStyle = '#38bdf8'
+            ctx.fillRect(742, y + 14, Math.round(254 * ratio), 6)
+          })
+        } else if (state.activeTab === 'Layers') {
+          // Blend mode label and dropdown trigger
+          ctx.fillStyle = '#cbd5e1'
+          ctx.font = '600 12px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('Blend', 742, 107)
+
+          ctx.fillStyle = '#0f172a'
+          ctx.fillRect(DROPDOWN_TRIGGER_RECT.x1, DROPDOWN_TRIGGER_RECT.y1, 180, 24)
+          ctx.strokeStyle = state.dropdownOpen ? '#60a5fa' : '#475569'
+          ctx.strokeRect(DROPDOWN_TRIGGER_RECT.x1 + 0.5, DROPDOWN_TRIGGER_RECT.y1 + 0.5, 179, 23)
+          ctx.fillStyle = '#f8fafc'
+          ctx.font = '12px system-ui, sans-serif'
+          ctx.fillText(state.blendMode, DROPDOWN_TRIGGER_RECT.x1 + 10, 107)
+          ctx.textAlign = 'right'
+          ctx.fillStyle = '#94a3b8'
+          ctx.fillText('▾', DROPDOWN_TRIGGER_RECT.x2 - 10, 107)
+
+          // Layer rows (y: 146..288)
+          LAYER_NAMES.forEach((name, index) => {
+            const row = layerRowRect(index)
+            const eye = layerEyeRect(index)
+            const selected = state.selectedLayer === name
+            ctx.fillStyle = selected ? '#2a3750' : '#242c3d'
+            ctx.fillRect(row.x1, row.y1, row.x2 - row.x1, row.y2 - row.y1)
+            ctx.strokeStyle = selected ? '#3b82f6' : '#334155'
+            ctx.strokeRect(row.x1 + 0.5, row.y1 + 0.5, row.x2 - row.x1 - 1, row.y2 - row.y1 - 1)
+
+            drawEyeIcon((eye.x1 + eye.x2) / 2, (eye.y1 + eye.y2) / 2, state.layers[name])
+
+            ctx.fillStyle = state.layers[name] ? '#f8fafc' : '#64748b'
+            ctx.font = '600 12px system-ui, sans-serif'
+            ctx.textAlign = 'left'
+            ctx.textBaseline = 'middle'
+            ctx.fillText(name, 770, (row.y1 + row.y2) / 2)
+            ctx.textAlign = 'right'
+            ctx.fillStyle = state.layers[name] ? '#38bdf8' : '#64748b'
+            ctx.font = '11px system-ui, sans-serif'
+            ctx.fillText(state.layers[name] ? 'Visible' : 'Hidden', 994, (row.y1 + row.y2) / 2)
+          })
+
+          // Open dropdown menu overlaid above layer rows
+          if (state.dropdownOpen) {
+            ctx.fillStyle = '#0f172a'
+            ctx.fillRect(DROPDOWN_MENU_RECT.x1, DROPDOWN_MENU_RECT.y1, 180, BLEND_OPTIONS.length * 19)
+            ctx.strokeStyle = '#60a5fa'
+            ctx.strokeRect(DROPDOWN_MENU_RECT.x1 + 0.5, DROPDOWN_MENU_RECT.y1 + 0.5, 179, BLEND_OPTIONS.length * 19 - 1)
+            BLEND_OPTIONS.forEach((option, index) => {
+              const oy1 = 119 + index * 19
+              if (state.blendMode === option) {
+                ctx.fillStyle = '#1e3a8a'
+                ctx.fillRect(817, oy1 + 1, 178, 17)
+              }
+              ctx.fillStyle = '#f8fafc'
+              ctx.font = '11.5px system-ui, sans-serif'
+              ctx.textAlign = 'left'
+              ctx.textBaseline = 'middle'
+              ctx.fillText(option, 826, oy1 + 9.5)
+            })
+          }
+        } else {
+          ctx.fillStyle = '#cbd5e1'
+          ctx.font = '12px system-ui, sans-serif'
+          ctx.textAlign = 'left'
+          ctx.textBaseline = 'middle'
+          ctx.fillText('Format: PNG 24-bit', 742, 114)
+          ctx.fillText('Color Profile: sRGB', 742, 142)
+          ctx.fillText('Scale: 1x', 742, 170)
+        }
+
+        // Bottom inspector action pills (Reset and Apply, always visible)
+        ctx.fillStyle = '#334155'
+        ctx.fillRect(RESET_RECT.x1, RESET_RECT.y1, 68, 26)
+        ctx.strokeStyle = '#475569'
+        ctx.strokeRect(RESET_RECT.x1 + 0.5, RESET_RECT.y1 + 0.5, 67, 25)
+        ctx.fillStyle = '#e2e8f0'
+        ctx.font = '600 12px system-ui, sans-serif'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('Reset', (RESET_RECT.x1 + RESET_RECT.x2) / 2, (RESET_RECT.y1 + RESET_RECT.y2) / 2)
+
+        ctx.fillStyle = state.applied ? '#15803d' : '#2563eb'
+        ctx.fillRect(APPLY_RECT.x1, APPLY_RECT.y1, 68, 26)
+        ctx.strokeStyle = state.applied ? '#4ade80' : '#60a5fa'
+        ctx.strokeRect(APPLY_RECT.x1 + 0.5, APPLY_RECT.y1 + 0.5, 67, 25)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillText(state.applied ? 'Applied' : 'Apply', (APPLY_RECT.x1 + APPLY_RECT.x2) / 2, (APPLY_RECT.y1 + APPLY_RECT.y2) / 2)
+
+        // Bottom status bar (y: 624..650)
+        ctx.fillStyle = '#111622'
+        ctx.fillRect(0, 624, 1020, 26)
+        ctx.strokeStyle = '#2e374b'
+        ctx.beginPath(); ctx.moveTo(0, 624); ctx.lineTo(1020, 624); ctx.stroke()
+        const cropW = Math.round(state.crop.x2 - state.crop.x1)
+        const cropH = Math.round(state.crop.y2 - state.crop.y1)
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = '12px ui-monospace, monospace'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(
+          `Tool: ${state.activeTool} · Blend: ${state.blendMode} · Crop: ${cropW}x${cropH}${state.applied ? ' · Applied' : ''}`,
+          14,
+          637,
+        )
+
+        syncGlobal()
+      }
+
+      const pointFrom = event => {
+        const rect = canvas.getBoundingClientRect()
+        return {
+          x: Math.round((event.clientX - rect.left) * 10) / 10,
+          y: Math.round((event.clientY - rect.top) * 10) / 10,
+        }
+      }
+
+      let dragSession = null
+
+      const updateCropHandle = (handle, pt) => {
+        const minX = ARTBOARD.x1 + 8
+        const maxX = ARTBOARD.x2 - 8
+        const minY = ARTBOARD.y1 + 8
+        const maxY = ARTBOARD.y2 - 8
+        if (handle === 'SE') {
+          state.crop.x2 = Math.round(Math.max(state.crop.x1 + 40, Math.min(maxX, pt.x)))
+          state.crop.y2 = Math.round(Math.max(state.crop.y1 + 40, Math.min(maxY, pt.y)))
+        } else if (handle === 'NW') {
+          state.crop.x1 = Math.round(Math.min(state.crop.x2 - 40, Math.max(minX, pt.x)))
+          state.crop.y1 = Math.round(Math.min(state.crop.y2 - 40, Math.max(minY, pt.y)))
+        } else if (handle === 'NE') {
+          state.crop.x2 = Math.round(Math.max(state.crop.x1 + 40, Math.min(maxX, pt.x)))
+          state.crop.y1 = Math.round(Math.min(state.crop.y2 - 40, Math.max(minY, pt.y)))
+        } else if (handle === 'SW') {
+          state.crop.x1 = Math.round(Math.min(state.crop.x2 - 40, Math.max(minX, pt.x)))
+          state.crop.y2 = Math.round(Math.max(state.crop.y1 + 40, Math.min(maxY, pt.y)))
+        }
+      }
+
+      const handleClick = (x, y) => {
+        // 1. Open blend dropdown has highest z-order in Layers tab
+        if (state.activeTab === 'Layers' && state.dropdownOpen) {
+          if (inRect(x, y, DROPDOWN_MENU_RECT)) {
+            const idx = Math.min(BLEND_OPTIONS.length - 1, Math.max(0, Math.floor((y - 119) / 19)))
+            const chosen = BLEND_OPTIONS[idx]
+            state.blendMode = chosen
+            state.dropdownOpen = false
+            state.trustedClicks += 1
+            if (chosen !== 'Overlay') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'blend-option', detail: chosen })
+            draw()
+            return
+          }
+          if (inRect(x, y, DROPDOWN_TRIGGER_RECT)) {
+            state.dropdownOpen = false
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'blend-trigger', detail: 'close' })
+            draw()
+            return
+          }
+          state.dropdownOpen = false
+          state.missedClicks += 1
+          pushEvent({ type: 'click', x, y, target: 'dropdown-dismiss', detail: 'outside' })
+          draw()
+          return
+        }
+
+        // 2. Floating Quick Tips popup intercepts clicks over its rect when open
+        if (!state.tipsClosed && inRect(x, y, TIPS_RECT)) {
+          if (inRect(x, y, TIPS_CLOSE_RECT)) {
+            state.tipsClosed = true
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'tips-close', detail: 'closed' })
+          } else {
+            state.missedClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'tips-body', detail: 'missed-x' })
+          }
+          draw()
+          return
+        }
+
+        // 3. Left tool rail
+        for (const tool of TOOLS) {
+          if (x >= 9 && x <= 35 && y >= tool.cy - 13 && y <= tool.cy + 13) {
+            state.activeTool = tool.id
+            state.trustedClicks += 1
+            if (tool.id !== 'Crop') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'tool', detail: tool.id })
+            draw()
+            return
+          }
+        }
+
+        // 4. Right inspector tabs
+        for (const tab of TABS) {
+          if (x >= tab.x1 && x <= tab.x2 && y >= 48 && y <= 76) {
+            state.activeTab = tab.id
+            state.dropdownOpen = false
+            state.trustedClicks += 1
+            if (tab.id !== 'Layers') state.wrongTargetClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'tab', detail: tab.id })
+            draw()
+            return
+          }
+        }
+
+        // 5. Layers tab controls
+        if (state.activeTab === 'Layers') {
+          if (inRect(x, y, DROPDOWN_TRIGGER_RECT)) {
+            state.dropdownOpen = true
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x, y, target: 'blend-trigger', detail: 'open' })
+            draw()
+            return
+          }
+          for (let index = 0; index < LAYER_NAMES.length; index += 1) {
+            const name = LAYER_NAMES[index]
+            if (inRect(x, y, layerEyeRect(index))) {
+              state.layers[name] = !state.layers[name]
+              state.trustedClicks += 1
+              if (name !== 'Watermark') state.wrongTargetClicks += 1
+              pushEvent({ type: 'click', x, y, target: 'layer-eye', detail: `${name}:${state.layers[name]}` })
+              draw()
+              return
+            }
+            if (inRect(x, y, layerRowRect(index))) {
+              state.selectedLayer = name
+              state.missedClicks += 1
+              pushEvent({ type: 'click', x, y, target: 'layer-row-select', detail: name })
+              draw()
+              return
+            }
+          }
+        }
+
+        // 6. Reset / Apply buttons
+        if (inRect(x, y, RESET_RECT)) {
+          resetAll()
+          state.trustedClicks += 1
+          state.wrongTargetClicks += 1
+          pushEvent({ type: 'click', x, y, target: 'reset', detail: 'reset' })
+          draw()
+          return
+        }
+        if (inRect(x, y, APPLY_RECT)) {
+          state.applied = true
+          state.trustedClicks += 1
+          pushEvent({ type: 'click', x, y, target: 'apply', detail: 'applied' })
+          draw()
+          return
+        }
+
+        state.missedClicks += 1
+        pushEvent({ type: 'click', x, y, target: 'empty', detail: 'miss' })
+        draw()
+      }
+
+      canvas.addEventListener('pointerdown', event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        event.preventDefault()
+        const pt = pointFrom(event)
+        const tipsBlocksHandle = !state.tipsClosed && inRect(pt.x, pt.y, TIPS_RECT)
+        const handle = tipsBlocksHandle ? null : cropHandleAt(pt.x, pt.y)
+        canvas.setPointerCapture(event.pointerId)
+        dragSession = {
+          id: event.pointerId,
+          startX: pt.x,
+          startY: pt.y,
+          startCrop: { ...state.crop },
+          handle,
+          moved: false,
+        }
+      })
+
+      canvas.addEventListener('pointermove', event => {
+        if (!event.isTrusted) { if (event.buttons || dragSession) { state.synthetic += 1; syncGlobal() } return }
+        if (!dragSession || event.pointerId !== dragSession.id) return
+        const pt = pointFrom(event)
+        if (!dragSession.moved && Math.hypot(pt.x - dragSession.startX, pt.y - dragSession.startY) >= 5) {
+          dragSession.moved = true
+        }
+        if (dragSession.moved && dragSession.handle) {
+          updateCropHandle(dragSession.handle, pt)
+          draw()
+        }
+      })
+
+      const finishPointer = event => {
+        if (!event.isTrusted) { state.synthetic += 1; syncGlobal(); return }
+        if (!dragSession || event.pointerId !== dragSession.id) return
+        const session = dragSession
+        dragSession = null
+        const pt = pointFrom(event)
+        if (event.type === 'pointercancel') {
+          if (session.handle) {
+            state.crop = session.startCrop
+            state.missedDrags += 1
+            pushEvent({ type: 'drag-cancel', x: pt.x, y: pt.y, target: session.handle, detail: 'cancelled' })
+            draw()
+          }
+          return
+        }
+        if (session.handle) {
+          if (session.moved) {
+            updateCropHandle(session.handle, pt)
+            state.trustedDrags += 1
+            pushEvent({ type: 'drag', x: pt.x, y: pt.y, target: `crop-${session.handle}`, detail: `${state.crop.x2},${state.crop.y2}` })
+          } else {
+            state.trustedClicks += 1
+            pushEvent({ type: 'click', x: pt.x, y: pt.y, target: `crop-${session.handle}`, detail: 'no-drag' })
+          }
+          draw()
+          return
+        }
+        if (session.moved) {
+          state.missedDrags += 1
+          pushEvent({ type: 'drag-miss', x: session.startX, y: session.startY, target: 'no-handle', detail: `to:${pt.x},${pt.y}` })
+          syncGlobal()
+          return
+        }
+        handleClick(pt.x, pt.y)
+      }
+
+      canvas.addEventListener('pointerup', finishPointer)
+      canvas.addEventListener('pointercancel', finishPointer)
+
+      window.__studio = {
+        geometry: {
+          tools: TOOLS,
+          tabs: TABS,
+          tipsClose: { x: 532, y: 142 },
+          watermarkEye: { x: 751, y: 199 },
+          blendTrigger: { x: 906, y: 107 },
+          blendOverlay: { x: 906, y: 185.5 },
+          cropInitialSE: { x: 438, y: 374 },
+          anchorB: { ...ANCHOR_B },
+          apply: { x: 962, y: 591 },
+          reset: { x: 886, y: 591 },
+        },
+      }
+      state.ready = true
+      draw()
+    })()
+  </script>
+</body>
+</html>

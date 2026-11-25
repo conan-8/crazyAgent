@@ -24,7 +24,9 @@ export function parseScreenshotArgs(args = {}) {
   if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 5_000) {
     throw captureError('BAD_SCREENSHOT', 'delay_ms must be an integer from 0 to 5000')
   }
-  const scope = args.scope === undefined ? 'viewport' : args.scope
+  const scope = args.scope === undefined
+    ? (args.region !== undefined ? 'region' : 'viewport')
+    : args.scope
   if (!SCREENSHOT_SCOPES.includes(scope)) {
     throw captureError('BAD_SCREENSHOT', 'scope must be viewport, full_page, or region')
   }

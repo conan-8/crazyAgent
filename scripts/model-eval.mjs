@@ -648,6 +648,7 @@ export class PageController {
   async reset(fixturePath) {
     await this.closeOtherTabs()
     await this.ensure()
+    try { await this.page?.send('Emulation.clearDeviceMetricsOverride') } catch { /* none active */ }
     await this.navigate(`${this.fixtureBaseUrl}/${fixturePath}`)
     await this.activate()
   }
