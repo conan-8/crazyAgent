@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { docsDocumentId, docsExportRetryDelayMs, docsExportUrl, docsFetchExport } from '../sidepanel/docs-export.js'
+import { docsDocumentId, docsExportRetryDelayMs, docsExportUrl, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from '../sidepanel/docs-export.js'
 
 const URL = 'https://docs.google.com/document/d/abc_123-X/edit?tab=t.0#heading=h.test'
 
@@ -18,8 +18,15 @@ test('Docs export accepts only exact document URLs and html/txt formats', () => 
   assert.equal(docsDocumentId('https://docs.google.com/spreadsheets/d/abc/edit'), undefined)
   assert.equal(docsDocumentId('https://example.com/document/d/abc/edit'), undefined)
   assert.equal(docsDocumentId('not a url'), undefined)
-  assert.equal(docsExportUrl(URL, 'html'), 'https://docs.google.com/document/d/abc_123-X/export?format=html')
-  assert.equal(docsExportUrl(URL, 'txt'), 'https://docs.google.com/document/d/abc_123-X/export?format=txt')
+  assert.equal(docsTabId(URL), 't.0')
+  assert.equal(docsTabId('https://docs.google.com/document/d/abc_123-X/edit?tab=t.ueiagcwqzla3'), 't.ueiagcwqzla3')
+  assert.equal(docsTabId('https://docs.google.com/document/d/abc_123-X/edit'), undefined)
+  assert.equal(docsTabId('https://docs.google.com/document/d/abc_123-X/edit?tab=bad'), undefined)
+  assert.equal(docsExportUrl(URL, 'html'), 'https://docs.google.com/document/d/abc_123-X/export?format=html&tab=t.0')
+  assert.equal(docsExportUrl(URL, 'txt'), 'https://docs.google.com/document/d/abc_123-X/export?format=txt&tab=t.0')
+  assert.equal(docsExportUrl('https://docs.google.com/document/d/abc_123-X/edit?tab=t.ueiagcwqzla3', 'html'), 'https://docs.google.com/document/d/abc_123-X/export?format=html&tab=t.ueiagcwqzla3')
+  assert.equal(docsExportUrl('https://docs.google.com/document/d/abc_123-X/edit', 'html'), 'https://docs.google.com/document/d/abc_123-X/export?format=html')
+  assert.equal(docsExportUrl('https://docs.google.com/document/d/abc_123-X/edit?tab=bad', 'html'), 'https://docs.google.com/document/d/abc_123-X/export?format=html')
   assert.equal(docsExportUrl(URL, 'pdf'), undefined)
 })
 
@@ -116,4 +123,65 @@ test('Docs export shares a cooldown after the final rate-limit failure', async (
   const recovered = await docsFetchExport(otherUrl, 'html', io)
   assert.equal(recovered.body, '<html>recovered</html>')
   assert.deepEqual(sleeps, [2000, 2000, 2000, 2000, 2000])
+})
+
+test('Docs export cache serves read/verify entries fail-closed by source, TTL, and document invalidation', async () => {
+  invalidateDocsExportCache()
+  try {
+    let now = 10_000
+    let fetches = 0
+    const docA = 'https://docs.google.com/document/d/doc_cache_A/edit?tab=t.0'
+    const docB = 'https://docs.google.com/document/d/doc_cache_B/edit?tab=t.0'
+    const ioBase = {
+      coordinate: true,
+      now: () => now,
+      sleep: async ms => { now += ms },
+      fetch: async url => {
+        fetches += 1
+        return response(200, `<html>${url}#${fetches}</html>`)
+      },
+    }
+
+    // 1. Seeded verify cache is NOT served to allowCache:'read' (reads after edits stay independent).
+    assert.equal(seedDocsExportCache(docA, 'html', '<html>verified-v1</html>', 'verify', now), true)
+    const afterVerify = await docsFetchExport(docA, 'html', { ...ioBase, allowCache: 'read', cacheSource: 'read' })
+    assert.equal(afterVerify.fromCache, undefined)
+    assert.equal(fetches, 1)
+
+    // 2. Subsequent allowCache:'read' within TTL hits cache without fetching.
+    now += 1_000
+    const readHit = await docsFetchExport(docA, 'html', { ...ioBase, allowCache: 'read', cacheSource: 'read' })
+    assert.equal(readHit.fromCache, true)
+    assert.equal(readHit.body, afterVerify.body)
+    assert.equal(fetches, 1)
+
+    // 3. Re-seeding as 'verify' is served to allowCache:'any' (baselines), while omitted allowCache always fetches fresh.
+    seedDocsExportCache(docA, 'html', '<html>verified-v2</html>', 'verify', now)
+    const baselineHit = await docsFetchExport(docA, 'html', { ...ioBase, allowCache: 'any', cacheSource: 'read' })
+    assert.equal(baselineHit.fromCache, true)
+    assert.equal(baselineHit.body, '<html>verified-v2</html>')
+    assert.equal(fetches, 1)
+
+    const freshVerify = await docsFetchExport(docA, 'html', ioBase)
+    assert.equal(freshVerify.fromCache, undefined)
+    assert.equal(fetches, 2)
+
+    // 4. Scoped invalidation clears only the targeted document ID.
+    await docsFetchExport(docB, 'html', { ...ioBase, allowCache: 'any', cacheSource: 'read' })
+    assert.equal(fetches, 3)
+    invalidateDocsExportCache(docA)
+    const docBHit = await docsFetchExport(docB, 'html', { ...ioBase, allowCache: 'read', cacheSource: 'read' })
+    assert.equal(docBHit.fromCache, true)
+    const docAMiss = await docsFetchExport(docA, 'html', { ...ioBase, allowCache: 'any', cacheSource: 'read' })
+    assert.equal(docAMiss.fromCache, undefined)
+    assert.equal(fetches, 4)
+
+    // 5. Expired TTL forces a fresh fetch.
+    now += 20_000
+    const expired = await docsFetchExport(docA, 'html', { ...ioBase, allowCache: 'read', cacheSource: 'read' })
+    assert.equal(expired.fromCache, undefined)
+    assert.equal(fetches, 5)
+  } finally {
+    invalidateDocsExportCache()
+  }
 })

@@ -73,9 +73,9 @@ function validateEdit(edit, index) {
   }
 }
 
-export function validateDocsFormatEdits(edits) {
-  if (!Array.isArray(edits) || edits.length === 0 || edits.length > 50) {
-    throw formatError('DOCS_FORMAT_INVALID_EDITS', 'edits must be an array of 1 to 50 formatting objects')
+export function validateDocsFormatEdits(edits, maxEdits = 50) {
+  if (!Array.isArray(edits) || edits.length === 0 || edits.length > maxEdits) {
+    throw formatError('DOCS_FORMAT_INVALID_EDITS', `edits must be an array of 1 to ${maxEdits} formatting objects`)
   }
   return edits.map(validateEdit)
 }
@@ -132,8 +132,8 @@ function literalMatches(text, wanted) {
   return [...text.matchAll(expression)].map(match => ({ start: match.index, end: match.index + match[0].length }))
 }
 
-export function planDocsFormatEdits(blocks, edits) {
-  const normalizedEdits = validateDocsFormatEdits(edits)
+export function planDocsFormatEdits(blocks, edits, options = {}) {
+  const normalizedEdits = validateDocsFormatEdits(edits, options.maxEdits ?? 50)
   validateComparableBlocks(blocks)
   const paragraphs = comparableParagraphs(blocks)
   const plans = normalizedEdits.map((edit, index) => {
@@ -320,7 +320,7 @@ function unsupportedVerification(edits, attemptedCount, block, paragraphIndex, s
  * @param {object} [inherited] parseInheritedTextMarks maps of the two exports,
  *   `{ baseline, final }`; without them, unset span values compare as null.
  */
-export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits, attemptedCount, inherited = {}) {
+export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits, attemptedCount, inherited = {}, _options = {}) {
   if (!Array.isArray(baselineBlocks) || !Array.isArray(finalBlocks) || !Array.isArray(plans) || !Array.isArray(edits)) {
     throw formatError('DOCS_FORMAT_INVALID_VERIFICATION_INPUT', 'baselineBlocks, finalBlocks, plans, and edits must be arrays')
   }

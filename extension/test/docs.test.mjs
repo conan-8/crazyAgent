@@ -3141,3 +3141,153 @@ test('Docs Table options probe scrolls a below-fold Cell background color button
     }
   }
 })
+
+test('docsPageProbe recognizes Menus (Alt+/), option items, Add custom color, and GM3 color picker', () => {
+  const previous = ['document', 'getComputedStyle', 'Element', 'innerWidth', 'innerHeight']
+    .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  class FakeElement {
+    constructor(opts = {}) {
+      this.role = opts.role ?? ''
+      this.tag = (opts.tag ?? 'div').toLowerCase()
+      this.attrs = { ...(opts.attrs ?? {}) }
+      this.innerText = opts.text ?? ''
+      this.textContent = opts.text ?? ''
+      this.value = opts.value ?? ''
+      this.disabled = opts.disabled === true
+      this.width = opts.width ?? 100
+      this.height = opts.height ?? 24
+      this.left = opts.left ?? 10
+      this.top = opts.top ?? 10
+      this.children = opts.children ?? []
+      this.parentElement = null
+      this.isConnected = true
+      for (const child of this.children) child.parentElement = this
+    }
+    getAttribute(name) {
+      if (name === 'role') return this.role || null
+      return this.attrs[name] ?? null
+    }
+    closest(selector) {
+      if (selector === '[aria-hidden="true"],[inert]') return null
+      if (selector === '[role="dialog"]' && this.role === 'dialog') return this
+      return this.parentElement?.closest(selector) ?? null
+    }
+    matches(selector) {
+      return selector.split(',').some(part => part.trim() === this.tag)
+    }
+    contains(other) {
+      let cur = other
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    querySelectorAll(selector) {
+      const results = []
+      const walk = node => {
+        for (const child of node.children) {
+          const match = selector.split(',').some(sel => {
+            const s = sel.trim()
+            if (s === 'input' || s === 'textarea' || s === 'button') return child.tag === s
+            if (s === 'input[aria-label="Hue"]') return child.tag === 'input' && child.attrs['aria-label'] === 'Hue'
+            const roleMatch = /^\[role="([^"]+)"\]$/u.exec(s)
+            return roleMatch && child.role === roleMatch[1]
+          })
+          if (match) results.push(child)
+          walk(child)
+        }
+      }
+      walk(this)
+      return results
+    }
+    getBoundingClientRect() {
+      return { left: this.left, top: this.top, width: this.width, height: this.height, right: this.left + this.width, bottom: this.top + this.height }
+    }
+  }
+  const labelsById = { lHex: 'HexHexHex', lR: 'RRR', lG: 'GGG', lB: 'BBB' }
+  const menuInput = new FakeElement({ tag: 'input', role: 'combobox', attrs: { 'aria-label': 'Menus (Alt+/)' }, value: 'Table options' })
+  const menuOption = new FakeElement({ tag: 'div', role: 'option', text: 'Table options', left: 30, top: 60 })
+  const addCustomBtn = new FakeElement({ tag: 'button', attrs: { 'aria-label': 'Add custom color' }, left: 820, top: 300, width: 20, height: 20 })
+  const hiddenHue = new FakeElement({ tag: 'input', attrs: { 'aria-label': 'Hue' }, width: 0, height: 0 })
+  const visibleHue = new FakeElement({ tag: 'input', role: 'slider', attrs: { 'aria-label': 'Hue' }, value: '219', left: 820, top: 350 })
+  const hexBox = new FakeElement({ tag: 'input', attrs: { 'aria-labelledby': 'lHex' }, value: '#b4c6e7', left: 820, top: 380 })
+  const rBox = new FakeElement({ tag: 'input', attrs: { 'aria-labelledby': 'lR' }, value: '180', left: 820, top: 410 })
+  const gBox = new FakeElement({ tag: 'input', attrs: { 'aria-labelledby': 'lG' }, value: '198', left: 860, top: 410 })
+  const bBox = new FakeElement({ tag: 'input', attrs: { 'aria-labelledby': 'lB' }, value: '231', left: 900, top: 410 })
+  const saveBtn = new FakeElement({ tag: 'button', text: 'Save', left: 900, top: 450, width: 60, height: 28 })
+  const gm3Container = new FakeElement({ tag: 'div', children: [visibleHue, hexBox, rBox, gBox, bBox, saveBtn] })
+  const body = new FakeElement({ tag: 'body', children: [menuInput, menuOption, addCustomBtn, hiddenHue, gm3Container] })
+  const root = new FakeElement({ tag: 'html', children: [body] })
+  Object.assign(globalThis, {
+    Element: FakeElement,
+    innerWidth: 1200,
+    innerHeight: 800,
+    getComputedStyle: el => ({ display: 'block', visibility: 'visible', opacity: el === visibleHue ? '0' : '1' }),
+    document: {
+      body,
+      documentElement: root,
+      activeElement: hexBox,
+      getElementById: id => labelsById[id] ? { textContent: labelsById[id] } : null,
+      querySelectorAll: selector => root.querySelectorAll(selector),
+      elementFromPoint: (x, y) => [menuOption, addCustomBtn, hexBox, saveBtn]
+        .find(el => x >= el.left && x < el.left + el.width && y >= el.top && y < el.top + el.height) ?? null,
+    },
+  })
+  try {
+    const search = docsPageProbe('menuSearch')
+    assert.equal(search.present, true)
+    assert.equal(search.value, 'Table options')
+    const item = docsPageProbe('tableMenuItem', { name: 'Table options' })
+    assert.equal(item.present, true)
+    assert.deepEqual(item.point, { x: 80, y: 72 })
+    const cMenu = docsPageProbe('colorMenu', { attribute: 'color', value: '#b4c6e7' })
+    assert.equal(cMenu.open, true)
+    assert.deepEqual(cMenu.customPoint, { x: 830, y: 310 })
+    const cDlg = docsPageProbe('colorDialog')
+    assert.equal(cDlg.open, true)
+    assert.equal(cDlg.value, '#b4c6e7')
+    assert.equal(cDlg.parsed, '#b4c6e7')
+    assert.deepEqual(cDlg.okPoint, { x: 930, y: 464 })
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  }
+})
+
+test('docsFormatMany clicks exact preset color swatches directly without opening the custom dialog', async () => {
+  const fake = fakeFormatManyDocs({
+    blocks: [{
+      kind: 'para',
+      style: 'P',
+      text: 'Title line',
+      marked: 'Title line',
+      runs: [{ text: 'Title line', bold: false, italic: false, underline: false, strike: false, color: '#000000', highlight: 'none' }],
+    }],
+  })
+  const origRun = fake.io.runInTab
+  const origClick = fake.io.trustedClick
+  const clicked = []
+  fake.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'colorMenu') {
+      const open = fake.state.colorMenuOpen
+      return { ok: true, open, presetPoint: open && args.value === '#3f3f3f' ? { x: 25, y: 20 } : undefined, customPoint: open ? { x: 12, y: 20 } : undefined }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+  fake.io.trustedClick = async (tabId, x, y) => {
+    clicked.push(x)
+    if (x === 25) {
+      fake.state.blocks[0].runs[0].color = '#3f3f3f'
+      fake.state.colorMenuOpen = false
+      return
+    }
+    return origClick(tabId, x, y)
+  }
+  const result = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'Title line', color: '#3f3f3f' }] }, fake.io)
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(clicked.includes(25), true, 'clicked stabilized presetPoint')
+  assert.equal(clicked.includes(12), false, 'never opened custom dialog')
+})

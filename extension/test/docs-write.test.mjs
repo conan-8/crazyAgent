@@ -165,7 +165,10 @@ function fakeWrite(options = {}) {
           ? { ...block, text: ' ', runsData: [{ text: ' ', format: block.format ?? NORMAL }] }
           : block)
         : state.blocks
-      return { body: exportHtml(stalePosition || stale ? (options.blocks ?? [para('Sentinel')]) : positioned, options) }
+      const transformed = typeof options.transformVerifyBlocks === 'function' && !stalePosition && !stale && exports.length > 1
+        ? options.transformVerifyBlocks(positioned, exports.length, state)
+        : positioned
+      return { body: exportHtml(stalePosition || stale ? (options.blocks ?? [para('Sentinel')]) : transformed, options) }
     },
     dispatchTrustedKey: async (_tabId, spec, mask) => {
       events.push(`key:${spec.key}:${mask}`)
@@ -410,6 +413,9 @@ function fakeWrite(options = {}) {
       if (command === 'focusDocument') {
         state.documentFocused = true
         return { ok: true, focused: state.documentFocused }
+      }
+      if (command === 'saveStatus' && typeof options.saveStatus === 'function') {
+        return options.saveStatus(exports.length, state)
       }
       throw new Error(`unexpected probe ${command}`)
     },
@@ -927,4 +933,79 @@ test('write verification fills a span\'s missing font, size, or color from the e
   assert.equal(docsWriteBlockDifference(merged, expected, false, p), 'formatted runs: expected 3 ("Under" + " and italic" + " end."), found 1 ("Under and italic end.")')
   assert.equal(docsWriteBlockDifference(undefined, expected), 'the block is missing')
   assert.equal(docsWriteBlockDifference({ ...actual, style: 'H1' }, expected, false, p), 'style: expected "P", found "H1"')
+})
+
+test('Docs write allows at most one trailing empty Normal paragraph after page_break on an empty paragraph', async () => {
+  const injectAfterPageBreak = extraBlocks => blocks => blocks.flatMap(b => (
+    b.kind === 'pagebreak' ? [b, ...extraBlocks] : [b]
+  ))
+
+  // 1. Blank doc -> blocks[0] page_break -> H1 succeeds BOTH without and with 1 Docs-emitted empty P("").
+  const noExtra = fakeWrite({ blocks: [], namedStyles: true })
+  const resNoExtra = await runWrite(noExtra, [
+    { page_break: true },
+    { text: 'Section 1', paragraph_style: 'Heading 1' },
+  ])
+  assert.equal(resNoExtra.docs.status, 'completed')
+
+  const oneExtra = fakeWrite({ blocks: [], namedStyles: true, transformVerifyBlocks: injectAfterPageBreak([para('', 'P')]) })
+  const resOneExtra = await runWrite(oneExtra, [
+    { page_break: true },
+    { text: 'Section 1', paragraph_style: 'Heading 1' },
+  ])
+  assert.equal(resOneExtra.docs.status, 'completed')
+  assert.equal(resOneExtra.docs.verifiedCount, 2)
+
+  // 2. Two empty Ps after page_break or a non-empty P still fail closed.
+  const twoExtra = fakeWrite({ blocks: [], namedStyles: true, transformVerifyBlocks: injectAfterPageBreak([para('', 'P'), para('', 'P')]) })
+  const resTwoExtra = await runWrite(twoExtra, [
+    { page_break: true },
+    { text: 'Section 1', paragraph_style: 'Heading 1' },
+  ])
+  assert.notEqual(resTwoExtra.docs.status, 'completed')
+  assert.equal(resTwoExtra.docs.failure.code, 'DOCS_WRITE_VERIFY_FAILED')
+
+  const nonEmptyExtra = fakeWrite({ blocks: [], namedStyles: true, transformVerifyBlocks: injectAfterPageBreak([para('stray', 'P')]) })
+  const resNonEmpty = await runWrite(nonEmptyExtra, [
+    { page_break: true },
+    { text: 'Section 1', paragraph_style: 'Heading 1' },
+  ])
+  assert.notEqual(resNonEmpty.docs.status, 'completed')
+
+  // 3. page_break directly after a non-empty block does NOT allow an extra empty P.
+  const afterNonEmpty = fakeWrite({ blocks: [], namedStyles: true, transformVerifyBlocks: injectAfterPageBreak([para('', 'P')]) })
+  const resAfterNonEmpty = await runWrite(afterNonEmpty, [
+    { text: 'Intro' },
+    { page_break: true },
+    { text: 'Section 2', paragraph_style: 'Heading 1' },
+  ])
+  assert.notEqual(resAfterNonEmpty.docs.status, 'completed')
+})
+
+test('Docs write gates initial verify settle on live saveStatus and degrades cleanly when unavailable', async () => {
+  let savePolls = 0
+  const gated = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => {
+      savePolls += 1
+      if (savePolls <= 2) return { ok: true, available: true, label: 'Document status: Saving...', saving: true, saved: false }
+      return { ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }
+    },
+  })
+  const startMs = gated.io.now()
+  const gatedRes = await runWrite(gated, [{ text: 'Saved after Saving indicator' }])
+  assert.equal(gatedRes.docs.status, 'completed')
+  assert.equal(savePolls, 3)
+  assert.equal(gated.exports.length, 2)
+  assert.ok(gated.io.now() - startMs >= 250 + 300 + 150)
+
+  const unavailable = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => ({ ok: true, available: false }),
+  })
+  const startUnavail = unavailable.io.now()
+  const unavailRes = await runWrite(unavailable, [{ text: 'Degraded 350ms settle' }])
+  assert.equal(unavailRes.docs.status, 'completed')
+  assert.equal(unavailable.exports.length, 2)
+  assert.equal(unavailable.io.now() - startUnavail, 350)
 })

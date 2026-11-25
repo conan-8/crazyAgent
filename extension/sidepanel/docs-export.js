@@ -1,9 +1,11 @@
 const DEFAULT_TIMEOUT_MS = 10_000
 const DEFAULT_RETRIES = 4
 const MIN_EXPORT_INTERVAL_MS = 250
+const DEFAULT_EXPORT_CACHE_TTL_MS = 15_000
 const exportQueues = new Map()
 const exportCooldowns = new Map()
 const exportAttempts = new Map()
+const exportCache = new Map()
 
 function exportFailure(code, message) {
   const error = new Error(message)
@@ -22,10 +24,21 @@ export function docsDocumentId(value) {
   }
 }
 
+export function docsTabId(value) {
+  if (!docsDocumentId(value)) return undefined
+  try {
+    const tab = new URL(value).searchParams.get('tab')
+    return tab && /^t\.[a-zA-Z0-9_-]+$/u.test(tab) ? tab : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function docsExportUrl(value, format = 'html') {
   const id = docsDocumentId(value)
   if (!id || !['html', 'txt'].includes(format)) return undefined
-  return `https://docs.google.com/document/d/${id}/export?format=${format}`
+  const tab = docsTabId(value)
+  return `https://docs.google.com/document/d/${id}/export?format=${format}${tab ? `&tab=${encodeURIComponent(tab)}` : ''}`
 }
 
 export function docsExportRetryDelayMs(retryAfter, attempt) {
@@ -77,6 +90,26 @@ async function performExport(tabUrl, format, io, target, coordinated) {
   throw exportFailure('DOCS_EXPORT_FAILED', 'Docs export exhausted its bounded attempts')
 }
 
+export function invalidateDocsExportCache(tabUrl) {
+  if (tabUrl === undefined) {
+    exportCache.clear()
+    return
+  }
+  const id = docsDocumentId(tabUrl)
+  if (!id) return
+  for (const [target, entry] of exportCache.entries()) {
+    if (entry.id === id) exportCache.delete(target)
+  }
+}
+
+export function seedDocsExportCache(tabUrl, format = 'html', body, source = 'verify', nowMs = Date.now()) {
+  const target = docsExportUrl(tabUrl, format)
+  const id = docsDocumentId(tabUrl)
+  if (!target || !id || typeof body !== 'string') return false
+  exportCache.set(target, { body, id, url: target, source, fetchedAt: nowMs })
+  return true
+}
+
 export async function docsFetchExport(tabUrl, format = 'html', io = {}) {
   const target = docsExportUrl(tabUrl, format)
   if (!target) throw exportFailure('DOCS_EXPORT_URL_UNSUPPORTED', 'A supported https://docs.google.com/document/d/ URL is required')
@@ -86,11 +119,29 @@ export async function docsFetchExport(tabUrl, format = 'html', io = {}) {
   const sleep = io.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
   const previous = exportQueues.get(target) ?? Promise.resolve()
   const run = previous.catch(() => {}).then(async () => {
+    const allowCache = io.allowCache === 'read' || io.allowCache === 'any' ? io.allowCache : undefined
+    const cacheTtlMs = Number.isFinite(io.cacheTtlMs) && io.cacheTtlMs >= 0 ? io.cacheTtlMs : DEFAULT_EXPORT_CACHE_TTL_MS
+    if (allowCache) {
+      const cached = exportCache.get(target)
+      if (cached) {
+        if (now() - cached.fetchedAt <= cacheTtlMs) {
+          if (allowCache === 'any' || cached.source === 'read') {
+            return { body: cached.body, id: cached.id, url: cached.url, rateLimitRetries: 0, rateLimitWaitMs: 0, fromCache: true }
+          }
+        } else {
+          exportCache.delete(target)
+        }
+      }
+    }
     const lastAttempt = exportAttempts.get(target)
     const nextAttempt = lastAttempt === undefined ? 0 : lastAttempt + MIN_EXPORT_INTERVAL_MS
     const wait = Math.max(exportCooldowns.get(target) ?? 0, nextAttempt) - now()
     if (wait > 0) await sleep(wait)
-    return performExport(tabUrl, format, io, target, true)
+    const result = await performExport(tabUrl, format, io, target, true)
+    if (io.cacheSource === 'read' || io.cacheSource === 'verify') {
+      exportCache.set(target, { body: result.body, id: result.id, url: result.url, source: io.cacheSource, fetchedAt: now() })
+    }
+    return result
   })
   const gate = run.catch(() => {})
   exportQueues.set(target, gate)

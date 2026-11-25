@@ -15,9 +15,12 @@ import {
 } from './action-expect.js'
 
 const DOCS_FONT_MAX_CHARS = 100
+const DOCS_TABLE_CREATE_MAX_FONT_CHARS = 80
+const DOCS_TABLE_MAX_CREATE_RULES = 50
 const DOCS_PARAGRAPH_STYLES = ['Normal text', 'Title', 'Subtitle', 'Heading 1', 'Heading 2', 'Heading 3', 'Heading 4', 'Heading 5', 'Heading 6']
 const DOCS_FORMAT_ATTRIBUTES = ['paragraph_style', 'font_size', 'bold', 'italic', 'underline', 'font']
 const DOCS_FORMAT_MANY_ATTRIBUTES = [...DOCS_FORMAT_ATTRIBUTES, 'color', 'highlight']
+const DOCS_TABLE_CREATE_STYLE_ATTRIBUTES = ['font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight', 'cell_background']
 
 function checkedActionExpect(value, op, path, batch = false) {
   if (value === undefined) return undefined
@@ -291,12 +294,24 @@ function normalizeDocsTableArgs(args) {
   if (!isRecord(args)) throw new Error('browser_docs_table arguments must be an object')
   const actions = ['read', 'create', 'write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table']
   if (!actions.includes(args.action)) throw new Error(`browser_docs_table action must be one of ${actions.join(', ')}`)
-  const allowed = new Set(['action', 'table', 'rows', 'columns', 'values', 'edits', 'row', 'column', 'position', 'count'])
+  const allowed = new Set(['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'])
   rejectUnknownArguments('browser_docs_table', args, allowed)
   const forward = { action: 'table', tableAction: args.action }
   const positive = (value, label, maximum = 1_000) => {
     if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`${label} must be a positive one-based index no greater than ${maximum}`)
     return value
+  }
+  const indexList = (list, maximum, label) => {
+    if (!Array.isArray(list) || list.length === 0 || list.length > maximum) {
+      throw new Error(`${label} must be an array of 1 to ${maximum} unique indexes`)
+    }
+    const seen = new Set()
+    return list.map((item, idx) => {
+      const resolved = positive(item, `${label}[${idx}]`, maximum)
+      if (seen.has(resolved)) throw new Error(`${label} contains duplicate index ${resolved}`)
+      seen.add(resolved)
+      return resolved
+    })
   }
   if (args.table !== undefined) forward.table = positive(args.table, 'browser_docs_table table')
   const only = keys => {
@@ -327,7 +342,10 @@ function normalizeDocsTableArgs(args) {
     return forward
   }
   if (args.action === 'create') {
-    only(['rows', 'columns', 'values'])
+    if (args.rows === undefined && args.row !== undefined) {
+      throw new Error('browser_docs_table create uses "rows" (row count), not "row". Allowed: action, rows, columns, values, merges, styles')
+    }
+    only(['rows', 'columns', 'values', 'merges', 'styles'])
     forward.rows = positive(args.rows, 'browser_docs_table rows', 100)
     forward.columns = positive(args.columns, 'browser_docs_table columns', 20)
     let total = 0
@@ -342,9 +360,74 @@ function normalizeDocsTableArgs(args) {
       }))
     }
     if (total > 20_000) throw new Error('browser_docs_table values may contain at most 20000 characters in total')
+    if (args.merges !== undefined) {
+      if (!Array.isArray(args.merges) || args.merges.length === 0 || args.merges.length > DOCS_TABLE_MAX_CREATE_RULES) {
+        throw new Error(`browser_docs_table merges must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} merge regions`)
+      }
+      const occupied = new Set()
+      forward.merges = args.merges.map((merge, index) => {
+        const label = `browser_docs_table merges[${index}]`
+        if (!isRecord(merge)) throw new Error(`${label} must be an object`)
+        rejectUnknownArguments(label, merge, ['row', 'column', 'rowspan', 'colspan'])
+        const row = positive(merge.row, `${label}.row`, forward.rows)
+        const column = positive(merge.column, `${label}.column`, forward.columns)
+        const rowspan = merge.rowspan === undefined ? 1 : positive(merge.rowspan, `${label}.rowspan`, forward.rows)
+        const colspan = merge.colspan === undefined ? 1 : positive(merge.colspan, `${label}.colspan`, forward.columns)
+        if (rowspan === 1 && colspan === 1) throw new Error(`${label} requires rowspan > 1 or colspan > 1`)
+        if (row + rowspan - 1 > forward.rows || column + colspan - 1 > forward.columns) {
+          throw new Error(`${label} extends outside the ${forward.rows} by ${forward.columns} table`)
+        }
+        if (colspan === forward.columns && rowspan > 1) {
+          throw new Error(`${label} cannot span every column across multiple rows`)
+        }
+        for (let r = row; r < row + rowspan; r += 1) {
+          for (let c = column; c < column + colspan; c += 1) {
+            const key = `${r}:${c}`
+            if (occupied.has(key)) throw new Error(`${label} overlaps an earlier merge region at row ${r}, column ${c}`)
+            occupied.add(key)
+            if ((r !== row || c !== column) && forward.values?.[r - 1]?.[c - 1]) {
+              throw new Error(`${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+            }
+          }
+        }
+        return { row, column, rowspan, colspan }
+      })
+    }
+    if (args.styles !== undefined) {
+      if (!Array.isArray(args.styles) || args.styles.length === 0 || args.styles.length > DOCS_TABLE_MAX_CREATE_RULES) {
+        throw new Error(`browser_docs_table styles must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} style rules`)
+      }
+      forward.styles = args.styles.map((rule, index) => {
+        const label = `browser_docs_table styles[${index}]`
+        if (!isRecord(rule)) throw new Error(`${label} must be an object`)
+        rejectUnknownArguments(label, rule, ['row', 'rows', 'column', 'columns', ...DOCS_TABLE_CREATE_STYLE_ATTRIBUTES])
+        if (rule.row !== undefined && rule.rows !== undefined) throw new Error(`${label} cannot specify both row and rows`)
+        if (rule.column !== undefined && rule.columns !== undefined) throw new Error(`${label} cannot specify both column and columns`)
+        const normalized = {}
+        if (rule.row !== undefined) normalized.row = positive(rule.row, `${label}.row`, forward.rows)
+        if (rule.rows !== undefined) normalized.rows = indexList(rule.rows, forward.rows, `${label}.rows`)
+        if (rule.column !== undefined) normalized.column = positive(rule.column, `${label}.column`, forward.columns)
+        if (rule.columns !== undefined) normalized.columns = indexList(rule.columns, forward.columns, `${label}.columns`)
+        const requested = DOCS_TABLE_CREATE_STYLE_ATTRIBUTES.filter(attribute => rule[attribute] !== undefined)
+        if (requested.length === 0) throw new Error(`${label} requires at least one style attribute`)
+        const textRequested = requested.filter(attribute => attribute !== 'cell_background')
+        if (rule.font !== undefined && (typeof rule.font !== 'string' || rule.font.trim().length === 0 || rule.font.length > DOCS_TABLE_CREATE_MAX_FONT_CHARS)) {
+          throw new Error(`${label} font must be a non-empty string of at most ${DOCS_TABLE_CREATE_MAX_FONT_CHARS} characters`)
+        }
+        Object.assign(normalized, normalizeDocsFormatAttributes(rule, label, textRequested))
+        if (rule.cell_background !== undefined) {
+          validateDocsWriteColor(rule.cell_background, false, `${label} cell_background`)
+          normalized.cell_background = rule.cell_background.toLowerCase()
+        }
+        return normalized
+      })
+    }
     return forward
   }
   if (args.action === 'write' || args.action === 'format') {
+    if (args.row !== undefined || args.column !== undefined) {
+      throw new Error(`browser_docs_table ${args.action} places "row"/"column" inside edits[] objects, not at the top level. Allowed: action, table, edits`)
+    }
     only(['table', 'edits'])
     const maximum = args.action === 'write' ? 100 : 50
     if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > maximum) throw new Error(`browser_docs_table ${args.action} requires 1 to ${maximum} edits`)
@@ -388,6 +471,12 @@ function normalizeDocsTableArgs(args) {
     return forward
   }
   const key = args.action === 'delete_rows' ? 'rows' : 'columns'
+  if (args.action === 'delete_rows' && args.rows === undefined && args.row !== undefined) {
+    throw new Error('browser_docs_table delete_rows uses "rows" (array of 1-based indexes, e.g. [12]), not "row". Allowed: action, table, rows')
+  }
+  if (args.action === 'delete_columns' && args.columns === undefined && args.column !== undefined) {
+    throw new Error('browser_docs_table delete_columns uses "columns" (array of 1-based indexes, e.g. [2]), not "column". Allowed: action, table, columns')
+  }
   only(['table', key])
   const maximum = key === 'rows' ? 100 : 20
   if (!Array.isArray(args[key]) || args[key].length < 1 || args[key].length > maximum) throw new Error(`browser_docs_table ${key} must be a non-empty array`)
@@ -476,6 +565,88 @@ function validateDocsWriteBlocks(blocks) {
   if (totalChars > 20_000) throw new Error('browser_docs_write blocks contain more than 20000 characters')
 }
 
+function escapeTableHtml(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+}
+
+function escapeTableCellHtml(value) {
+  return escapeTableHtml(value)
+    .replace(/^ +| +$/gu, match => '&nbsp;'.repeat(match.length))
+    .replace(/ {2,}/gu, match => ` ${'&nbsp;'.repeat(match.length - 1)}`)
+}
+
+function tableStyleMatches(rule, row, column) {
+  const rowMatch = rule.row !== undefined ? rule.row === row : rule.rows ? rule.rows.includes(row) : true
+  if (!rowMatch) return false
+  return rule.column !== undefined ? rule.column === column : rule.columns ? rule.columns.includes(column) : true
+}
+
+function buildDocsTableCreateHtml(request) {
+  const anchorByCoord = new Map()
+  const covered = new Set()
+  for (const merge of request.merges ?? []) {
+    anchorByCoord.set(`${merge.row}:${merge.column}`, merge)
+    for (let r = merge.row; r < merge.row + merge.rowspan; r += 1) {
+      for (let c = merge.column; c < merge.column + merge.colspan; c += 1) {
+        if (r !== merge.row || c !== merge.column) covered.add(`${r}:${c}`)
+      }
+    }
+  }
+  const rules = request.styles ?? []
+  const textRows = []
+  const htmlRows = []
+  for (let row = 1; row <= request.rows; row += 1) {
+    const rowCells = []
+    const rowTexts = []
+    for (let column = 1; column <= request.columns; column += 1) {
+      const key = `${row}:${column}`
+      if (covered.has(key)) continue
+      const merge = anchorByCoord.get(key)
+      const style = {}
+      for (const rule of rules) {
+        if (!tableStyleMatches(rule, row, column)) continue
+        for (const attribute of DOCS_TABLE_CREATE_STYLE_ATTRIBUTES) {
+          if (rule[attribute] !== undefined) style[attribute] = rule[attribute]
+        }
+      }
+      const cellText = request.values?.[row - 1]?.[column - 1] ?? ''
+      rowTexts.push(cellText)
+      const attrs = []
+      const colspan = merge?.colspan ?? 1
+      const rowspan = merge?.rowspan ?? 1
+      if (colspan > 1) attrs.push(`colspan="${colspan}"`)
+      if (rowspan > 1) attrs.push(`rowspan="${rowspan}"`)
+      const tdStyle = `border:1px solid #000000;padding:5px;vertical-align:top${style.cell_background ? `;background-color:${style.cell_background}` : ''}`
+      attrs.push(`style="${tdStyle}"`)
+      const spanDecls = []
+      if (cellText) {
+        if (style.font !== undefined) {
+          const cssFont = /^[a-zA-Z0-9_-]+$/u.test(style.font) ? style.font : `'${style.font.replaceAll("'", "\\'")}'`
+          spanDecls.push(`font-family:${cssFont}`)
+        }
+        if (style.font_size !== undefined) spanDecls.push(`font-size:${style.font_size}pt`)
+        if (style.bold === true) spanDecls.push('font-weight:700')
+        else if (style.bold === false) spanDecls.push('font-weight:400')
+        if (style.italic === true) spanDecls.push('font-style:italic')
+        else if (style.italic === false) spanDecls.push('font-style:normal')
+        if (style.underline === true) spanDecls.push('text-decoration:underline')
+        else if (style.underline === false) spanDecls.push('text-decoration:none')
+        if (style.color !== undefined) spanDecls.push(`color:${style.color}`)
+        if (style.highlight !== undefined && style.highlight !== 'none') spanDecls.push(`background-color:${style.highlight}`)
+      }
+      const escaped = escapeTableCellHtml(cellText)
+      const content = spanDecls.length > 0 ? `<span style="${escapeTableHtml(spanDecls.join(';'))}">${escaped}</span>` : escaped
+      rowCells.push(`<td ${attrs.join(' ')}><p style="margin:0;padding:0">${content}</p></td>`)
+    }
+    textRows.push(rowTexts.join('\t'))
+    htmlRows.push(`<tr>${rowCells.join('')}</tr>`)
+  }
+  return {
+    html: `<table style="border-collapse:collapse;width:100%"><tbody>${htmlRows.join('')}</tbody></table>`,
+    text: textRows.join('\n'),
+  }
+}
+
 export {
   CLICK_AT_VIEW_MODES,
   DOCS_FONT_MAX_CHARS,
@@ -483,6 +654,7 @@ export {
   DOCS_PARAGRAPH_STYLES,
   VIEW_MODES,
   assertBatchArgumentNames,
+  buildDocsTableCreateHtml,
   checkedActionExpect,
   checkedDocsOccurrence,
   checkedView,

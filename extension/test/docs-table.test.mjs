@@ -1,9 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { docsPageProbe, docsPrefixDifference, docsTable, docsTableCreateVerification, executeOperation } from '../sidepanel/browser.js'
-import { docsFormatToggleEvidence, planDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
+import { docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
 import { parseDocStructure, parseInheritedTextMarks } from '../sidepanel/docs-structure.js'
 import {
+  docsTableAnchor,
+  docsTableBestAnchor,
+  docsTableCellBackgroundEdits,
   docsTableCreateHtml,
   docsTableFindPlan,
   docsTableFormatEdits,
@@ -12,11 +15,13 @@ import {
   docsTableStructureRequest,
   parseDocsTableArgs,
   planDocsTableWrite,
+  resolveDocsTableCreateSpec,
   selectDocsTable,
   verifyDocsTableCellBackground,
   verifyDocsTableCellBackgroundBatch,
   verifyDocsTableStructure,
   verifyDocsTableUnmerge,
+  verifyDocsTableWriteBatch,
 } from '../sidepanel/docs-table.js'
 
 const URL = 'https://docs.google.com/document/d/abc/edit'
@@ -26,7 +31,7 @@ const cell = (text = '') => ({ text, paragraphs: [para(text)], rowspan: 1, colsp
 const table = (values, index = 1) => ({ kind: 'table', index, rows: values.map(row => row.map(cell)) })
 
 function exportHtml(blocks) {
-  const runHtml = run => `<span style="font-weight:${run.bold ? 700 : 400};font-style:${run.italic ? 'italic' : 'normal'};text-decoration:${run.underline ? 'underline' : 'none'};color:${run.color ?? '#000000'};background-color:${run.highlight && run.highlight !== 'none' ? run.highlight : 'transparent'}">${escapeHtml(run.text)}</span>`
+  const runHtml = run => `<span style="${run.font ? `font-family:'${escapeHtml(run.font)}';` : ''}${run.fontSize !== undefined ? `font-size:${run.fontSize}pt;` : ''}font-weight:${run.bold ? 700 : 400};font-style:${run.italic ? 'italic' : 'normal'};text-decoration:${run.underline ? 'underline' : 'none'};color:${run.color ?? '#000000'};background-color:${run.highlight && run.highlight !== 'none' ? run.highlight : 'transparent'}">${escapeHtml(run.text)}</span>`
   const paragraphHtml = block => `<p>${block.runs.map(runHtml).join('')}</p>`
   return `<html><body>${blocks.map(block => {
     if (block.kind === 'para') return paragraphHtml(block)
@@ -181,6 +186,8 @@ function fakeDocs(initialBlocks = [para()], options = {}) {
         state.menuOpen = false
         state.insertMenuOpen = false
         state.tableGridOpen = false
+        state.backgroundMenuOpen = false
+        state.colorDialogOpen = false
         return
       }
       if (key === 'arrowright' && mask === 8) {
@@ -209,14 +216,32 @@ function fakeDocs(initialBlocks = [para()], options = {}) {
         return
       }
       if (key === 'tab') {
+        if (!state.currentCell && state.selection?.entry?.tableIndex !== undefined) {
+          const entry = state.selection.entry
+          state.currentCell = { tableIndex: entry.tableIndex, rowIndex: entry.rowIndex, columnIndex: entry.columnIndex }
+        }
         const { tableBlock } = currentTableAndCell()
         if (!tableBlock) throw new Error('tab outside table')
-        const columns = tableBlock.rows[0].length
-        const current = state.currentCell.rowIndex * columns + state.currentCell.columnIndex
+        const flat = []
+        for (const [rIdx, row] of tableBlock.rows.entries()) {
+          for (const [cIdx, item] of row.entries()) flat.push({ rIdx, cIdx, item })
+        }
+        const current = flat.findIndex(entry => entry.rIdx === state.currentCell.rowIndex && entry.cIdx === state.currentCell.columnIndex)
         const next = current + (mask === 8 ? -1 : 1)
-        if (next < 0 || next >= tableBlock.rows.length * columns) throw new Error('tab left table')
-        state.currentCell.rowIndex = Math.floor(next / columns)
-        state.currentCell.columnIndex = next % columns
+        if (next < 0 || next >= flat.length) throw new Error('tab left table')
+        const target = flat[next]
+        state.currentCell.rowIndex = target.rIdx
+        state.currentCell.columnIndex = target.cIdx
+        if (options.tabSelectsCell !== false && target.item.paragraphs[0]?.text) {
+          const block = target.item.paragraphs[0]
+          state.selection = {
+            entry: { tableIndex: tableBlock.index, rowIndex: target.rIdx, columnIndex: target.cIdx, paragraphIndex: 0, block },
+            start: 0,
+            end: block.text.length,
+          }
+        } else {
+          state.selection = undefined
+        }
         return
       }
       if (key === '/' && mask === 1) {
@@ -306,6 +331,7 @@ function fakeDocs(initialBlocks = [para()], options = {}) {
         const targets = row.slice(state.currentCell.columnIndex, state.currentCell.columnIndex + count)
         if (targets.length !== count) throw new Error('cell background selection crosses the row')
         for (const target of targets) target.background = '#d9d9d9'
+        state.backgroundMenuOpen = false
         return
       }
       if (x === 12) {
@@ -458,7 +484,8 @@ function fakeDocs(initialBlocks = [para()], options = {}) {
       if (command === 'format') {
         if (options.toolbarUnavailable) return { ok: false, code: 'CONTROL_NOT_FOUND', message: 'Main toolbar bold: expected one exact control, found 0' }
         const block = selectedParagraph()
-        const bold = Boolean(block?.runs.some(run => positions(block.text, state.findValue).length && run.bold))
+        const selectedText = block && state.selection ? block.text.slice(state.selection.start, state.selection.end) : ''
+        const bold = Boolean(selectedText && block.runs.some(run => run.bold))
         return { ok: true, bold }
       }
       throw new Error(`unexpected probe ${command}`)
@@ -501,9 +528,13 @@ test('Docs table Find plans distinguish duplicate cells and navigate to an empty
   const target = entries.find(entry => entry.tableIndex === 1 && entry.rowIndex === 1 && entry.columnIndex === 0)
   assert.deepEqual(docsTableFindPlan(entries, target), { text: 'same', occurrence: 3, matchCount: 3, entry: target })
   const navigation = docsTableNavigationPlan(blocks, selectDocsTable(blocks), 2, 2)
-  assert.equal(navigation.text, 'same')
-  assert.equal(navigation.occurrence, 3)
-  assert.equal(navigation.steps, 1)
+  assert.equal(navigation.text, 'x')
+  assert.equal(navigation.occurrence, 1)
+  assert.equal(navigation.steps, 2)
+  const tiedBlocks = [table([['dup', ''], ['dup', '']])]
+  const tied = docsTableNavigationPlan(tiedBlocks, selectDocsTable(tiedBlocks), 2, 2)
+  assert.equal(tied.occurrence, 2)
+  assert.equal(tied.steps, 1)
 })
 
 test('Docs table write planning rejects duplicates, merged cells, and multi-paragraph targets before mutation', () => {
@@ -751,7 +782,7 @@ test('Docs table batches whole-table backgrounds once per row', async () => {
   assert.equal(result.docs.verifiedCount, 9)
   assert.equal(result.docs.appliedCount, 9)
   assert.equal(fake.state.clicks.filter(x => x === 63).length, 3)
-  assert.equal(fake.state.exports, 4)
+  assert.equal(fake.state.exports, 2)
   assert.ok(selectDocsTable(fake.state.blocks).rows.every(row => row.every(item => item.background === '#d9d9d9')))
 })
 
@@ -1122,4 +1153,418 @@ test('Docs table menu command falls back to Format > Table when Alt+/ search ope
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.ok(fake.state.clicks.includes(70), 'fell back to native Format menu')
   assert.ok(fake.state.hovers.includes(71), 'hovered native Table submenu')
+})
+
+test('Docs table anchor selectors prefer unique fewest-occurrence cells', () => {
+  const blocks = [para('Dup'), table([['Dup', 'UniqueAnchorLabel'], ['Dup', 'mid']])]
+  const tbl = selectDocsTable(blocks)
+  const regionAnchor = docsTableAnchor(blocks, tbl, 'row', 1)
+  assert.equal(regionAnchor.text, 'UniqueAnchorLabel')
+  assert.equal(regionAnchor.occurrence, 1)
+  assert.equal(regionAnchor.matchCount, 1)
+  const best = docsTableBestAnchor(blocks, tbl)
+  assert.equal(best.text, 'UniqueAnchorLabel')
+  assert.equal(best.row, 1)
+  assert.equal(best.column, 2)
+  assert.equal(best.index, 1)
+})
+
+test('Docs table cell backgrounds shade empty cells via Tab and fail closed on wholly empty tables', async () => {
+  const halfEmpty = fakeDocs([table([['Anchor', ''], ['B1', '']])])
+  const okRes = await docsTable({}, { action: 'format', edits: [{ column: 2, cell_background: '#D9D9D9' }] }, halfEmpty.io)
+  assert.equal(okRes.docs.status, 'completed', JSON.stringify(okRes.docs))
+  assert.equal(halfEmpty.state.exports, 2)
+  assert.equal(halfEmpty.state.clicks.filter(x => x === 50).length, 1, 'opens Table options only once')
+  assert.deepEqual(selectDocsTable(halfEmpty.state.blocks).rows.map(row => row.map(item => item.background)), [
+    ['none', '#d9d9d9'],
+    ['none', '#d9d9d9'],
+  ])
+
+  const allEmpty = fakeDocs([table([['', ''], ['', '']])])
+  await assert.rejects(
+    docsTable({}, { action: 'format', edits: [{ row: 1, cell_background: '#D9D9D9' }] }, allEmpty.io),
+    error => error.code === 'DOCS_TABLE_UNANCHORED',
+  )
+  assert.equal(allEmpty.state.clicks.length, 0)
+})
+
+test('Docs table cell background keeps panel open across groups and closes it in finally on failure', async () => {
+  const fake = fakeDocs([table([['A1', 'A2'], ['B1', 'B2'], ['C1', 'C2']])])
+  const origClick = fake.io.trustedClick
+  let dialogCommits = 0
+  fake.io.trustedClick = async (tabId, x, y) => {
+    if (x === 16) {
+      dialogCommits += 1
+      if (dialogCommits === 2) throw new Error('simulated click failure on row 2')
+    }
+    return origClick(tabId, x, y)
+  }
+  const res = await docsTable({}, { action: 'format', edits: [{ column: 1, cell_background: '#B4C6E7' }] }, fake.io)
+  assert.equal(res.docs.status, 'partial', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 1)
+  assert.equal(fake.state.cellPanelOpen, false, 'side sheet closed in finally after error')
+  assert.equal(fake.state.exports, 2, '1 baseline + 1 final partial batch verify')
+})
+
+test('Docs table format uses Tab stepping after one anchor and falls back cleanly when Tab does not select text', async () => {
+  const tabStepped = fakeDocs([table([['H1', 'H2', 'H3'], ['D1', 'D2', 'D3']])])
+  let findOpens = 0
+  const origKey = tabStepped.io.dispatchTrustedKey
+  tabStepped.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (spec.key.toLowerCase() === 'f' && mask === 2) findOpens += 1
+    return origKey(tabId, spec, mask)
+  }
+  const fastRes = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, tabStepped.io)
+  assert.equal(fastRes.docs.status, 'completed')
+  assert.equal(tabStepped.state.exports, 2, 'single baseline export shared with docsFormatManyFlow + single verify')
+  assert.equal(findOpens, 1, 'Find opened only once to anchor Tab stepping')
+
+  const fallback = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { tabSelectsCell: false })
+  let fallbackFindOpens = 0
+  const origFallbackKey = fallback.io.dispatchTrustedKey
+  fallback.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (spec.key.toLowerCase() === 'f' && mask === 2) fallbackFindOpens += 1
+    return origFallbackKey(tabId, spec, mask)
+  }
+  const fbRes = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fallback.io)
+  assert.equal(fbRes.docs.status, 'completed', JSON.stringify(fbRes.docs))
+  assert.ok(fallbackFindOpens >= 2, 'fell back to Find when Tab selection could not be proven')
+  assert.ok(selectDocsTable(fallback.state.blocks).rows[0].every(item => item.paragraphs[0].runs.every(run => run.bold)))
+})
+
+test('Docs table multi-edit write and multi-op structure each run one final batch export verification', async () => {
+  const writer = fakeDocs([table([['A', ''], ['C', '']])])
+  const writeRes = await docsTable({}, {
+    action: 'write',
+    edits: [
+      { row: 1, column: 2, value: 'B' },
+      { row: 2, column: 2, value: 'D' },
+      { row: 1, column: 1, value: 'A2' },
+    ],
+  }, writer.io)
+  assert.equal(writeRes.docs.status, 'completed', JSON.stringify(writeRes.docs))
+  assert.equal(writeRes.docs.verifiedCount, 3)
+  assert.equal(writer.state.exports, 2, '1 baseline + 1 final batch export')
+  assert.deepEqual(selectDocsTable(writer.state.blocks).rows.map(row => row.map(c => c.text)), [['A2', 'B'], ['C', 'D']])
+
+  const struct = fakeDocs([table([['r1c1', 'r1c2'], ['r2c1', 'r2c2'], ['r3c1', 'r3c2']])])
+  const insRes = await docsTable({}, { action: 'insert_rows', row: 2, position: 'before', count: 2 }, struct.io)
+  assert.equal(insRes.docs.status, 'completed', JSON.stringify(insRes.docs))
+  assert.equal(insRes.docs.completedCount, 2)
+  assert.equal(struct.state.exports, 2, '1 baseline + 1 final structure export')
+  assert.equal(selectDocsTable(struct.state.blocks).rows.length, 5)
+})
+
+test('Docs table create supports one-shot merges and layered styles and verifies them cleanly', () => {
+  const parsed = parseDocsTableArgs({
+    action: 'create',
+    rows: 3,
+    columns: 3,
+    values: [
+      ['Merged Title', '', ''],
+      ['Metric', 'Q1', 'Q2'],
+      ['Revenue', '10', '20'],
+    ],
+    merges: [{ row: 1, column: 1, colspan: 3 }],
+    styles: [
+      { row: 1, cell_background: '#3F3F3F', bold: true, color: '#FFFFFF', font: 'Times New Roman', font_size: 13 },
+      { column: 1, rows: [2, 3], bold: true, cell_background: '#F2F2F2' },
+      { rows: [2], columns: [2, 3], italic: true },
+    ],
+  })
+  const spec = resolveDocsTableCreateSpec(parsed)
+  assert.equal(spec.cellCount, 7)
+  assert.equal(spec.rows[0].length, 1)
+  assert.equal(spec.rows[0][0].colspan, 3)
+  const content = docsTableCreateHtml(parsed)
+  assert.match(content.html, /colspan="3"/)
+  assert.match(content.html, /background-color:#3f3f3f/)
+  assert.match(content.html, /font-family:&#39;Times New Roman&#39;|font-family:'Times New Roman'/)
+  assert.match(content.html, /font-size:13pt/)
+  assert.equal(content.text, 'Merged Title\nMetric\tQ1\tQ2\nRevenue\t10\t20')
+
+  assert.throws(() => parseDocsTableArgs({
+    action: 'create', rows: 2, columns: 2, values: [['A', 'NonEmpty'], ['B', 'C']], merges: [{ row: 1, column: 1, colspan: 2 }],
+  }), error => error.code === 'DOCS_TABLE_BAD_VALUES')
+
+  const baseHtml = '<html><body><p>Intro</p></body></html>'
+  const prefix = parseDocStructure(baseHtml)
+  const baseInherited = parseInheritedTextMarks(baseHtml)
+  const built = parseDocStructure(`<html><body><p>Intro</p>${content.html}<p></p></body></html>`)
+  const inherited = parseInheritedTextMarks(`<html><body><p>Intro</p>${content.html}<p></p></body></html>`)
+  const ok = docsTableCreateVerification(prefix, 0, built, parsed, baseInherited, inherited)
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+
+  const wrongBg = structuredClone(built)
+  wrongBg[1].rows[0][0].background = '#cccccc'
+  assert.equal(docsTableCreateVerification(prefix, 0, wrongBg, parsed, baseInherited, inherited).code, 'DOCS_TABLE_VERIFY_FAILED')
+
+  const wrongSpan = structuredClone(built)
+  wrongSpan[1].rows[0][0].colspan = 1
+  assert.equal(docsTableCreateVerification(prefix, 0, wrongSpan, parsed, baseInherited, inherited).code, 'DOCS_TABLE_VERIFY_FAILED')
+})
+
+test('Docs table create uses one native grid open for plain small tables and skips grid for styled osStage creates', async () => {
+  const plain = fakeDocs([para('Header')])
+  let insertClicks = 0
+  const origClick = plain.io.trustedClick
+  plain.io.trustedClick = async (tabId, x, y) => {
+    if (x === 80) insertClicks += 1
+    return origClick(tabId, x, y)
+  }
+  const plainRes = await docsTable({}, { action: 'create', rows: 2, columns: 2, values: [['a', 'b'], ['c', 'd']] }, plain.io)
+  assert.equal(plainRes.docs.status, 'completed')
+  assert.equal(insertClicks, 1, 'plain native create opens Insert -> Table -> grid only once')
+
+  const styled = fakeDocs([para('Sentinel')])
+  let styledClicks = 0
+  styled.io.trustedClick = async () => { styledClicks += 1 }
+  const stageReq = await docsTable({}, {
+    action: 'create',
+    rows: 2,
+    columns: 2,
+    values: [['Header', ''], ['Metric', '42']],
+    merges: [{ row: 1, column: 1, colspan: 2 }],
+    styles: [{ row: 1, cell_background: '#3f3f3f', bold: true, color: '#ffffff' }],
+    osStage: true,
+  }, styled.io)
+  assert.equal(stageReq.osTableStageNeeded, true)
+  assert.match(stageReq.tableHtml, /colspan="2"/)
+  assert.equal(styledClicks, 0, 'styled/merged create bypasses native Insert grid')
+  assert.equal(styled.state.blocks.length, 1, 'osStage does not mutate before host stages')
+})
+
+test('Docs table multi-tab anchor fallback sends Ctrl+Home, skips cross-tab colliding text, and uses unique anchor with Shift+Tab', async () => {
+  const blocks = [table([['Academic', 'Metric', 'Notes'], ['Growth', '', 'Done']])]
+  const fake = fakeDocs(blocks)
+  const origGetTab = fake.io.getActiveTab
+  fake.io.getActiveTab = async () => ({ ...(await origGetTab()), url: `${URL}?tab=t.0` })
+  fake.io.getTab = async () => ({ ...(await origGetTab()), url: `${URL}?tab=t.0` })
+
+  // Wrap fetchExport + Find: Tab 2 (invisible to &tab=t.0 export) also contains "Academic",
+  // so Find reports 2 matches for "Academic" while "Metric" has 1 match.
+  const keys = []
+  let enterCount = 0
+  const origKey = fake.io.dispatchTrustedKey
+  fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    keys.push({ key: spec.key, mask })
+    if (spec.key.toLowerCase() === 'enter') enterCount += 1
+    return origKey(tabId, spec, mask)
+  }
+  const origRun = fake.io.runInTab
+  fake.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'find' && fake.state.findOpen && fake.state.findValue === 'Academic') {
+      return {
+        ok: true,
+        open: true,
+        enabled: true,
+        focused: true,
+        value: 'Academic',
+        match: { current: 1, total: 2, text: '1 of 2' },
+      }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+
+  const bgRes = await docsTable({}, { action: 'format', edits: [{ column: 2, cell_background: '#B4C6E7' }] }, fake.io)
+  assert.equal(bgRes.docs.status, 'completed', JSON.stringify(bgRes.docs))
+  assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(r => r.map(c => c.background)), [
+    ['none', '#b4c6e7', 'none'],
+    ['none', '#b4c6e7', 'none'],
+  ])
+  assert.ok(keys.some(k => k.key === 'Home' && k.mask === 2), 'sent Ctrl+Home on ?tab=t.0 URL')
+  assert.equal(enterCount, 0, 'did not navigate inside colliding Academic matches')
+
+  const fmtRes = await docsTable({}, { action: 'format', edits: [{ row: 1, column: 1, bold: true }] }, fake.io)
+  assert.equal(fmtRes.docs.status, 'completed', JSON.stringify(fmtRes.docs))
+  assert.equal(selectDocsTable(fake.state.blocks).rows[0][0].paragraphs[0].runs[0].bold, true)
+})
+
+test('Docs table create uses direct in-page pasteHtml without clipboard preserve, keeps double spaces, and skips baseline on custom osStage', async () => {
+  // 1) osStage:true with merges/styles returns HTML with 0 fetchExport calls and 0 mutations.
+  const staged = fakeDocs([para('Sentinel')])
+  const stageReq = await docsTable({}, {
+    action: 'create',
+    rows: 2,
+    columns: 2,
+    values: [['RULE OF THUMB  ·  Change', ''], ['  lead  ', 'ok']],
+    merges: [{ row: 1, column: 1, colspan: 2 }],
+    styles: [{ row: 1, cell_background: '#2b4c7e', bold: true, color: '#ffffff' }],
+    osStage: true,
+  }, staged.io)
+  assert.equal(stageReq.osTableStageNeeded, true)
+  assert.equal(staged.state.exports, 0, 'custom osStage fast-path skips baseline export')
+  assert.match(stageReq.tableHtml, /RULE OF THUMB &nbsp;· &nbsp;Change/)
+  assert.match(stageReq.tableHtml, /&nbsp;&nbsp;lead&nbsp;&nbsp;/)
+
+  // 2) Direct in-page pasteHtml bypasses preserveClipboard/writeClipboardHtml and preserves double/edge spaces.
+  const direct = fakeDocs([para('Sentinel')], { gridMaxRows: 5, gridMaxColumns: 5 })
+  let preserveCalls = 0
+  direct.io.preserveClipboard = async () => { preserveCalls += 1; return {} }
+  const origRun = direct.io.runInTab
+  direct.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'pasteHtml') {
+      const inserted = parseDocStructure(`<html><body>${args.html}</body></html>`)
+      direct.state.blocks.push(...inserted, para())
+      return { ok: true, handled: true }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+  const directRes = await docsTable({}, {
+    action: 'create',
+    rows: 2,
+    columns: 2,
+    values: [['RULE OF THUMB  ·  Change', ''], ['  lead  ', 'ok']],
+    merges: [{ row: 1, column: 1, colspan: 2 }],
+    styles: [{ row: 1, cell_background: '#2b4c7e', bold: true, color: '#ffffff' }],
+  }, direct.io)
+  assert.equal(directRes.docs.status, 'completed', JSON.stringify(directRes.docs))
+  assert.equal(directRes.docs.directPaste, true)
+  assert.equal(directRes.docs.clipboardRestored, undefined)
+  assert.equal(preserveCalls, 0)
+  const verifiedTable = selectDocsTable(direct.state.blocks)
+  assert.equal(verifiedTable.rows[0][0].text, 'RULE OF THUMB  ·  Change')
+  assert.equal(verifiedTable.rows[1][0].text, '  lead  ')
+
+  // 3) Unhandled pasteHtml falls back to clipboard paste once without running docsWriteStart twice.
+  const fallback = fakeDocs([para('Sentinel')], { gridMaxRows: 5, gridMaxColumns: 5 })
+  let fallbackPreserve = 0
+  let pasteProbeCalls = 0
+  fallback.io.preserveClipboard = async () => { fallbackPreserve += 1; return { items: [] } }
+  const origFallbackRun = fallback.io.runInTab
+  fallback.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'pasteHtml') {
+      pasteProbeCalls += 1
+      return { ok: true, handled: false }
+    }
+    return origFallbackRun(tabId, func, [command, args])
+  }
+  const fbRes = await docsTable({}, {
+    action: 'create',
+    rows: 2,
+    columns: 2,
+    values: [['Header', ''], ['A', 'B']],
+    merges: [{ row: 1, column: 1, colspan: 2 }],
+  }, fallback.io)
+  assert.equal(fbRes.docs.status, 'completed', JSON.stringify(fbRes.docs))
+  assert.equal(pasteProbeCalls, 1)
+  assert.equal(fallbackPreserve, 1)
+  assert.equal(fallback.state.blocks.filter(b => b.kind === 'para' && !b.text.trim()).length, 2, 'only 1 spacer before and 1 spacer after table')
+})
+
+test('Docs table write Tab-steps sequential duplicate cells with selection proof and Ctrl+F fallback', async () => {
+  const rows = Array.from({ length: 4 }, () => Array.from({ length: 5 }, () => '·'))
+  const fake = fakeDocs([table(rows)])
+  let findOpens = 0
+  const origKey = fake.io.dispatchTrustedKey
+  fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (spec.key.toLowerCase() === 'f' && mask === 2) findOpens += 1
+    return origKey(tabId, spec, mask)
+  }
+  const edits = []
+  for (let r = 1; r <= 4; r += 1) {
+    for (let c = 1; c <= 5; c += 1) {
+      edits.push({ row: r, column: c, value: `v${r}c${c}` })
+    }
+  }
+  const res = await docsTable({}, { action: 'write', edits }, fake.io)
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 20)
+  assert.equal(findOpens, 1, 'opens Find once to anchor, then Tab-steps remaining 19 cells')
+  assert.equal(fake.state.exports, 2, '1 baseline + 1 final export')
+  assert.deepEqual(
+    selectDocsTable(fake.state.blocks).rows.map(r => r.map(c => c.text)),
+    edits.reduce((acc, e) => { (acc[e.row - 1] ??= [])[e.column - 1] = e.value; return acc }, []),
+  )
+
+  // Verify fallback when documentSelection drops once after Tab
+  const fb = fakeDocs([table([['·', '·'], ['·', '·']])])
+  let fbFindOpens = 0
+  let droppedOnce = false
+  const origFbKey = fb.io.dispatchTrustedKey
+  fb.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (spec.key.toLowerCase() === 'f' && mask === 2) fbFindOpens += 1
+    if (spec.key.toLowerCase() === 'tab' && !droppedOnce) {
+      droppedOnce = true
+      await origFbKey(tabId, spec, mask)
+      fb.state.selection = undefined
+      return
+    }
+    return origFbKey(tabId, spec, mask)
+  }
+  const fbRes = await docsTable({}, {
+    action: 'write',
+    edits: [
+      { row: 1, column: 1, value: 'a1' },
+      { row: 1, column: 2, value: 'a2' },
+      { row: 2, column: 1, value: 'b1' },
+    ],
+  }, fb.io)
+  assert.equal(fbRes.docs.status, 'completed', JSON.stringify(fbRes.docs))
+  assert.equal(fbFindOpens, 2, 'falls back to Ctrl+F when Tab selection is lost')
+  assert.deepEqual(selectDocsTable(fb.state.blocks).rows.map(r => r.map(c => c.text)), [['a1', 'a2'], ['b1', '·']])
+})
+
+test('Docs table format and cell_background allow up to 200 expanded cells while keeping 50 default in format tool', async () => {
+  const bigRows = Array.from({ length: 10 }, (_, r) => Array.from({ length: 6 }, (_, c) => `c${r + 1}_${c + 1}`))
+  const fake = fakeDocs([table(bigRows)], { backgroundPresetOnly: true })
+  const origRun = fake.io.runInTab
+  const origClick = fake.io.trustedClick
+  const origInsert = fake.io.insertTrustedText
+  const origKey = fake.io.dispatchTrustedKey
+  let fontSizeFocused = false
+  let fontSizeDraft = ''
+  fake.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'format' && args?.attributes?.includes('font_size')) {
+      const entry = fake.state.selection?.entry
+      const curSize = entry?.block?.runs?.[0]?.fontSize
+      return { ok: true, fontSize: curSize, fontSizePoint: { x: 40, y: 20 }, fontSizeFocused, fontSizeValue: fontSizeDraft }
+    }
+    if (command === 'colorMenu') {
+      return { ok: true, open: fake.state.backgroundMenuOpen, presetPoint: fake.state.backgroundMenuOpen && args.value === '#f4f1e8' ? { x: 63, y: 20 } : undefined }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+  fake.io.trustedClick = async (tabId, x, y) => {
+    if (x === 40) { fontSizeFocused = true; fontSizeDraft = ''; return }
+    if (x === 63) {
+      const tableBlock = selectDocsTable(fake.state.blocks)
+      const row = tableBlock.rows[fake.state.currentCell.rowIndex]
+      const count = Math.max(1, fake.state.cellSpan ?? 0)
+      for (const target of row.slice(fake.state.currentCell.columnIndex, fake.state.currentCell.columnIndex + count)) {
+        target.background = '#f4f1e8'
+      }
+      fake.state.backgroundMenuOpen = false
+      return
+    }
+    return origClick(tabId, x, y)
+  }
+  fake.io.insertTrustedText = async (tabId, text) => {
+    if (fontSizeFocused) { fontSizeDraft = text; return }
+    return origInsert(tabId, text)
+  }
+  fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (fontSizeFocused && spec.key.toLowerCase() === 'enter') {
+      const size = Number(fontSizeDraft)
+      const block = fake.state.selection?.entry?.block
+      if (block) for (const r of block.runs) r.fontSize = size
+      fontSizeFocused = false
+      return
+    }
+    if (fontSizeFocused && spec.key.toLowerCase() === 'a' && mask === 2) return
+    return origKey(tabId, spec, mask)
+  }
+
+  const fmt60 = await docsTable({}, { action: 'format', edits: [{ font_size: 8 }] }, fake.io)
+  assert.equal(fmt60.docs.status, 'completed', JSON.stringify(fmt60.docs))
+  assert.equal(fmt60.docs.verifiedCount, 60)
+
+  const bg60 = await docsTable({}, { action: 'format', edits: [{ cell_background: '#F4F1E8' }] }, fake.io)
+  assert.equal(bg60.docs.status, 'completed', JSON.stringify(bg60.docs))
+  assert.equal(bg60.docs.verifiedCount, 60)
+
+  const over200 = [table(Array.from({ length: 11 }, (_, r) => Array.from({ length: 20 }, (_, c) => `x${r}_${c}`)))]
+  assert.throws(() => docsTableFormatEdits(over200, selectDocsTable(over200), [{ font_size: 8 }]), e => e.code === 'DOCS_TABLE_BAD_EDITS')
+  assert.throws(() => docsTableCellBackgroundEdits(over200, selectDocsTable(over200), [{ cell_background: '#d9d9d9' }]), e => e.code === 'DOCS_TABLE_BAD_EDITS')
+  assert.throws(() => validateDocsFormatEdits(Array.from({ length: 51 }, () => ({ text: 'x', bold: true }))), e => e.code === 'DOCS_FORMAT_INVALID_EDITS')
 })

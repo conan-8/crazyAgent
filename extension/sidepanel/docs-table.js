@@ -3,9 +3,13 @@ const DOCS_TABLE_MAX_ROWS = 100
 const DOCS_TABLE_MAX_COLUMNS = 20
 const DOCS_TABLE_MAX_EDITS = 100
 const DOCS_TABLE_MAX_FORMATS = 50
+const DOCS_TABLE_MAX_EXPANDED_FORMATS = 200
 const DOCS_TABLE_MAX_VALUE_CHARS = 2_000
 const DOCS_TABLE_MAX_TOTAL_CHARS = 20_000
 const DOCS_TABLE_FORMAT_ATTRIBUTES = ['paragraph_style', 'font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight']
+const DOCS_TABLE_CREATE_STYLE_ATTRIBUTES = ['font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight', 'cell_background']
+const DOCS_TABLE_MAX_CREATE_RULES = 50
+const DOCS_TABLE_CREATE_MAX_FONT_CHARS = 80
 const DOCS_TABLE_PARAGRAPH_STYLES = ['Normal text', 'Title', 'Subtitle', 'Heading 1', 'Heading 2', 'Heading 3', 'Heading 4', 'Heading 5', 'Heading 6']
 
 function tableFailure(code, message, details = {}) {
@@ -81,12 +85,107 @@ function validateFormat(edit, index) {
   }
 }
 
+function validateBoundedIndexList(list, maximum, label) {
+  if (!Array.isArray(list) || list.length === 0 || list.length > maximum) {
+    throw tableFailure('DOCS_TABLE_BAD_INDEX', `${label} must be an array of 1 to ${maximum} unique indexes`)
+  }
+  const seen = new Set()
+  return list.map((item, idx) => {
+    const index = boundedIndex(item, maximum, `${label}[${idx}]`)
+    if (seen.has(index)) throw tableFailure('DOCS_TABLE_BAD_INDEX', `${label} contains duplicate index ${index}`)
+    seen.add(index)
+    return index
+  })
+}
+
+function validateCreateMerges(merges, rows, columns, values) {
+  if (merges === undefined) return undefined
+  if (!Array.isArray(merges) || merges.length === 0 || merges.length > DOCS_TABLE_MAX_CREATE_RULES) {
+    throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `merges must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} merge regions`)
+  }
+  const occupied = new Set()
+  return merges.map((merge, index) => {
+    const label = `merges[${index}]`
+    checkKeys(merge, ['row', 'column', 'rowspan', 'colspan'], label)
+    const row = boundedIndex(merge.row, rows, `${label}.row`)
+    const column = boundedIndex(merge.column, columns, `${label}.column`)
+    const rowspan = merge.rowspan === undefined ? 1 : boundedIndex(merge.rowspan, rows, `${label}.rowspan`)
+    const colspan = merge.colspan === undefined ? 1 : boundedIndex(merge.colspan, columns, `${label}.colspan`)
+    if (rowspan === 1 && colspan === 1) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} requires rowspan > 1 or colspan > 1`)
+    if (row + rowspan - 1 > rows || column + colspan - 1 > columns) {
+      throw tableFailure('DOCS_TABLE_BAD_INDEX', `${label} extends outside the ${rows} by ${columns} table`)
+    }
+    if (colspan === columns && rowspan > 1) {
+      throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} cannot span every column across multiple rows`)
+    }
+    for (let r = row; r < row + rowspan; r += 1) {
+      for (let c = column; c < column + colspan; c += 1) {
+        const key = `${r}:${c}`
+        if (occupied.has(key)) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} overlaps an earlier merge region at row ${r}, column ${c}`)
+        occupied.add(key)
+        if ((r !== row || c !== column) && values?.[r - 1]?.[c - 1]) {
+          throw tableFailure('DOCS_TABLE_BAD_VALUES', `${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+        }
+      }
+    }
+    return { row, column, rowspan, colspan }
+  })
+}
+
+function validateCreateStyles(styles, rows, columns) {
+  if (styles === undefined) return undefined
+  if (!Array.isArray(styles) || styles.length === 0 || styles.length > DOCS_TABLE_MAX_CREATE_RULES) {
+    throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `styles must be an array of 1 to ${DOCS_TABLE_MAX_CREATE_RULES} style rules`)
+  }
+  return styles.map((rule, index) => {
+    const label = `styles[${index}]`
+    checkKeys(rule, ['row', 'rows', 'column', 'columns', ...DOCS_TABLE_CREATE_STYLE_ATTRIBUTES], label)
+    if (rule.row !== undefined && rule.rows !== undefined) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} cannot specify both row and rows`)
+    if (rule.column !== undefined && rule.columns !== undefined) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} cannot specify both column and columns`)
+    const normalized = {}
+    if (rule.row !== undefined) normalized.row = boundedIndex(rule.row, rows, `${label}.row`)
+    if (rule.rows !== undefined) normalized.rows = validateBoundedIndexList(rule.rows, rows, `${label}.rows`)
+    if (rule.column !== undefined) normalized.column = boundedIndex(rule.column, columns, `${label}.column`)
+    if (rule.columns !== undefined) normalized.columns = validateBoundedIndexList(rule.columns, columns, `${label}.columns`)
+    const attributes = DOCS_TABLE_CREATE_STYLE_ATTRIBUTES.filter(attribute => rule[attribute] !== undefined)
+    if (attributes.length === 0) throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label} requires at least one style attribute`)
+    if (rule.font_size !== undefined && (!Number.isInteger(rule.font_size) || rule.font_size < 1 || rule.font_size > 400)) {
+      throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.font_size must be an integer from 1 to 400`)
+    }
+    if (rule.font !== undefined && (typeof rule.font !== 'string' || rule.font.trim().length === 0 || rule.font.length > DOCS_TABLE_CREATE_MAX_FONT_CHARS)) {
+      throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.font must be a non-empty string of at most ${DOCS_TABLE_CREATE_MAX_FONT_CHARS} characters`)
+    }
+    for (const attribute of ['bold', 'italic', 'underline']) {
+      if (rule[attribute] !== undefined && typeof rule[attribute] !== 'boolean') {
+        throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.${attribute} must be a boolean`)
+      }
+    }
+    if (rule.color !== undefined && (typeof rule.color !== 'string' || !/^#[0-9a-f]{6}$/iu.test(rule.color))) {
+      throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.color must be a six-digit hex color`)
+    }
+    if (rule.highlight !== undefined && (typeof rule.highlight !== 'string' || rule.highlight !== 'none' && !/^#[0-9a-f]{6}$/iu.test(rule.highlight))) {
+      throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.highlight must be "none" or a six-digit hex color`)
+    }
+    if (rule.cell_background !== undefined && (typeof rule.cell_background !== 'string' || !/^#[0-9a-f]{6}$/iu.test(rule.cell_background))) {
+      throw tableFailure('DOCS_TABLE_BAD_FORMAT', `${label}.cell_background must be a six-digit hex color`)
+    }
+    for (const attribute of attributes) {
+      normalized[attribute] = attribute === 'font'
+        ? rule.font.trim()
+        : attribute === 'color' || attribute === 'cell_background' || (attribute === 'highlight' && rule.highlight !== 'none')
+          ? rule[attribute].toLowerCase()
+          : rule[attribute]
+    }
+    return normalized
+  })
+}
+
 export function parseDocsTableArgs(args = {}) {
   if (args?.action === 'table' && typeof args.tableAction === 'string') {
     const { tableAction, ...rest } = args
     args = { ...rest, action: tableAction }
   }
-  checkKeys(args, ['action', 'table', 'rows', 'columns', 'values', 'edits', 'row', 'column', 'position', 'count'], 'browser_docs_table')
+  checkKeys(args, ['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'], 'browser_docs_table')
   if (typeof args.action !== 'string') throw tableFailure('DOCS_TABLE_BAD_ACTION', 'action is required')
   optionalTable(args)
   switch (args.action) {
@@ -94,20 +193,31 @@ export function parseDocsTableArgs(args = {}) {
       if (Object.keys(args).some(key => !['action', 'table'].includes(key))) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'read accepts only action and table')
       return { action: 'read', table: args.table }
     case 'create': {
-      if (Object.keys(args).some(key => !['action', 'rows', 'columns', 'values'].includes(key))) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'create accepts only rows, columns, and optional values')
+      if (Object.keys(args).some(key => !['action', 'rows', 'columns', 'values', 'merges', 'styles'].includes(key))) {
+        throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'create accepts only rows, columns, and optional values, merges, and styles')
+      }
       const rows = boundedIndex(args.rows, DOCS_TABLE_MAX_ROWS, 'rows')
       const columns = boundedIndex(args.columns, DOCS_TABLE_MAX_COLUMNS, 'columns')
       let total = 0
+      let values
       if (args.values !== undefined) {
         if (!Array.isArray(args.values) || args.values.length !== rows || args.values.some(row => !Array.isArray(row) || row.length !== columns)) {
           throw tableFailure('DOCS_TABLE_BAD_VALUES', `values must be a ${rows} by ${columns} matrix`)
         }
-        for (const [rowIndex, row] of args.values.entries()) {
-          for (const [columnIndex, value] of row.entries()) total += validateValue(value, `values[${rowIndex}][${columnIndex}]`).length
-        }
+        values = args.values.map((row, rowIndex) => row.map((entry, columnIndex) => validateValue(entry, `values[${rowIndex}][${columnIndex}]`)))
+        for (const row of values) for (const entry of row) total += entry.length
       }
       if (total > DOCS_TABLE_MAX_TOTAL_CHARS) throw tableFailure('DOCS_TABLE_BAD_VALUES', `values may contain at most ${DOCS_TABLE_MAX_TOTAL_CHARS} characters in total`)
-      return { action: 'create', rows, columns, values: args.values?.map(row => [...row]) }
+      const merges = validateCreateMerges(args.merges, rows, columns, values)
+      const styles = validateCreateStyles(args.styles, rows, columns)
+      return {
+        action: 'create',
+        rows,
+        columns,
+        ...values === undefined ? {} : { values },
+        ...merges === undefined ? {} : { merges },
+        ...styles === undefined ? {} : { styles },
+      }
     }
     case 'write': {
       if (Object.keys(args).some(key => !['action', 'table', 'edits'].includes(key))) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'write accepts only action, table, and edits')
@@ -180,6 +290,21 @@ export function docsTableColumns(table) {
   return Math.max(0, ...table.rows.map(row => row.reduce((sum, cell) => sum + cell.colspan, 0)))
 }
 
+export function docsTableHasVerticalMerge(table) {
+  return table.rows.some(row => row.some(cell => (cell?.rowspan ?? 1) !== 1))
+}
+
+export function docsTableCellOrder(table) {
+  if (docsTableHasVerticalMerge(table)) throw tableFailure('DOCS_TABLE_MERGED_UNSUPPORTED', 'Cell-order navigation does not support vertically merged cells (rowspan > 1)')
+  const cells = []
+  for (const [rowIndex, row] of table.rows.entries()) {
+    for (const [columnIndex, cell] of row.entries()) {
+      cells.push({ row: rowIndex + 1, column: columnIndex + 1, rowIndex, columnIndex, cell, index: cells.length })
+    }
+  }
+  return cells
+}
+
 export function selectDocsTable(blocks, selector) {
   const tables = docsTables(blocks)
   if (selector !== undefined) {
@@ -249,16 +374,95 @@ function literalPositions(haystack, needle) {
   return positions
 }
 
-export function docsTableFindPlan(entries, entry) {
+export function docsTableFindPlan(entries, entry, precomputedSource) {
   const text = entry.block.text
   if (!text || text.length > 1_000 || /[\r\n]/u.test(text)) {
     throw tableFailure('DOCS_TABLE_UNMAPPABLE', 'A table paragraph is empty, multiline, or longer than the 1000-character Find limit')
   }
-  const source = entries.map(item => item.block.text).join('\n')
+  const source = precomputedSource ?? entries.map(item => item.block.text).join('\n')
   const matches = literalPositions(source, text)
   const occurrence = matches.findIndex(index => index === entry.start) + 1
   if (occurrence < 1) throw tableFailure('DOCS_TABLE_UNMAPPABLE', 'The table paragraph occurrence could not be reconstructed from the export')
   return { text, occurrence, matchCount: matches.length, entry }
+}
+
+function tableEntryIndex(entries, tableIndex) {
+  const byLocation = new Map()
+  for (const item of entries) {
+    if (item.tableIndex === tableIndex) {
+      byLocation.set(`${item.rowIndex}:${item.columnIndex}:${item.paragraphIndex}`, item)
+    }
+  }
+  return byLocation
+}
+
+function findAnchorCandidates(blocks, table, cells) {
+  const entries = docsParagraphEntries(blocks)
+  const byLocation = tableEntryIndex(entries, table.index)
+  const source = entries.map(item => item.block.text).join('\n')
+  const plans = []
+  for (const candidate of cells) {
+    const paragraphIndex = candidate.cell.paragraphs.length - 1
+    const paragraph = candidate.cell.paragraphs[paragraphIndex]
+    if (!paragraph?.text || /[\r\n]/u.test(paragraph.text) || paragraph.text.length > 1_000) continue
+    const entry = byLocation.get(`${candidate.rowIndex}:${candidate.columnIndex}:${paragraphIndex}`)
+    if (!entry) continue
+    plans.push({ ...candidate, plan: docsTableFindPlan(entries, entry, source) })
+  }
+  return plans
+}
+
+function sortAnchorCandidates(candidates, tieScore = () => 0) {
+  return [...candidates].sort((left, right) => {
+    if (left.plan.matchCount !== right.plan.matchCount) return left.plan.matchCount - right.plan.matchCount
+    const leftCost = (left.plan.occurrence - 1) + tieScore(left)
+    const rightCost = (right.plan.occurrence - 1) + tieScore(right)
+    if (leftCost !== rightCost) return leftCost - rightCost
+    if (left.plan.occurrence !== right.plan.occurrence) return left.plan.occurrence - right.plan.occurrence
+    return right.plan.text.length - left.plan.text.length
+  })
+}
+
+export function docsTableAnchorCandidates(blocks, table, kind = 'table', index = undefined) {
+  const cells = []
+  if (kind === 'row') {
+    const row = table.rows[index - 1]
+    if (!row) throw tableFailure('DOCS_TABLE_TARGET_NOT_FOUND', `Row ${index} does not exist`)
+    for (const [columnIndex, cell] of row.entries()) cells.push({ rowIndex: index - 1, columnIndex, cell })
+  } else if (kind === 'column') {
+    for (const [rowIndex, row] of table.rows.entries()) {
+      const cell = row[index - 1]
+      if (cell) cells.push({ rowIndex, columnIndex: index - 1, cell })
+    }
+    if (cells.length === 0) throw tableFailure('DOCS_TABLE_TARGET_NOT_FOUND', `Column ${index} does not exist`)
+  } else {
+    let orderIndex = 0
+    for (const [rowIndex, row] of table.rows.entries()) {
+      for (const [columnIndex, cell] of row.entries()) {
+        cells.push({ rowIndex, columnIndex, cell, index: orderIndex })
+        orderIndex += 1
+      }
+    }
+  }
+  const candidates = findAnchorCandidates(blocks, table, cells)
+  if (candidates.length === 0) {
+    throw tableFailure(
+      'DOCS_TABLE_UNANCHORED',
+      kind === 'table'
+        ? 'The table has no non-empty cell that can anchor safe keyboard navigation; create it with initial values or add a unique cell value first'
+        : 'No non-empty cell in the requested table region can anchor the native Docs command',
+    )
+  }
+  return sortAnchorCandidates(candidates).map(best => ({
+    row: best.rowIndex + 1,
+    column: best.columnIndex + 1,
+    ...(best.index === undefined ? {} : { index: best.index }),
+    ...best.plan,
+  }))
+}
+
+export function docsTableBestAnchor(blocks, table) {
+  return docsTableAnchorCandidates(blocks, table, 'table', undefined)[0]
 }
 
 function cellAt(table, row, column) {
@@ -293,8 +497,7 @@ export function docsTableCellPlan(blocks, table, row, column) {
 }
 
 export function docsTableCellBackgroundEdits(blocks, table, requests) {
-  const edits = []
-  const targets = []
+  const rawTargets = []
   const seen = new Set()
   for (const [requestIndex, request] of requests.entries()) {
     const cells = []
@@ -310,62 +513,42 @@ export function docsTableCellBackgroundEdits(blocks, table, requests) {
       const key = `${rowIndex}:${columnIndex}`
       if (seen.has(key)) throw tableFailure('DOCS_TABLE_DUPLICATE_TARGET', `edits[${requestIndex}] overlaps an earlier cell-background target; use one edit per region, such as {row:1,cell_background:"#d9d9d9"} for the header row; planning failed before any background mutation`)
       seen.add(key)
-      edits.push({
-        row: rowIndex + 1,
-        column: columnIndex + 1,
-        value: requests[requestIndex].cell_background,
-        plan: docsTableCellPlan(blocks, table, rowIndex + 1, columnIndex + 1),
-      })
-      targets.push({ requestIndex, row: rowIndex + 1, column: columnIndex + 1 })
+      rawTargets.push({ requestIndex, row: rowIndex + 1, column: columnIndex + 1, value: request.cell_background })
     }
   }
-  if (edits.length > DOCS_TABLE_MAX_FORMATS) throw tableFailure('DOCS_TABLE_BAD_EDITS', `The requested regions expand to ${edits.length} cells; the limit is ${DOCS_TABLE_MAX_FORMATS}`)
-  return { edits, targets }
+  if (rawTargets.length > DOCS_TABLE_MAX_EXPANDED_FORMATS) throw tableFailure('DOCS_TABLE_BAD_EDITS', `The requested regions expand to ${rawTargets.length} cells; the limit is ${DOCS_TABLE_MAX_EXPANDED_FORMATS}`)
+  const hasVertical = docsTableHasVerticalMerge(table)
+  const orderByKey = hasVertical ? undefined : new Map(docsTableCellOrder(table).map(item => [`${item.row}:${item.column}`, item.index]))
+  const anchors = hasVertical ? undefined : docsTableAnchorCandidates(blocks, table)
+  const anchor = anchors?.[0]
+  const edits = rawTargets.map(target => (hasVertical
+    ? { row: target.row, column: target.column, value: target.value, plan: docsTableCellPlan(blocks, table, target.row, target.column) }
+    : { row: target.row, column: target.column, value: target.value, cellIndex: orderByKey.get(`${target.row}:${target.column}`), anchor, anchors }))
+  const targets = rawTargets.map(({ requestIndex, row, column }) => ({ requestIndex, row, column }))
+  return { edits, targets, anchor, anchors }
 }
 
-export function docsTableNavigationPlan(blocks, table, row, column) {
+export function docsTableNavigationCandidates(blocks, table, row, column) {
   assertSimpleTable(table)
   const columns = docsTableColumns(table)
   const targetIndex = (row - 1) * columns + column - 1
-  const cells = table.rows.flat()
-  const entries = docsParagraphEntries(blocks)
-  const candidates = cells.map((cell, index) => ({ cell, index, paragraph: cell.paragraphs.at(-1) }))
-    .filter(item => item.paragraph?.text && !/[\r\n]/u.test(item.paragraph.text) && item.paragraph.text.length <= 1_000)
+  const cells = docsTableCellOrder(table)
+  const candidates = findAnchorCandidates(blocks, table, cells)
   if (candidates.length === 0) throw tableFailure('DOCS_TABLE_UNANCHORED', 'The table has no non-empty cell that can anchor safe keyboard navigation; create it with initial values or add a unique cell value first')
-  const anchor = candidates.reduce((best, item) => Math.abs(item.index - targetIndex) < Math.abs(best.index - targetIndex) ? item : best)
-  const anchorRow = Math.floor(anchor.index / columns) + 1
-  const anchorColumn = anchor.index % columns + 1
-  const entry = entries.find(item => item.tableIndex === table.index && item.rowIndex === anchorRow - 1 && item.columnIndex === anchorColumn - 1 && item.paragraphIndex === anchor.cell.paragraphs.length - 1)
-  if (!entry) throw tableFailure('DOCS_TABLE_UNMAPPABLE', 'The navigation anchor is missing from the flattened document export')
-  const plan = docsTableFindPlan(entries, entry)
-  return { ...plan, steps: targetIndex - anchor.index, anchorRow, anchorColumn }
+  return sortAnchorCandidates(candidates, item => Math.abs(item.index - targetIndex)).map(best => ({
+    ...best.plan,
+    steps: targetIndex - best.index,
+    anchorRow: best.row,
+    anchorColumn: best.column,
+  }))
+}
+
+export function docsTableNavigationPlan(blocks, table, row, column) {
+  return docsTableNavigationCandidates(blocks, table, row, column)[0]
 }
 
 export function docsTableAnchor(blocks, table, kind, index) {
-  const candidates = []
-  if (kind === 'row') {
-    const row = table.rows[index - 1]
-    if (!row) throw tableFailure('DOCS_TABLE_TARGET_NOT_FOUND', `Row ${index} does not exist`)
-    for (const [columnIndex, cell] of row.entries()) candidates.push({ rowIndex: index - 1, columnIndex, cell })
-  } else if (kind === 'column') {
-    for (const [rowIndex, row] of table.rows.entries()) {
-      const cell = row[index - 1]
-      if (cell) candidates.push({ rowIndex, columnIndex: index - 1, cell })
-    }
-    if (candidates.length === 0) throw tableFailure('DOCS_TABLE_TARGET_NOT_FOUND', `Column ${index} does not exist`)
-  } else {
-    for (const [rowIndex, row] of table.rows.entries()) for (const [columnIndex, cell] of row.entries()) candidates.push({ rowIndex, columnIndex, cell })
-  }
-  const entries = docsParagraphEntries(blocks)
-  for (const candidate of candidates) {
-    const paragraphIndex = candidate.cell.paragraphs.length - 1
-    const paragraph = candidate.cell.paragraphs[paragraphIndex]
-    if (!paragraph?.text || /[\r\n]/u.test(paragraph.text) || paragraph.text.length > 1_000) continue
-    const entry = entries.find(item => item.tableIndex === table.index && item.rowIndex === candidate.rowIndex
-      && item.columnIndex === candidate.columnIndex && item.paragraphIndex === paragraphIndex)
-    if (entry) return docsTableFindPlan(entries, entry)
-  }
-  throw tableFailure('DOCS_TABLE_UNANCHORED', 'No non-empty cell in the requested table region can anchor the native Docs command')
+  return docsTableAnchorCandidates(blocks, table, kind, index)[0]
 }
 
 export function docsTableFormatEdits(blocks, table, requests) {
@@ -402,7 +585,7 @@ export function docsTableFormatEdits(blocks, table, requests) {
     }
     if (editCount === 0) throw tableFailure('DOCS_TABLE_EMPTY_FORMAT', `edits[${requestIndex}] targets only empty cells; there is no text to format`)
   }
-  if (edits.length > DOCS_TABLE_MAX_FORMATS) throw tableFailure('DOCS_TABLE_BAD_EDITS', `The requested regions expand to ${edits.length} paragraphs; the limit is ${DOCS_TABLE_MAX_FORMATS}`)
+  if (edits.length > DOCS_TABLE_MAX_EXPANDED_FORMATS) throw tableFailure('DOCS_TABLE_BAD_EDITS', `The requested regions expand to ${edits.length} paragraphs; the limit is ${DOCS_TABLE_MAX_EXPANDED_FORMATS}`)
   return { edits, targets }
 }
 
@@ -410,12 +593,98 @@ function escapeHtml(value) {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 }
 
+function escapeTableCellHtml(value) {
+  return escapeHtml(value)
+    .replace(/^ +| +$/gu, match => '&nbsp;'.repeat(match.length))
+    .replace(/ {2,}/gu, match => ` ${'&nbsp;'.repeat(match.length - 1)}`)
+}
+
+function cssFontFamily(font) {
+  return /^[a-zA-Z0-9_-]+$/u.test(font) ? font : `'${font.replaceAll("'", "\\'")}'`
+}
+
+function createStyleMatchesCell(rule, row, column) {
+  const rowMatch = rule.row !== undefined ? rule.row === row : rule.rows ? rule.rows.includes(row) : true
+  if (!rowMatch) return false
+  return rule.column !== undefined ? rule.column === column : rule.columns ? rule.columns.includes(column) : true
+}
+
+export function resolveDocsTableCreateSpec(request) {
+  const anchorByCoord = new Map()
+  const covered = new Set()
+  for (const merge of request.merges ?? []) {
+    anchorByCoord.set(`${merge.row}:${merge.column}`, merge)
+    for (let r = merge.row; r < merge.row + merge.rowspan; r += 1) {
+      for (let c = merge.column; c < merge.column + merge.colspan; c += 1) {
+        if (r !== merge.row || c !== merge.column) covered.add(`${r}:${c}`)
+      }
+    }
+  }
+  const rules = request.styles ?? []
+  const rows = []
+  let cellCount = 0
+  let hasBackgroundStyle = false
+  for (let row = 1; row <= request.rows; row += 1) {
+    const emittedRow = []
+    for (let column = 1; column <= request.columns; column += 1) {
+      const key = `${row}:${column}`
+      if (covered.has(key)) continue
+      const merge = anchorByCoord.get(key)
+      const style = {}
+      for (const rule of rules) {
+        if (!createStyleMatchesCell(rule, row, column)) continue
+        for (const attribute of DOCS_TABLE_CREATE_STYLE_ATTRIBUTES) {
+          if (rule[attribute] !== undefined) style[attribute] = rule[attribute]
+        }
+      }
+      if (style.cell_background !== undefined) hasBackgroundStyle = true
+      emittedRow.push({
+        row,
+        column,
+        rowspan: merge?.rowspan ?? 1,
+        colspan: merge?.colspan ?? 1,
+        text: request.values?.[row - 1]?.[column - 1] ?? '',
+        style,
+      })
+      cellCount += 1
+    }
+    if (emittedRow.length === 0) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `Row ${row} is completely covered by vertical merges`)
+    rows.push(emittedRow)
+  }
+  return { rows, cellCount, hasBackgroundStyle }
+}
+
+function cellSpanCss(style) {
+  const decls = []
+  if (style.font !== undefined) decls.push(`font-family:${cssFontFamily(style.font)}`)
+  if (style.font_size !== undefined) decls.push(`font-size:${style.font_size}pt`)
+  if (style.bold === true) decls.push('font-weight:700')
+  else if (style.bold === false) decls.push('font-weight:400')
+  if (style.italic === true) decls.push('font-style:italic')
+  else if (style.italic === false) decls.push('font-style:normal')
+  if (style.underline === true) decls.push('text-decoration:underline')
+  else if (style.underline === false) decls.push('text-decoration:none')
+  if (style.color !== undefined) decls.push(`color:${style.color}`)
+  if (style.highlight !== undefined && style.highlight !== 'none') decls.push(`background-color:${style.highlight}`)
+  return decls.join(';')
+}
+
 export function docsTableCreateHtml(request) {
-  const values = request.values ?? Array.from({ length: request.rows }, () => Array(request.columns).fill(''))
-  const rows = values.map(row => `<tr>${row.map(value => `<td style="border:1px solid #000000;padding:5px;vertical-align:top"><p style="margin:0;padding:0">${escapeHtml(value)}</p></td>`).join('')}</tr>`).join('')
+  const spec = resolveDocsTableCreateSpec(request)
+  const rows = spec.rows.map(row => `<tr>${row.map(cell => {
+    const attrs = []
+    if (cell.colspan > 1) attrs.push(`colspan="${cell.colspan}"`)
+    if (cell.rowspan > 1) attrs.push(`rowspan="${cell.rowspan}"`)
+    const tdStyle = `border:1px solid #000000;padding:5px;vertical-align:top${cell.style.cell_background ? `;background-color:${cell.style.cell_background}` : ''}`
+    attrs.push(`style="${tdStyle}"`)
+    const spanStyle = cell.text ? cellSpanCss(cell.style) : ''
+    const escaped = escapeTableCellHtml(cell.text)
+    const content = spanStyle ? `<span style="${escapeHtml(spanStyle)}">${escaped}</span>` : escaped
+    return `<td ${attrs.join(' ')}><p style="margin:0;padding:0">${content}</p></td>`
+  }).join('')}</tr>`).join('')
   return {
     html: `<table style="border-collapse:collapse;width:100%"><tbody>${rows}</tbody></table>`,
-    text: values.map(row => row.join('\t')).join('\n'),
+    text: spec.rows.map(row => row.map(cell => cell.text).join('\t')).join('\n'),
   }
 }
 
@@ -451,24 +720,30 @@ export function verifyDocsTableCellBackground(baseline, final, tableIndex, edit)
   return verifyDocsTableCellBackgroundBatch(baseline, final, tableIndex, [edit])
 }
 
-export function verifyDocsTableWrite(baseline, final, tableIndex, edit) {
+export function verifyDocsTableWriteBatch(baseline, final, tableIndex, edits) {
   if (!sameOutside(baseline, final, tableIndex)) return verificationError('DOCS_TABLE_COLLATERAL', 'Content outside the target table changed unexpectedly')
   const before = selectDocsTable(baseline, tableIndex)
   const after = selectDocsTable(final, tableIndex)
   assertSimpleTable(before)
   assertSimpleTable(after)
   if (before.rows.length !== after.rows.length || docsTableColumns(before) !== docsTableColumns(after)) return verificationError('DOCS_TABLE_COLLATERAL', 'The table shape changed during a cell write')
+  const targets = new Map(edits.map(edit => [`${edit.row}:${edit.column}`, edit]))
   for (const [rowIndex, row] of before.rows.entries()) {
     for (const [columnIndex, cell] of row.entries()) {
       const actual = after.rows[rowIndex]?.[columnIndex]
-      if (edit.row === rowIndex + 1 && edit.column === columnIndex + 1) {
-        if (actual?.text !== edit.value) return verificationError('DOCS_TABLE_VERIFY_FAILED', `Cell readback was ${JSON.stringify(actual?.text)} instead of ${JSON.stringify(edit.value)}`, { actual: actual?.text })
+      const target = targets.get(`${rowIndex + 1}:${columnIndex + 1}`)
+      if (target) {
+        if (actual?.text !== target.value) return verificationError('DOCS_TABLE_VERIFY_FAILED', `Cell at row ${target.row}, column ${target.column} readback was ${JSON.stringify(actual?.text)} instead of ${JSON.stringify(target.value)}`, { actual: actual?.text })
       } else if (JSON.stringify(cell) !== JSON.stringify(actual)) {
         return verificationError('DOCS_TABLE_COLLATERAL', `Non-target cell row ${rowIndex + 1}, column ${columnIndex + 1} changed unexpectedly`)
       }
     }
   }
   return { ok: true }
+}
+
+export function verifyDocsTableWrite(baseline, final, tableIndex, edit) {
+  return verifyDocsTableWriteBatch(baseline, final, tableIndex, [edit])
 }
 
 function emptyCellMatches(cell) {
