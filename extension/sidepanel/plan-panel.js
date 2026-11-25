@@ -3,6 +3,7 @@ export const PLAN_PANEL_LIMITS = Object.freeze({
   textChars: 240,
 })
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
 const STATUSES = new Set(['pending', 'in_progress', 'completed', 'blocked'])
 const STATUS_LABELS = Object.freeze({
   pending: 'Pending',
@@ -81,23 +82,24 @@ function makeState(items, expanded) {
 /**
  * Create the state for one plan panel. `update` accepts a complete array of
  * `{content, status}` items and returns `{accepted, changed, state}`. Invalid
- * updates leave the last valid state untouched. Call `reset` for a new chat or
- * turn so the next non-empty plan can auto-open once.
+ * updates leave the last valid state untouched. Starts collapsed to the active
+ * step on the first non-empty update unless `defaultExpanded: true`.
  */
-export function createPlanPanelModel() {
+export function createPlanPanelModel({ defaultExpanded = false } = {}) {
   let state = makeState([], false)
   let autoOpened = false
+  let manualExpanded = null
 
   return Object.freeze({
     update(value) {
       const items = normalizeItems(value)
       if (items === null) return Object.freeze({ accepted: false, changed: false, state })
 
-      let expanded = items.length === 0 ? false : state.expanded
       if (items.length > 0 && !autoOpened) {
-        expanded = true
         autoOpened = true
+        if (manualExpanded === null) manualExpanded = defaultExpanded === true
       }
+      const expanded = items.length === 0 ? false : (manualExpanded ?? defaultExpanded === true)
       const changed = !sameItems(state.items, items) || expanded !== state.expanded
       if (changed) state = makeState(items, expanded)
       return Object.freeze({ accepted: true, changed, state })
@@ -105,12 +107,14 @@ export function createPlanPanelModel() {
 
     toggle() {
       if (!state.visible) return state
-      state = makeState(state.items, !state.expanded)
+      manualExpanded = !state.expanded
+      state = makeState(state.items, manualExpanded)
       return state
     },
 
     reset() {
       autoOpened = false
+      manualExpanded = null
       state = makeState([], false)
       return state
     },
@@ -139,6 +143,61 @@ function element(document, tagName, className, text) {
   return node
 }
 
+function createSvgElement(document, tagName, attrs = {}) {
+  const node = typeof document.createElementNS === 'function'
+    ? document.createElementNS(SVG_NS, tagName)
+    : document.createElement(tagName)
+  for (const [key, value] of Object.entries(attrs)) {
+    node.setAttribute(key, String(value))
+  }
+  return node
+}
+
+function createStatusIcon(document, status, { decorative = false } = {}) {
+  const wrap = element(document, 'span', `plan-panel-item-status plan-status--${status}`)
+  const label = STATUS_LABELS[status] ?? 'Pending'
+  if (decorative) {
+    wrap.setAttribute('aria-hidden', 'true')
+  } else {
+    wrap.setAttribute('role', 'img')
+    wrap.setAttribute('aria-label', label)
+    wrap.title = label
+  }
+
+  if (status === 'in_progress') {
+    const spinner = element(document, 'span', 'plan-status-spinner')
+    spinner.setAttribute('aria-hidden', 'true')
+    wrap.appendChild(spinner)
+    return wrap
+  }
+
+  const svg = createSvgElement(document, 'svg', {
+    class: 'plan-status-svg',
+    viewBox: '0 0 16 16',
+    'aria-hidden': 'true',
+  })
+
+  if (status === 'completed') {
+    svg.appendChild(createSvgElement(document, 'circle', { cx: 8, cy: 8, r: 6.25, class: 'plan-status-ring' }))
+    svg.appendChild(createSvgElement(document, 'path', { d: 'M5.2 8.2 7.1 10.1 11 6.1', class: 'plan-status-mark' }))
+  } else if (status === 'blocked') {
+    svg.appendChild(createSvgElement(document, 'circle', { cx: 8, cy: 8, r: 6.25, class: 'plan-status-ring' }))
+    svg.appendChild(createSvgElement(document, 'path', { d: 'M8 4.8v3.8', class: 'plan-status-mark' }))
+    svg.appendChild(createSvgElement(document, 'circle', { cx: 8, cy: 11.1, r: 0.85, class: 'plan-status-dot' }))
+  } else {
+    svg.appendChild(createSvgElement(document, 'circle', {
+      cx: 8,
+      cy: 8,
+      r: 6,
+      class: 'plan-status-dotted',
+      'stroke-dasharray': '2.1 2.2',
+    }))
+  }
+
+  wrap.appendChild(svg)
+  return wrap
+}
+
 /**
  * Render a model state into `root` using its owner document. `onToggle` should
  * call the model's `toggle` method and render the returned state. Rendering is
@@ -160,19 +219,35 @@ export function renderPlanPanel(root, state, { onToggle } = {}) {
   toggle.setAttribute('aria-expanded', String(state.expanded))
   toggle.setAttribute('aria-controls', detailsId)
 
-  const heading = element(document, 'span', 'plan-panel-heading', 'Marathon plan')
-  const count = element(document, 'span', 'plan-panel-count', `${state.done}/${state.total} done`)
+  const activeStatus = state.current
+    ? 'in_progress'
+    : state.done === state.total
+      ? 'completed'
+      : state.blocked > 0
+        ? 'blocked'
+        : 'pending'
+  const activeIcon = createStatusIcon(document, activeStatus, { decorative: true })
+  activeIcon.classList.add('plan-panel-active-icon')
+
+  const heading = element(document, 'span', 'plan-panel-heading', 'Plan')
+  const currentText = state.current
+    ? state.current.content
+    : state.done === state.total ? 'All done' : 'No active step'
+  const current = element(document, 'span', 'plan-panel-current', currentText)
+  current.title = currentText
+
   const blocked = element(document, 'span', 'plan-panel-blocked', `${state.blocked} blocked`)
   blocked.hidden = state.blocked === 0
-  const currentText = state.current
-    ? `Current: ${state.current.content}`
-    : state.done === state.total ? 'All items completed' : 'No item in progress'
-  const current = element(document, 'span', 'plan-panel-current', currentText)
+  const count = element(document, 'span', 'plan-panel-count', `${state.done}/${state.total}`)
+  const chevron = element(document, 'span', 'plan-panel-chevron', '▾')
+  chevron.setAttribute('aria-hidden', 'true')
+
   const progress = element(document, 'progress', 'plan-panel-progress', `${state.done}/${state.total}`)
   progress.max = state.total
   progress.value = state.done
   progress.setAttribute('aria-label', `${state.done} of ${state.total} plan items completed`)
-  toggle.append(heading, count, blocked, current, progress)
+
+  toggle.append(activeIcon, heading, current, blocked, count, chevron, progress)
   if (typeof onToggle === 'function') toggle.addEventListener('click', onToggle)
 
   const details = element(document, 'div', 'plan-panel-details')
@@ -186,7 +261,7 @@ export function renderPlanPanel(root, state, { onToggle } = {}) {
     const row = element(document, 'li', `plan-panel-item plan-panel-item--${item.status}`)
     row.dataset.status = item.status
     if (item.status === 'in_progress') row.setAttribute('aria-current', 'step')
-    const status = element(document, 'span', 'plan-panel-item-status', STATUS_LABELS[item.status])
+    const status = createStatusIcon(document, item.status)
     const content = element(document, 'span', 'plan-panel-item-content', item.content)
     row.append(status, content)
     // V8 (§3.9): show the reason under a blocked item.

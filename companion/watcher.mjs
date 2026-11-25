@@ -1,13 +1,13 @@
 /**
  * Watcher scheduler (MARATHON-PLAN.md §3.3.4) with the model judge (M4).
  *
- * A deterministic tick every 20 s while a turn runs with marathon on. Hard
- * signals from assess() alert immediately, without the model — the judge can
- * never veto them. The judge (companion/watch-judge.mjs) adds soft, semantic
- * opinion on a cadence: first call 4 min into the turn, then every 6 min with
- * ±15% jitter, growing to 10 min after two consecutive `progressing` verdicts
- * and returning to 4 min on any other verdict; a suspect assessment brings a
- * call forward when ≥90 s have passed since the last one. A per-turn budget
+ * A deterministic tick every 20 s while any turn runs. Hard signals from
+ * assess() alert immediately, without the model — the judge can never veto
+ * them. The judge (companion/watch-judge.mjs) adds soft, semantic opinion on a
+ * cadence: first call 2 min into the turn, then every 3 min with ±15% jitter,
+ * growing to 5 min after two consecutive `progressing` verdicts and returning
+ * to 2 min on any other verdict; a suspect assessment brings a call forward
+ * when ≥90 s have passed since the last one. A per-turn budget
  * (40 calls / 150k input tokens) falls back to deterministic-only with one
  * notice; HTTP 429/timeout skips a check and doubles the next interval once.
  *
@@ -18,12 +18,16 @@
  *
  * The alert policy (decideWatch) and the end-of-turn decision
  * (decideEndedIncomplete) are pure functions so every branch is unit-tested
- * with a fake clock. The watcher only reports. It NEVER steers, stops, sends a
- * bridge command, captures, changes ok/label/plan/docsVerification, or triggers
- * a retry. It emits chat.watch frames (the companion also journals them as
- * remote.watch) and an additive per-turn watch summary. Judge usage is reported
- * separately from the agent's usage. Timers are injected for tests and
- * .unref()'d in production so a watcher never keeps the process alive.
+ * with a fake clock. The watcher never directly controls the browser, stops a
+ * turn, captures, changes ok/label/plan/docsVerification, or retries an action.
+ * It emits chat.watch frames (the companion also journals them as remote.watch),
+ * an additive per-turn watch summary, and bounded sanitized in-turn advisories.
+ * Normal turns allow two advisories with a 3-minute cooldown. Marathon turns
+ * require 60 seconds of continuous non-hard deterministic stall signals, then
+ * steer every 60 seconds while they persist without requiring judge approval.
+ * Signal recovery or higher plan completion resets that deterministic chain.
+ * Judge usage is reported separately from the agent's usage. Timers are injected
+ * for tests and .unref()'d in production so a watcher never keeps the process alive.
  */
 
 import { randomUUID } from 'node:crypto'
@@ -63,6 +67,14 @@ export const WATCH_JUDGE_LIMITS = Object.freeze({
 export const WATCH_STEER_LIMITS = Object.freeze({
   maxSteersPerTurn: 2,
   cooldownMs: 3 * 60_000,
+  sustainedMs: 0,
+  confidenceSteerMin: 0.65,
+})
+
+export const MARATHON_WATCH_STEER_LIMITS = Object.freeze({
+  maxSteersPerTurn: WATCH_JUDGE_LIMITS.maxCallsPerTurn,
+  cooldownMs: 60_000,
+  sustainedMs: 60_000,
   confidenceSteerMin: 0.65,
 })
 
@@ -71,8 +83,8 @@ const STEER_FALLBACK_TEXT = 'Stop repeating the same failing or no-effect approa
 /**
  * Pure advisory steer decision (W3). Never fires on hard stalls (a hung tool
  * or dead socket cannot be fixed by an in-turn message), never fires without
- * two-strike corroboration, respects snooze ("It's fine"), per-turn cap, and
- * cooldown.
+ * corroboration, respects snooze ("It's fine"), per-turn cap,
+ * cooldown, and any Marathon sustained-stuck delay.
  * @param {{
  *   autoSteerEnabled: boolean,
  *   hardKind: string | null,
@@ -82,6 +94,8 @@ const STEER_FALLBACK_TEXT = 'Stop repeating the same failing or no-effect approa
  *   now: number,
  *   steersThisTurn: number,
  *   lastSteerAt: number,
+ *   lastSteerAttemptAt?: number,
+ *   stuckSinceAt?: number | null,
  *   limits?: typeof WATCH_STEER_LIMITS,
  * }} input
  * @returns {null | {text: string, kind: string, blocker: string | null}}
@@ -97,6 +111,8 @@ export function decideWatchSteer(input) {
   if ((input.snoozedUntil[verdict.state] ?? 0) > input.now) return null
   if (input.steersThisTurn >= limits.maxSteersPerTurn) return null
   if (input.lastSteerAt > 0 && (input.now - input.lastSteerAt) < limits.cooldownMs) return null
+  if (limits.sustainedMs > 0 && (input.lastSteerAttemptAt ?? 0) > 0 && (input.now - input.lastSteerAttemptAt) < limits.cooldownMs) return null
+  if (limits.sustainedMs > 0 && (typeof input.stuckSinceAt !== 'number' || input.now - input.stuckSinceAt < limits.sustainedMs)) return null
   const sanitized = sanitizeWatchSteer(verdict.steer, { state: verdict.state, blocker: verdict.blocker ?? null })
   const text = sanitized
     ?? (verdict.blocker !== null && WALL_BLOCKERS.has(verdict.blocker) ? WALL_STEER_FALLBACK : STEER_FALLBACK_TEXT)
@@ -119,8 +135,8 @@ function isRecord(value) {
 
 /**
  * Pure alert policy (§3.3.4). A hard signal alerts immediately; a judge verdict
- * (judgeKind) alerts only when passed in (the caller applies the two-strike
- * rule). One open alert at a time; a new alert only on a kind change or after
+ * (judgeKind) alerts only when passed in (the caller applies two-strike or
+ * sustained-deterministic evidence). One open alert at a time; a new alert only on a kind change or after
  * reAlertMs with the condition still held; at most maxAlertsPerTurn alerts and
  * maxPushesPerTurn pushes. A snoozed kind ("It's fine") is suppressed until its
  * snooze expires. Recovery (3 successful results including one mutation, or a
@@ -130,7 +146,7 @@ function isRecord(value) {
  *   judgeKind?: string | null,
  *   judgeReason?: string,
  *   judgeBlocker?: string | null,
- *   judgeSource?: 'watcher' | 'both',
+ *   judgeSource?: 'watcher' | 'both' | 'heuristic',
  *   signals: Array<{kind: string, level: string, detail: string}>,
  *   openAlert: null | {kind: string, at: number, planRevision: number},
  *   recovery: {effectfulActs: number, completedUp: boolean, signalsAbsentTicks: number},
@@ -230,6 +246,8 @@ export class Watcher {
    *   tickMs?: number,
    *   limits?: typeof WATCH_ALERT_LIMITS,
    *   judgeLimits?: typeof WATCH_JUDGE_LIMITS,
+   *   steerLimits?: typeof WATCH_STEER_LIMITS,
+   *   marathonSteerLimits?: typeof MARATHON_WATCH_STEER_LIMITS,
    * }} options
    */
   constructor(options) {
@@ -248,7 +266,9 @@ export class Watcher {
     this.limits = options.limits ?? WATCH_ALERT_LIMITS
     this.judgeLimits = options.judgeLimits ?? WATCH_JUDGE_LIMITS
     this.steerLimits = options.steerLimits ?? WATCH_STEER_LIMITS
+    this.marathonSteerLimits = options.marathonSteerLimits ?? MARATHON_WATCH_STEER_LIMITS
     this.onSteer = typeof options.onSteer === 'function' ? options.onSteer : null
+    this.onStatus = typeof options.onStatus === 'function' ? options.onStatus : null
     this.autoSteerEnabled = typeof options.autoSteerEnabled === 'function'
       ? options.autoSteerEnabled
       : (() => this.onSteer !== null)
@@ -258,6 +278,15 @@ export class Watcher {
     this.pushesThisTurn = 0
     this.steersThisTurn = 0
     this.lastSteerAt = 0
+    this.lastSteerAttemptAt = 0
+    this.lastSteerWallAt = 0
+    this.lastSteerAttemptWallAt = 0
+    this.corroboratedStuckSinceAt = null
+    this.corroboratedStuckSinceWallAt = null
+    this.deterministicStuckSinceAt = null
+    this.deterministicStuckSinceWallAt = null
+    this.deterministicStuckCompletedCount = 0
+    this.lastEmittedStatusKey = null
     /** @type {null | {id: string, kind: string, at: number, planRevision: number, atIso: string, reason: string}} */
     this.openAlert = null
     /**
@@ -295,6 +324,7 @@ export class Watcher {
     this.backoffUntil = 0
     /** @type {Set<string>} */
     this.lastJudgeSignals = new Set()
+    this.#emitStatus()
   }
 
   start() {
@@ -316,6 +346,15 @@ export class Watcher {
     this.pushesThisTurn = 0
     this.steersThisTurn = 0
     this.lastSteerAt = 0
+    this.lastSteerAttemptAt = 0
+    this.lastSteerWallAt = 0
+    this.lastSteerAttemptWallAt = 0
+    this.corroboratedStuckSinceAt = null
+    this.corroboratedStuckSinceWallAt = null
+    this.deterministicStuckSinceAt = null
+    this.deterministicStuckSinceWallAt = null
+    this.deterministicStuckCompletedCount = 0
+    this.lastEmittedStatusKey = null
     this.openAlert = null
     this.snoozedUntil = {}
     this.lastAssessment = { level: 'ok', signals: [], hints: [] }
@@ -345,6 +384,7 @@ export class Watcher {
     this.backoffUntil = 0
     /** @type {Set<string>} */
     this.lastJudgeSignals = new Set()
+    this.#emitStatus()
   }
 
   /** Await the in-flight judge call (tests/replay); a no-op when idle. */
@@ -381,9 +421,113 @@ export class Watcher {
       limits: this.limits,
     })
     if (decision.emit !== null) this.#emit(decision.emit, state, assessment)
+    this.#maybeDeterministicMarathonSteer(state, assessment, now, hardKind)
     this.#maybeJudge(state, assessment, now)
+    this.#emitStatus()
     this.log('watch.tick', { turnId: state.turnId, checks: this.checks, level: assessment.level, hardKind, open: this.openAlert?.kind ?? null })
     return assessment
+  }
+
+  #maybeDeterministicMarathonSteer(state, assessment, now, hardKind) {
+    if (!this.turnMarathon) return
+    const completedCount = state.planCompletedCount ?? 0
+    const completedUp = this.#recoverySince(state).completedUp
+    if (hardKind !== null || assessment.signals.length === 0 || completedCount > this.deterministicStuckCompletedCount || completedUp) {
+      this.deterministicStuckSinceAt = null
+      this.deterministicStuckSinceWallAt = null
+      this.deterministicStuckCompletedCount = completedCount
+      return
+    }
+    if (this.deterministicStuckSinceAt === null) {
+      this.deterministicStuckSinceAt = now
+      this.deterministicStuckSinceWallAt = this.wallNow()
+      this.deterministicStuckCompletedCount = completedCount
+      return
+    }
+    if (this.onSteer === null) return
+    const verdict = {
+      state: 'stuck',
+      confidence: 1,
+      blocker: null,
+      reason: 'Stall signals persisted for at least one minute.',
+      steer: null,
+    }
+    const steerDecision = decideWatchSteer({
+      autoSteerEnabled: this.autoSteerEnabled() === true,
+      hardKind,
+      verdict,
+      corroborated: true,
+      snoozedUntil: this.snoozedUntil,
+      now,
+      steersThisTurn: this.steersThisTurn,
+      lastSteerAt: this.lastSteerAt,
+      lastSteerAttemptAt: this.lastSteerAttemptAt,
+      stuckSinceAt: this.deterministicStuckSinceAt,
+      limits: this.marathonSteerLimits,
+    })
+    if (steerDecision === null) return
+    this.lastSteerAttemptAt = now
+    this.lastSteerAttemptWallAt = this.wallNow()
+    const steerId = randomUUID()
+    const sent = this.onSteer({
+      turnId: state.turnId,
+      steerId,
+      text: steerDecision.text,
+      kind: steerDecision.kind,
+      blocker: steerDecision.blocker,
+      reason: verdict.reason,
+    }) === true
+    let appliedSteer = null
+    if (sent) {
+      this.steersThisTurn += 1
+      this.lastSteerAt = now
+      this.lastSteerWallAt = this.wallNow()
+      appliedSteer = { id: steerId, text: steerDecision.text }
+      this.log('watch.steer', {
+        turnId: state.turnId,
+        steerId,
+        kind: steerDecision.kind,
+        blocker: steerDecision.blocker,
+        steers: this.steersThisTurn,
+        textChars: steerDecision.text.length,
+        evidence: 'deterministic',
+      }, 'info')
+    } else {
+      this.log('watch.steer.skipped', { turnId: state.turnId, steerId, reason: 'bridge-not-delivered', evidence: 'deterministic' }, 'warn')
+    }
+    const decision = decideWatch({
+      hardKind: null,
+      judgeKind: 'stuck',
+      judgeReason: verdict.reason,
+      judgeBlocker: null,
+      judgeSource: 'heuristic',
+      signals: assessment.signals,
+      openAlert: this.openAlert,
+      recovery: this.#recoverySince(state),
+      snoozedUntil: this.snoozedUntil,
+      now,
+      alertsThisTurn: this.alertsThisTurn,
+      pushesThisTurn: this.pushesThisTurn,
+      limits: this.limits,
+    })
+    if (decision.emit !== null) {
+      this.#emit(decision.emit, state, assessment, appliedSteer)
+    } else if (appliedSteer !== null && this.openAlert !== null) {
+      this.openAlert.steer = appliedSteer
+      this.publish({
+        type: 'chat.watch',
+        id: this.openAlert.id,
+        turnId: state.turnId,
+        kind: this.openAlert.kind,
+        state: 'open',
+        blocker: this.openAlert.kind,
+        reason: verdict.reason,
+        signals: assessment.signals.map(signal => ({ ...signal })),
+        source: 'heuristic',
+        steer: appliedSteer,
+        at: new Date(this.wallNow()).toISOString(),
+      })
+    }
   }
 
   /** Recovery evidence since the open alert was raised (V2 §3.3). */
@@ -488,16 +632,22 @@ export class Watcher {
     const status = result.status
     if (status === 'rate-limited' || status === 'timeout') {
       // Skip the check; double the next interval once (no trigger spam meanwhile).
+      this.corroboratedStuckSinceAt = null
+      this.corroboratedStuckSinceWallAt = null
       this.judgeSkipped += 1
       this.backoffUntil = callAt + 2 * this.judgeIntervalMs
       this.nextJudgeAt = this.backoffUntil
       this.log('watch.judge.skip', { turnId: state.turnId, status, backoffMs: 2 * this.judgeIntervalMs })
+      this.#emitStatus()
       return
     }
     if (status !== 'ok') {
+      this.corroboratedStuckSinceAt = null
+      this.corroboratedStuckSinceWallAt = null
       this.judgeSkipped += 1
       this.#scheduleNextJudge(callAt, this.judgeIntervalMs)
       this.log('watch.judge.skip', { turnId: state.turnId, status })
+      this.#emitStatus()
       return
     }
 
@@ -518,16 +668,27 @@ export class Watcher {
     this.log('watch.judge.verdict', { turnId: state.turnId, trigger, state: verdict.state, confidence: verdict.confidence, blocker: verdict.blocker, intervalMs: this.judgeIntervalMs, calls: this.judgeCalls })
 
     // Two-strike alert rule: a single unsupported model opinion never alerts.
-    if ((verdict.state === 'stuck' || verdict.state === 'blocked') && verdict.confidence >= this.judgeLimits.confidenceAlertMin) {
+    const stuckVerdict = (verdict.state === 'stuck' || verdict.state === 'blocked') && verdict.confidence >= this.judgeLimits.confidenceAlertMin
+    if (!stuckVerdict) {
+      this.corroboratedStuckSinceAt = null
+      this.corroboratedStuckSinceWallAt = null
+    }
+    if (stuckVerdict) {
       const assessment = assess(state, now)
       const deterministicSupport = assessment.signals.length > 0
       const previousSupport = previous !== null && previous.state !== 'progressing'
       if (deterministicSupport || previousSupport) {
+        if (this.corroboratedStuckSinceAt === null) {
+          this.corroboratedStuckSinceAt = callAt
+          this.corroboratedStuckSinceWallAt = this.wallNow() - Math.max(0, Math.round(now - callAt))
+        }
+        const steerLimits = this.turnMarathon ? this.marathonSteerLimits : this.steerLimits
+        const autoSteerEnabled = this.autoSteerEnabled() === true
         const hardKind = HARD_ALERT_KINDS.find(kind => assessment.signals.some(signal => signal.kind === kind && signal.level === 'hard')) ?? null
         let appliedSteer = null
         if (this.onSteer !== null) {
           const steerDecision = decideWatchSteer({
-            autoSteerEnabled: this.autoSteerEnabled() === true,
+            autoSteerEnabled,
             hardKind,
             verdict,
             corroborated: true,
@@ -535,9 +696,13 @@ export class Watcher {
             now,
             steersThisTurn: this.steersThisTurn,
             lastSteerAt: this.lastSteerAt,
-            limits: this.steerLimits,
+            lastSteerAttemptAt: this.lastSteerAttemptAt,
+            stuckSinceAt: this.corroboratedStuckSinceAt,
+            limits: steerLimits,
           })
           if (steerDecision !== null) {
+            this.lastSteerAttemptAt = now
+            this.lastSteerAttemptWallAt = this.wallNow()
             const steerId = randomUUID()
             const sent = this.onSteer({
               turnId: state.turnId,
@@ -550,6 +715,7 @@ export class Watcher {
             if (sent) {
               this.steersThisTurn += 1
               this.lastSteerAt = now
+              this.lastSteerWallAt = this.wallNow()
               appliedSteer = { id: steerId, text: steerDecision.text }
               this.log('watch.steer', {
                 turnId: state.turnId,
@@ -563,6 +729,13 @@ export class Watcher {
               this.log('watch.steer.skipped', { turnId: state.turnId, steerId, reason: 'bridge-not-delivered' }, 'warn')
             }
           }
+        }
+        const snoozed = (this.snoozedUntil[verdict.state] ?? 0) > now
+        if (this.turnMarathon && this.onSteer !== null && autoSteerEnabled && hardKind === null && !snoozed && this.steersThisTurn < steerLimits.maxSteersPerTurn) {
+          let retryAt = this.corroboratedStuckSinceAt + steerLimits.sustainedMs
+          const lastAttemptAt = Math.max(this.lastSteerAt, this.lastSteerAttemptAt)
+          if (lastAttemptAt > 0 && lastAttemptAt >= this.corroboratedStuckSinceAt) retryAt = lastAttemptAt + steerLimits.cooldownMs
+          this.nextJudgeAt = Math.min(this.nextJudgeAt, Math.max(now, retryAt))
         }
         const decision = decideWatch({
           hardKind,
@@ -600,9 +773,12 @@ export class Watcher {
           })
         }
       } else {
+        this.corroboratedStuckSinceAt = null
+        this.corroboratedStuckSinceWallAt = null
         this.log('watch.judge.suppressed', { turnId: state.turnId, state: verdict.state, confidence: verdict.confidence })
       }
     }
+    this.#emitStatus()
   }
 
   #emit(emit, state, assessment, steer = null) {
@@ -683,6 +859,7 @@ export class Watcher {
         at: new Date(this.wallNow()).toISOString(),
       })
       this.log('watch.ack', { turnId: this.ledger.state.turnId, kind })
+      this.#emitStatus()
       return { ok: true }
     }
     // V1: "It's fine" on the remembered ended-incomplete notice closes it (200).
@@ -703,6 +880,7 @@ export class Watcher {
         at: new Date(this.wallNow()).toISOString(),
       })
       this.log('watch.ack', { turnId: previous.turnId, kind: 'ended-incomplete' })
+      this.#emitStatus()
       return { ok: true }
     }
     return { ok: false, code: 'WATCH_NOT_FOUND', message: 'No watch alert is open on this companion.', retryable: false }
@@ -765,6 +943,7 @@ export class Watcher {
       budgetExhausted: this.budgetExhausted,
     })
     this.ledger.endTurn()
+    this.#emitStatus()
     return summary
   }
 
@@ -799,6 +978,7 @@ export class Watcher {
     this.openEndedIncomplete = null
     this.#closeNotice(notice.id, notice.turnId, reason)
     this.log('watch.ended_incomplete.closed', { turnId: notice.turnId, reason })
+    this.#emitStatus()
     return true
   }
 
@@ -808,11 +988,97 @@ export class Watcher {
   clearNotices() {
     this.openAlert = null
     this.openEndedIncomplete = null
+    this.#emitStatus()
   }
 
   /** Clear only a marathon-specific ended-incomplete notice (when marathon turns off). */
   clearEndedIncomplete() {
     this.openEndedIncomplete = null
+    this.#emitStatus()
+  }
+
+  /** UI-only live watcher timing status (never modifies watchProjection or RemoteHub). */
+  watchStatus() {
+    const state = this.ledger.snapshot()
+    const now = this.now()
+    const open = this.openAlert ?? this.openEndedIncomplete
+    const steerLimits = this.turnMarathon ? this.marathonSteerLimits : this.steerLimits
+    const autoSteer = this.onSteer !== null && this.autoSteerEnabled() === true
+    const canSteerMore = autoSteer && this.steersThisTurn < steerLimits.maxSteersPerTurn
+    const hardKind = HARD_ALERT_KINDS.find(kind => this.lastAssessment.signals.some(signal => signal.kind === kind && signal.level === 'hard')) ?? null
+
+    let phase = null
+    let nextSteerAt = null
+    let waitSinceAt = null
+    let waitTotalMs = null
+
+    if (state.running && hardKind === null && canSteerMore) {
+      const openSnoozed = open !== null && (this.snoozedUntil[open.kind] ?? 0) > now
+      const stuckSnoozed = (this.snoozedUntil.stuck ?? 0) > now
+      const activeStuckMono = this.deterministicStuckSinceAt ?? this.corroboratedStuckSinceAt
+      const activeStuckWall = this.deterministicStuckSinceAt !== null
+        ? this.deterministicStuckSinceWallAt
+        : this.corroboratedStuckSinceWallAt
+      const lastAttemptMono = Math.max(this.lastSteerAt, this.lastSteerAttemptAt)
+      const lastAttemptWall = this.lastSteerAt >= this.lastSteerAttemptAt
+        ? this.lastSteerWallAt
+        : this.lastSteerAttemptWallAt
+
+      if (!openSnoozed && !(stuckSnoozed && (open === null || open.kind === 'stuck'))) {
+        if (lastAttemptMono > 0 && lastAttemptWall > 0 && (now - lastAttemptMono) < steerLimits.cooldownMs && (open !== null || activeStuckMono !== null)) {
+          phase = 'cooldown'
+          waitSinceAt = new Date(lastAttemptWall).toISOString()
+          nextSteerAt = new Date(lastAttemptWall + steerLimits.cooldownMs).toISOString()
+          waitTotalMs = steerLimits.cooldownMs
+        } else if (steerLimits.sustainedMs > 0 && activeStuckMono !== null && activeStuckWall !== null && (now - activeStuckMono) < steerLimits.sustainedMs) {
+          phase = 'waiting'
+          waitSinceAt = new Date(activeStuckWall).toISOString()
+          nextSteerAt = new Date(activeStuckWall + steerLimits.sustainedMs).toISOString()
+          waitTotalMs = steerLimits.sustainedMs
+        }
+      }
+    }
+
+    if (phase === null && open === null) return null
+    if (phase === null && open !== null) {
+      phase = (
+        open.kind === 'ended-incomplete'
+        || HARD_ALERT_KINDS.includes(open.kind)
+        || !canSteerMore
+        || (this.snoozedUntil[open.kind] ?? 0) > now
+      ) ? 'manual' : 'alert'
+    }
+
+    const signals = state.running
+      ? this.lastAssessment.signals.slice(0, 6).map(signal => ({
+          kind: signal.kind,
+          level: signal.level,
+          detail: signal.detail,
+        }))
+      : []
+
+    return {
+      turnId: open?.turnId ?? state.turnId ?? null,
+      phase,
+      marathon: this.turnMarathon,
+      autoSteer,
+      steersThisTurn: this.steersThisTurn,
+      maxSteersPerTurn: steerLimits.maxSteersPerTurn,
+      lastSteerAt: this.lastSteerWallAt > 0 ? new Date(this.lastSteerWallAt).toISOString() : null,
+      nextSteerAt,
+      waitSinceAt,
+      waitTotalMs,
+      signals,
+    }
+  }
+
+  #emitStatus() {
+    if (this.onStatus === null) return
+    const status = this.watchStatus()
+    const key = status === null ? 'null' : JSON.stringify(status)
+    if (key === this.lastEmittedStatusKey) return
+    this.lastEmittedStatusKey = key
+    this.onStatus(status)
   }
 
   /** The /state projection of the open notice (the independent-check surface). */

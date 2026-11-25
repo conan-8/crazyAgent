@@ -478,3 +478,70 @@ test('V3 digest: mutationRevisits carry pageKey path + controlName; pageIdentity
   assert.equal(ag.pageIdentity.unknownPage, 0)
   assert.equal(ag.pageIdentity.distinctPages, 1)
 })
+
+test('REPEAT_LOOP exempts stepped progress (zoom/next/advancing scroll) up to 6-of-8 while still catching stalled loops', () => {
+  const t = clock()
+  const l = ledger(t)
+  // 3x Zoom out with result: changed -> legitimate stepped progress, NOT REPEAT_LOOP.
+  for (let i = 0; i < 3; i += 1) {
+    call(l, `z${i}`, 'browser_click', { label: 43, view: 'full' })
+    result(l, `z${i}`, { ok: true, text: 'clicked label 43: button "Zoom out −"\nresult: changed (dom-mutations:2)' })
+  }
+  assert.ok(!kinds(assess(l.snapshot(), t.now())).includes('REPEAT_LOOP:suspect'))
+
+  // 6x Zoom out in last 8 -> still caught by the higher 6-of-8 guard.
+  for (let i = 3; i < 6; i += 1) {
+    call(l, `z${i}`, 'browser_click', { label: 43, view: 'full' })
+    result(l, `z${i}`, { ok: true, text: 'clicked label 43: button "Zoom out −"\nresult: changed (dom-mutations:2)' })
+  }
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('REPEAT_LOOP:suspect'))
+
+  // 10 alternating advancing scroll + read_text -> NOT REPEAT_LOOP.
+  const lScroll = ledger(t)
+  for (let i = 0; i < 5; i += 1) {
+    call(lScroll, `s${i}`, 'browser_scroll', { amount_px: 600, direction: 'down', view: 'none' })
+    result(lScroll, `s${i}`, { ok: true, text: `scroll div.feed y=${(i + 1) * 600}/18000\nmoved dx=0 dy=600` })
+    call(lScroll, `r${i}`, 'browser_read_text', { scope: 'viewport' })
+    result(lScroll, `r${i}`, { ok: true, text: `rows ${(i + 1) * 10}` })
+  }
+  assert.ok(!kinds(assess(lScroll.snapshot(), t.now())).includes('REPEAT_LOOP:suspect'))
+
+  // 3 stalled scrolls (moved dx=0 dy=0) -> STILL fires REPEAT_LOOP.
+  const lStalled = ledger(t)
+  for (let i = 0; i < 3; i += 1) {
+    call(lStalled, `st${i}`, 'browser_scroll', { amount_px: 600, direction: 'down', view: 'none' })
+    result(lStalled, `st${i}`, { ok: true, text: 'scroll div.feed y=18000/18000; at_bottom=true\nmoved dx=0 dy=0' })
+  }
+  assert.ok(kinds(assess(lStalled.snapshot(), t.now())).includes('REPEAT_LOOP:suspect'))
+})
+
+test('SUBGOAL_DWELL resets on novel SPA screen controls on the same URL, not when oscillating back to an already-seen screen', () => {
+  const t = clock()
+  const l = ledger(t)
+  const url = 'https://app.example.test/gauntlet?seed=1'
+  const screenA = `tab 1 "Gauntlet" ${url}\nclicked label 1: button "Start"\nlabels (click by number): 3\n[4] button "End run"\n[5] button "Skip"\n[6] button "Submit"`
+  const screenB = `tab 1 "Gauntlet" ${url}\nclicked label 6: button "Submit"\nlabels (click by number): 4\n[4] button "End run"\n[7] button "Dashboard"\n[8] button "Projects"\n[9] button "Billing"`
+
+  // Start on screenA and accrue dwell + friction past 2.5 minutes.
+  call(l, 'a1', 'browser_click', { label: 1 }); result(l, 'a1', { ok: true, text: screenA })
+  for (let i = 0; i < 5; i += 1) {
+    call(l, `e${i}`, 'browser_click', { label: 90 + i })
+    result(l, `e${i}`, { ok: false, text: 'ERR_MISS: nope' })
+    t.advance(35_000)
+  }
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+
+  // Transition to novel screenB on the exact same URL -> resets SUBGOAL_DWELL.
+  call(l, 'b1', 'browser_click', { label: 6 }); result(l, 'b1', { ok: true, text: screenB })
+  assert.ok(!kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+
+  // Accrue friction on screenB past 2.5 minutes, then flip BACK to previously seen screenA -> must NOT reset.
+  for (let i = 0; i < 5; i += 1) {
+    call(l, `eb${i}`, 'browser_click', { label: 80 + i })
+    result(l, `eb${i}`, { ok: false, text: 'ERR_MISS: nope' })
+    t.advance(35_000)
+  }
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+  call(l, 'a2', 'browser_click', { label: 7 }); result(l, 'a2', { ok: true, text: screenA })
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'), 'returning to an already-seen SPA screen must not reset SUBGOAL_DWELL')
+})

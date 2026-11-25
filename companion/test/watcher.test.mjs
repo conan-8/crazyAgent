@@ -87,11 +87,12 @@ test('decideEndedIncomplete follows the plan table', () => {
 /* Scheduler with an injected clock and timers                         */
 /* ------------------------------------------------------------------ */
 
-function harness({ marathon = true } = {}) {
+function harness({ marathon = true, onSteer = null, autoSteerEnabled = null } = {}) {
   let now = 0
   const frames = []
   const pushes = []
   const logs = []
+  const statuses = []
   let enabled = marathon
   const ledger = new WatchLedger({ now: () => now })
   let tickFn = null
@@ -99,6 +100,9 @@ function harness({ marathon = true } = {}) {
     ledger,
     marathonEnabled: () => enabled,
     publish: frame => frames.push(frame),
+    onSteer,
+    autoSteerEnabled: autoSteerEnabled ?? undefined,
+    onStatus: status => statuses.push(status),
     now: () => now,
     wallNow: () => 1_700_000_000_000 + now,
     setTimer: fn => { tickFn = fn; return 1 },
@@ -110,7 +114,7 @@ function harness({ marathon = true } = {}) {
   ledger.startTurn({ turnId: 'turn-1', prompt: 'long task', marathon })
   watcher.turnStarted({ marathon })
   return {
-    watcher, ledger, frames, pushes, logs,
+    watcher, ledger, frames, pushes, logs, statuses,
     advance: ms => { now += ms },
     tick: () => tickFn(),
     setMarathon: value => { enabled = value },
@@ -388,4 +392,80 @@ test('V1: mid-turn ack still snoozes the kind (unchanged behavior)', () => {
   assert.equal(result.ok, true)
   assert.ok(h.watcher.snoozedUntil.TOOL_HANG > 0, 'mid-turn alert ack snoozes')
   assert.equal(h.watcher.watchProjection().open, null)
+})
+
+test('watchStatus reports 60s marathon waiting, recovery clear, cooldown after steer, manual hard stall, and end states', () => {
+  const steers = []
+  const h = harness({
+    marathon: true,
+    onSteer: payload => { steers.push(payload); return true },
+    autoSteerEnabled: () => true,
+  })
+  assert.equal(h.watcher.watchStatus(), null)
+
+  // Trigger a non-hard REPEAT_LOOP stall signal (3 identical tool calls).
+  for (let i = 0; i < 3; i += 1) {
+    h.call(`r${i}`, 'browser_click', { label: 7 })
+    h.result(`r${i}`, true, 'result: NO VISIBLE CHANGE — the page did not change')
+  }
+  h.advance(WATCH_TICK_MS)
+  h.tick()
+
+  assert.equal(h.frames.filter(f => f.type === 'chat.watch').length, 0, 'no chat.watch alert yet during 60s wait')
+  const waiting = h.watcher.watchStatus()
+  assert.equal(waiting.phase, 'waiting')
+  assert.equal(waiting.steersThisTurn, 0)
+  assert.equal(waiting.waitTotalMs, 60_000)
+  assert.equal(Date.parse(waiting.nextSteerAt) - Date.parse(waiting.waitSinceAt), 60_000)
+  assert.ok(waiting.signals.some(s => s.kind === 'REPEAT_LOOP' || s.kind === 'NO_EFFECT'))
+  assert.equal(h.statuses.at(-1).phase, 'waiting')
+
+  // Recovery via completed plan item clears waiting status back to null without emitting chat.watch.
+  h.ledger.noteFrame({ type: 'chat.activity', kind: 'plan', revision: 2, items: [{ content: 'A', status: 'completed' }, { content: 'B', status: 'in_progress' }] })
+  h.advance(WATCH_TICK_MS)
+  h.tick()
+  assert.equal(h.watcher.watchStatus(), null)
+  assert.equal(h.statuses.at(-1), null)
+  assert.equal(h.frames.filter(f => f.type === 'chat.watch').length, 0)
+
+  // Trigger stall again, wait 60s so deterministic marathon steer fires -> transitions to cooldown.
+  for (let i = 0; i < 3; i += 1) {
+    h.call(`s${i}`, 'browser_click', { label: 9 })
+    h.result(`s${i}`, true, 'result: NO VISIBLE CHANGE — the page did not change')
+  }
+  h.advance(WATCH_TICK_MS)
+  h.tick()
+  assert.equal(h.watcher.watchStatus().phase, 'waiting')
+  h.advance(60_000)
+  h.tick()
+  assert.equal(steers.length, 1)
+  const cooldown = h.watcher.watchStatus()
+  assert.equal(cooldown.phase, 'cooldown')
+  assert.equal(cooldown.steersThisTurn, 1)
+  assert.equal(cooldown.waitTotalMs, 60_000)
+  assert.equal(Date.parse(cooldown.nextSteerAt) - Date.parse(cooldown.waitSinceAt), 60_000)
+  assert.ok(cooldown.lastSteerAt)
+
+  // Hard stall overrides to manual with no nextSteerAt.
+  h.call('hang', 'browser_wait_for')
+  h.advance(WATCH_THRESHOLDS.toolHangHardMs)
+  h.tick()
+  const manual = h.watcher.watchStatus()
+  assert.equal(manual.phase, 'manual')
+  assert.equal(manual.nextSteerAt, null)
+  assert.equal(h.watcher.watchProjection().open.kind, 'TOOL_HANG')
+
+  // Acking TOOL_HANG closes it; turn end with unfinished plan produces ended-incomplete manual status.
+  const openId = h.watcher.watchProjection().open.id
+  assert.deepEqual(h.watcher.ack(openId), { ok: true })
+  assert.equal(h.watcher.watchStatus(), null)
+  h.watcher.turnEnded({ outcome: 'done', label: 'partial', planOutcome: 'unfinished' })
+  const endedStatus = h.watcher.watchStatus()
+  assert.equal(endedStatus.phase, 'manual')
+  assert.deepEqual(endedStatus.signals, [])
+
+  // Clear notices clears status back to null; watchProjection shape remains intact.
+  h.watcher.clearNotices()
+  assert.equal(h.watcher.watchStatus(), null)
+  assert.deepEqual(Object.keys(h.watcher.watchProjection()).sort(), ['checks', 'lastCheckAt', 'lastVerdict', 'open'])
 })

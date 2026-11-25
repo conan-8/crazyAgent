@@ -7,8 +7,9 @@
  *
  * Timestamps are monotonic (an injected `now`, performance.now() in
  * production). assess() never mutates the ledger and never decides an outcome;
- * it only reports signals. Soft signals never alert on their own — they bring
- * the next judge call forward (M4). Hard signals alert without the model.
+ * it only reports signals. Soft signals never alert immediately — they bring
+ * the next judge call forward (M4); 60 seconds of persistent soft signals can
+ * also trigger Marathon advisory steering. Hard signals alert without the model.
  */
 
 import { noProgressResultText } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
@@ -151,6 +152,41 @@ export function pageKeyPath(url) {
   return clip(path, 60)
 }
 
+const STEPPER_CONTROL_PATTERN = /\b(?:zoom\s+(?:in|out)|next\b|prev(?:ious)?\b|more\b|less\b|increment|decrement)\b|[+−–-]\s*$/iu
+const MAX_SEEN_SPA_SCREENS = 50
+
+function isAdvancingScrollResult(name, ok, noEffect, text) {
+  if (name !== 'browser_scroll' || !ok || noEffect) return false
+  const match = /\bmoved\s+dx=(-?\d+)\s+dy=(-?\d+)\b/u.exec(String(text ?? ''))
+  return Boolean(match && (Number(match[1]) !== 0 || Number(match[2]) !== 0))
+}
+
+function isAdvancingStepperClick(name, ok, noEffect, text, controlName) {
+  if (name !== 'browser_click' || !ok || noEffect) return false
+  if (!controlName || !STEPPER_CONTROL_PATTERN.test(controlName)) return false
+  return /\bresult:\s*changed\b/iu.test(String(text ?? ''))
+}
+
+function parseTabTitle(text) {
+  const match = /tab\s+\S+\s+"([^"]*)"\s+https?:\/\/\S+/u.exec(String(text ?? ''))
+  return match ? match[1] : null
+}
+
+function parseScreenSignature(text) {
+  const match = /labels \(click by number\):[^\n]*\n([\s\S]*)/u.exec(String(text ?? ''))
+  if (!match) return null
+  const items = []
+  for (const line of match[1].split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed === '[image]') break
+    const stripped = /^\[\d+\]\s*(.+)$/u.exec(trimmed)
+    if (!stripped) break
+    items.push(stripped[1])
+    if (items.length >= 6) break
+  }
+  return items.length >= 2 ? items.join('|') : null
+}
+
 function emptyLedgerState() {
   return {
     turnId: null,
@@ -202,6 +238,10 @@ function emptyLedgerState() {
     // effectful acts by (pageKey|fingerprint|controlName) for page-scoped revisits.
     /** @type {string | null} */
     currentPageKey: null,
+    /** @type {string | null} */
+    currentTabTitle: null,
+    /** @type {Set<string>} */
+    seenSpaScreens: new Set(),
     /** @type {Map<string, {count: number, ok: number, headsVary: boolean, firstHead: string, pageKey: string, name: string, argsDigest: string, controlName: string | null}>} */
     pageActStats: new Map(),
     // W2: per-subgoal dwell tracking — resets on page URL change or plan
@@ -349,13 +389,25 @@ export class WatchLedger {
     this.state.lastToolResultAt = at
     // V3 (§3.4): the most recent result naming a URL updates the page key; a
     // result naming none keeps the previous key (a click does not change pages).
+    // Tab title changes on the same URL also indicate a new SPA route/view.
     const prevPageKey = this.state.currentPageKey
+    const prevTabTitle = this.state.currentTabTitle
     const namedPage = parsePageKey(text)
+    const namedTitle = parseTabTitle(text)
+    let subgoalReset = false
     if (namedPage !== null) {
       if (prevPageKey !== null && namedPage !== prevPageKey) {
         this.#resetSubgoal(at)
+        subgoalReset = true
       }
       this.state.currentPageKey = namedPage
+    }
+    if (namedTitle !== null) {
+      if (!subgoalReset && prevTabTitle !== null && namedTitle !== prevTabTitle) {
+        this.#resetSubgoal(at)
+        subgoalReset = true
+      }
+      this.state.currentTabTitle = namedTitle
     }
     // V2: an ok ACT result whose text matches the provider's NO VISIBLE CHANGE
     // marker made no effect (shared predicate, agree by construction).
@@ -377,6 +429,20 @@ export class WatchLedger {
       if (down && this.state.executorDownSince === null) this.state.executorDownSince = at
       if (!down) this.state.executorDownSince = null
       return
+    }
+    const controlName = cls === 'act' ? parseControlName(head) : null
+    // Novel SPA screen reset: an effectful act that reveals a previously unseen
+    // set of controls resets SUBGOAL_DWELL so multi-task single-URL flows do not
+    // accumulate dwell across tasks, while revisiting earlier screens never resets.
+    const screenSig = ok && cls === 'act' && !noEffect ? parseScreenSignature(text) : null
+    if (screenSig !== null) {
+      if (!subgoalReset && this.state.seenSpaScreens.size > 0 && !this.state.seenSpaScreens.has(screenSig)) {
+        this.#resetSubgoal(at)
+        subgoalReset = true
+      }
+      if (this.state.seenSpaScreens.size < MAX_SEEN_SPA_SCREENS) {
+        this.state.seenSpaScreens.add(screenSig)
+      }
     }
     this.state.subgoalCalls += 1
     if (!ok) this.state.subgoalErrors += 1
@@ -408,7 +474,6 @@ export class WatchLedger {
     // V3 (§3.4): page-scoped repeated-work grouping. Fed ONLY by effectful act
     // results (ok, not no-effect) with a KNOWN page key; unknown page → excluded
     // (fails toward silence). Key = full URL | fingerprint | control name.
-    const controlName = cls === 'act' ? parseControlName(head) : null
     const pageKey = this.state.currentPageKey
     if (cls === 'act') {
       this.state.actResultsTotal += 1
@@ -426,6 +491,8 @@ export class WatchLedger {
         }
       }
     }
+    const advancingStep = isAdvancingScrollResult(name, ok, noEffect, text)
+      || isAdvancingStepperClick(name, ok, noEffect, text, controlName)
     this.state.events.push({
       n: this.state.eventCount,
       at,
@@ -439,6 +506,7 @@ export class WatchLedger {
       readOnly,
       toolClass: cls,
       noEffect,
+      advancingStep,
       pageKey,
       controlName,
     })
@@ -634,17 +702,37 @@ export function assess(state, now) {
   if (failStreak >= t.failStreak) push('FAIL_STREAK', 'suspect', `${failStreak} consecutive failed results`)
 
   // REPEAT_LOOP — a fingerprint >=3 of the last 8, or <=2 distinct in the last 10.
+  // Legitimate stepped progress (moving scroll, changed zoom/pagination clicks,
+  // or observations immediately following them) is exempted up to 6-of-8 so
+  // multi-step scrolling/zooming does not trigger false stuck alerts.
   const last8 = events.slice(-t.repeatLoopWindow)
   if (last8.length >= t.repeatLoopCount) {
     const counts = new Map()
-    for (const event of last8) counts.set(event.fingerprint, (counts.get(event.fingerprint) ?? 0) + 1)
-    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
-    if (top && top[1] >= t.repeatLoopCount) push('REPEAT_LOOP', 'suspect', `same call ${top[1]} of the last ${last8.length}`)
+    const nonAdvancingCounts = new Map()
+    for (let i = 0; i < last8.length; i += 1) {
+      const event = last8[i]
+      counts.set(event.fingerprint, (counts.get(event.fingerprint) ?? 0) + 1)
+      const pairedObservation = event.readOnly === true && i > 0 && last8[i - 1].advancingStep === true
+      if (!event.advancingStep && !pairedObservation) {
+        nonAdvancingCounts.set(event.fingerprint, (nonAdvancingCounts.get(event.fingerprint) ?? 0) + 1)
+      }
+    }
+    const topNonAdv = [...nonAdvancingCounts.entries()].sort((a, b) => b[1] - a[1])[0]
+    const topAny = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
+    if (topNonAdv && topNonAdv[1] >= t.repeatLoopCount) {
+      push('REPEAT_LOOP', 'suspect', `same call ${topNonAdv[1]} of the last ${last8.length}`)
+    } else if (topAny && topAny[1] >= 6) {
+      push('REPEAT_LOOP', 'suspect', `same call ${topAny[1]} of the last ${last8.length}`)
+    }
   }
   const last10 = events.slice(-t.repeatLoopDistinctWindow)
   if (last10.length >= t.repeatLoopDistinctWindow) {
     const distinct = new Set(last10.map(event => event.fingerprint)).size
-    if (distinct <= t.repeatLoopDistinctMax) push('REPEAT_LOOP', 'suspect', `only ${distinct} distinct calls in the last ${last10.length}`)
+    const allActsAdvancing = last10.some(event => event.advancingStep)
+      && last10.every(event => event.readOnly || event.advancingStep)
+    if (distinct <= t.repeatLoopDistinctMax && !allActsAdvancing) {
+      push('REPEAT_LOOP', 'suspect', `only ${distinct} distinct calls in the last ${last10.length}`)
+    }
   }
 
   // SAME_ERROR — one error code >=4 of the last 10 results.
@@ -661,7 +749,7 @@ export function assess(state, now) {
   }
 
   // NO_EFFECT (V2) — at least 4 of the last 8 ACT results had no visible effect
-  // (the provider's NO VISIBLE CHANGE marker). Soft: never alerts alone; brings
+  // (the provider's NO VISIBLE CHANGE marker). Soft: never alerts immediately; brings
   // the judge call forward and corroborates a stuck verdict under two-strike.
   const lastAct = events.filter(event => event.toolClass === 'act').slice(-t.noEffectWindow)
   if (lastAct.length >= t.noEffectCount) {
@@ -678,7 +766,7 @@ export function assess(state, now) {
   }
 
   // REVISIT_HINT (M4, V3 page-scoped) — a soft suspect signal for wander the
-  // last-40 window misses. It NEVER alerts alone (like every soft signal): it
+  // last-40 window misses. It never alerts immediately (like every soft signal): it
   // brings the next judge call forward and corroborates a stuck verdict under the
   // two-strike rule, exactly like PLAN_STALLED. V3 (§3.4): the redo signature is
   // an effectful act repeated on the SAME PAGE against the SAME CONTROL with the
@@ -699,7 +787,7 @@ export function assess(state, now) {
 
   // SUBGOAL_DWELL (W2) — spending >=2.5 min on the same page/subgoal with
   // active friction (errors, no-effect actions, revisit, zero effectful acts,
-  // or heavy observation without headway). Soft: never alerts alone; wakes the
+  // or heavy observation without headway). Soft: never alerts immediately; wakes the
   // judge early and corroborates a stuck verdict under two-strike.
   if (state.running && state.subgoal !== undefined) {
     const sg = state.subgoal

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Watcher, decideWatch, decideWatchSteer, WATCH_JUDGE_LIMITS, WATCH_STEER_LIMITS, WATCH_TICK_MS } from '../watcher.mjs'
+import { Watcher, decideWatch, decideWatchSteer, MARATHON_WATCH_STEER_LIMITS, WATCH_JUDGE_LIMITS, WATCH_STEER_LIMITS, WATCH_TICK_MS } from '../watcher.mjs'
 import { WatchLedger, WATCH_THRESHOLDS } from '../watch-ledger.mjs'
 
 /* A fake judge: returns queued results (or a function of the call index). */
@@ -454,6 +454,7 @@ test('W3 Watcher dispatches bounded in-turn steers, surfaces them on chat.watch/
   ])
   const h = harness({
     judge,
+    marathon: false,
     onSteer: payload => { steers.push(payload); return true },
     autoSteerEnabled: () => true,
   })
@@ -481,6 +482,121 @@ test('W3 Watcher dispatches bounded in-turn steers, surfaces them on chat.watch/
   // Past maxSteersPerTurn (2) -> no steer #3 even after another cooldown.
   h.advance(WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
   assert.equal(steers.length, 2, 'capped at 2 auto-steers per turn')
+})
+
+test('Marathon steering requires a sustained stuck period before firing', () => {
+  const base = {
+    autoSteerEnabled: true,
+    hardKind: null,
+    verdict: { state: 'stuck', confidence: 0.9, blocker: 'loop', reason: 'looping', steer: 'Change approach.' },
+    corroborated: true,
+    snoozedUntil: {},
+    now: 300_000,
+    steersThisTurn: 0,
+    lastSteerAt: 0,
+    limits: MARATHON_WATCH_STEER_LIMITS,
+  }
+  assert.equal(decideWatchSteer({ ...base, stuckSinceAt: null }), null)
+  assert.equal(decideWatchSteer({ ...base, stuckSinceAt: base.now - MARATHON_WATCH_STEER_LIMITS.sustainedMs + 1 }), null)
+  assert.equal(decideWatchSteer({ ...base, stuckSinceAt: base.now - MARATHON_WATCH_STEER_LIMITS.sustainedMs }).text, 'Change approach.')
+})
+
+test('Marathon steers every minute without a second stuck verdict or judge approval, then resets when signals clear', async () => {
+  const steers = []
+  const judge = fakeJudge((digest, idx) => okResult(idx === 0 ? 'stuck' : 'progressing', 0.9, {
+    verdict: {
+      state: idx === 0 ? 'stuck' : 'progressing',
+      confidence: 0.9,
+      blocker: 'loop',
+      reason: idx === 0 ? 'looping' : 'judge disagrees',
+      evidence: [1],
+      steer: 'Change approach.',
+    },
+  }))
+  const h = harness({
+    judge,
+    onSteer: payload => { steers.push(payload); return true },
+    autoSteerEnabled: () => true,
+  })
+  repeatLoop(h)
+  h.advance(L.triggerFloorMs); h.tick(); await h.settle()
+  assert.equal(judge.calls.length, 1)
+  assert.equal(steers.length, 0, 'first stuck verdict starts the one-minute delay')
+  assert.equal(h.alerts().length, 1, 'the alert itself is not delayed')
+
+  h.advance(MARATHON_WATCH_STEER_LIMITS.sustainedMs - 1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(judge.calls.length, 1, 'no early recheck')
+  h.advance(1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 1, 'steers before the second judge verdict, which returns progressing')
+  assert.equal(h.watcher.corroboratedStuckSinceAt, null, 'the judge reset does not clear deterministic evidence')
+
+  h.advance(MARATHON_WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 2, 'second steer after another stuck minute')
+  h.advance(MARATHON_WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 3, 'Marathon is not limited to the normal-mode two steers')
+  assert.equal(h.alerts().at(-1).id, h.alerts()[0].id, 'follow-up steers update the same alert')
+
+  h.advance(MARATHON_WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 4, 'a later progressing verdict still cannot veto persistent stall evidence')
+
+  for (let i = 0; i < 8; i += 1) h.fresh()
+  h.advance(20_000); h.tick(); await h.settle()
+  assert.equal(steers.length, 4, 'real signal recovery stops the retry chain')
+  assert.equal(h.watcher.deterministicStuckSinceAt, null)
+
+  repeatLoop(h); h.tick(); await h.settle()
+  h.advance(MARATHON_WATCH_STEER_LIMITS.sustainedMs - 1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 4, 'a new stuck period must wait a fresh minute')
+  h.advance(1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 5, 'steering resumes after the new sustained minute')
+})
+
+test('Marathon deterministic steering needs no judge and resets on plan completion', async () => {
+  const steers = []
+  const h = harness({
+    onSteer: payload => { steers.push(payload); return true },
+    autoSteerEnabled: () => true,
+  })
+  repeatLoop(h); h.tick(); await h.settle()
+  h.advance(MARATHON_WATCH_STEER_LIMITS.sustainedMs - 1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 0)
+  h.advance(1000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 1, 'sustained signals steer with no judge configured')
+  assert.equal(h.alerts().at(-1).source, 'heuristic')
+
+  h.plan(1, [{ content: 'Make progress', status: 'completed' }, { content: 'Continue', status: 'in_progress' }])
+  keepLooping(h); h.tick(); await h.settle()
+  assert.equal(h.watcher.deterministicStuckSinceAt, null, 'plan completion resets sustained evidence')
+  assert.equal(steers.length, 1)
+
+  h.advance(MARATHON_WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 1, 'a fresh timer starts after plan completion')
+  h.advance(MARATHON_WATCH_STEER_LIMITS.cooldownMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(steers.length, 2, 'a later uninterrupted stall can steer again')
+})
+
+test('Marathon failed steer delivery retries no sooner than one minute', async () => {
+  const attempts = []
+  const judge = fakeJudge(() => okResult('stuck', 0.9, {
+    verdict: { state: 'stuck', confidence: 0.9, blocker: 'loop', reason: 'looping', evidence: [1], steer: 'Change approach.' },
+  }))
+  const h = harness({
+    judge,
+    onSteer: payload => { attempts.push(payload); return false },
+    autoSteerEnabled: () => true,
+  })
+  repeatLoop(h)
+  h.advance(L.triggerFloorMs); h.tick(); await h.settle()
+  assert.equal(attempts.length, 0)
+  h.advance(MARATHON_WATCH_STEER_LIMITS.sustainedMs); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(attempts.length, 1)
+  assert.equal(h.watcher.steersThisTurn, 0, 'failed delivery is not counted as a steer')
+  assert.equal(h.watcher.nextJudgeAt, h.now() + MARATHON_WATCH_STEER_LIMITS.cooldownMs)
+
+  h.advance(20_000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(attempts.length, 1, 'no 20-second delivery retry')
+  h.advance(40_000); keepLooping(h); h.tick(); await h.settle()
+  assert.equal(attempts.length, 2, 'delivery retries on the one-minute cadence')
 })
 
 test('W3 Watcher skips auto-steer when disabled by setting or snoozed', async () => {

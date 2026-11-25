@@ -431,8 +431,8 @@ async function main() {
   })()`)
   assert.deepEqual(carriedDom, {
     visible: true,
-    heading: 'Marathon plan',
-    count: '0/2 done',
+    heading: 'Plan',
+    count: '0/2',
     contents: ['Fill the shipping form', 'Verify the confirmation page'],
   }, 'the real panel rendered the carried plan at turn start')
   await shot('06-carried-plan')

@@ -89,6 +89,7 @@ class FakeElement {
 
   setAttribute(name, value) {
     this.attributes.set(name, String(value))
+    if (name === 'class') this.classList.set(value)
   }
 
   getAttribute(name) {
@@ -166,13 +167,13 @@ test('the initial model is empty, hidden, and progress-safe', () => {
   assert.deepEqual(state.items, [])
 })
 
-test('the first non-empty update auto-opens and summarizes the complete plan', () => {
+test('the first non-empty update starts collapsed by default and summarizes the complete plan', () => {
   const model = createPlanPanelModel()
   const result = model.update(fixturePlan())
   assert.equal(result.accepted, true)
   assert.equal(result.changed, true)
   assert.equal(result.state.visible, true)
-  assert.equal(result.state.expanded, true)
+  assert.equal(result.state.expanded, false)
   assert.equal(result.state.total, 4)
   assert.equal(result.state.done, 1)
   assert.equal(result.state.blocked, 1)
@@ -187,22 +188,22 @@ test('the first non-empty update auto-opens and summarizes the complete plan', (
   ])
 })
 
-test('later updates preserve a manual collapse and a manual expansion', () => {
+test('later updates preserve a manual expansion and a manual collapse', () => {
   const model = createPlanPanelModel()
   model.update(fixturePlan())
-  assert.equal(model.toggle().expanded, false)
+  assert.equal(model.toggle().expanded, true)
 
   const changed = fixturePlan()
   changed[2].status = 'in_progress'
-  const collapsed = model.update(changed)
-  assert.equal(collapsed.accepted, true)
-  assert.equal(collapsed.changed, true)
-  assert.equal(collapsed.state.expanded, false)
-  assert.equal(collapsed.state.current.content, 'Edit the selected text')
-
-  assert.equal(model.toggle().expanded, true)
-  const expanded = model.update(fixturePlan())
+  const expanded = model.update(changed)
+  assert.equal(expanded.accepted, true)
+  assert.equal(expanded.changed, true)
   assert.equal(expanded.state.expanded, true)
+  assert.equal(expanded.state.current.content, 'Edit the selected text')
+
+  assert.equal(model.toggle().expanded, false)
+  const collapsed = model.update(fixturePlan())
+  assert.equal(collapsed.state.expanded, false)
 })
 
 test('unchanged and invalid updates are distinct and retain the last valid state', () => {
@@ -231,8 +232,8 @@ test('unchanged and invalid updates are distinct and retain the last valid state
   }
 })
 
-test('an invalid or empty first update does not consume the one-time auto-open', () => {
-  const model = createPlanPanelModel()
+test('an invalid or empty first update does not consume defaultExpanded initialization', () => {
+  const model = createPlanPanelModel({ defaultExpanded: true })
   assert.equal(model.update([item('bad', 'unknown')]).accepted, false)
   const empty = model.update([])
   assert.equal(empty.accepted, true)
@@ -241,24 +242,24 @@ test('an invalid or empty first update does not consume the one-time auto-open',
   assert.equal(model.update(fixturePlan()).state.expanded, true)
 })
 
-test('reset clears the plan and rearms auto-open for a new turn', () => {
+test('reset clears the plan and resets collapsed state for a new turn', () => {
   const model = createPlanPanelModel()
   model.update(fixturePlan())
-  model.toggle()
+  assert.equal(model.toggle().expanded, true)
   const reset = model.reset()
   assert.equal(reset.visible, false)
   assert.equal(reset.expanded, false)
-  assert.equal(model.update(fixturePlan()).state.expanded, true)
+  assert.equal(model.update(fixturePlan()).state.expanded, false)
 })
 
-test('clearing without reset hides the panel without forgetting manual collapse', () => {
+test('clearing without reset hides the panel without forgetting manual expansion', () => {
   const model = createPlanPanelModel()
   model.update(fixturePlan())
   model.toggle()
   assert.equal(model.update([]).state.visible, false)
   const next = model.update(fixturePlan()).state
   assert.equal(next.visible, true)
-  assert.equal(next.expanded, false)
+  assert.equal(next.expanded, true)
 })
 
 test('blocked and pending items never count as done or become the current item', () => {
@@ -313,11 +314,12 @@ test('an empty model renders an empty hidden region', () => {
   assert.equal(root.getAttribute('aria-label'), 'Agent plan')
 })
 
-test('the expanded panel exposes summary, progress, and all four statuses accessibly', () => {
+test('the expanded panel exposes compact summary, progress, and icon statuses accessibly', () => {
   const document = new FakeDocument()
   const root = document.createElement('div')
-  const state = createPlanPanelModel().update(fixturePlan()).state
-  renderPlanPanel(root, state)
+  const model = createPlanPanelModel()
+  model.update(fixturePlan())
+  renderPlanPanel(root, model.toggle())
 
   assert.equal(root.hidden, false)
   const toggle = byClass(root, 'plan-panel-toggle')
@@ -328,10 +330,10 @@ test('the expanded panel exposes summary, progress, and all four statuses access
   assert.equal(toggle.getAttribute('aria-controls'), details.id)
   assert.equal(toggle.title, 'Collapse plan')
   assert.equal(details.hidden, false)
-  assert.match(byClass(root, 'plan-panel-count').textContent, /^1\/4 done$/)
+  assert.match(byClass(root, 'plan-panel-count').textContent, /^1\/4$/)
   assert.match(byClass(root, 'plan-panel-blocked').textContent, /^1 blocked$/)
   assert.equal(byClass(root, 'plan-panel-blocked').hidden, false)
-  assert.match(byClass(root, 'plan-panel-current').textContent, /^Current: Edit the selected text$/)
+  assert.equal(byClass(root, 'plan-panel-current').textContent, 'Edit the selected text')
 
   const progress = byClass(root, 'plan-panel-progress')
   assert.equal(progress.tagName, 'PROGRESS')
@@ -344,9 +346,13 @@ test('the expanded panel exposes summary, progress, and all four statuses access
   assert.deepEqual(rows.map(row => row.dataset.status), [
     'completed', 'in_progress', 'pending', 'blocked',
   ])
-  assert.deepEqual(rows.map(row => byClass(row, 'plan-panel-item-status').textContent), [
+  assert.deepEqual(rows.map(row => byClass(row, 'plan-panel-item-status').getAttribute('aria-label')), [
     'Completed', 'In progress', 'Pending', 'Blocked',
   ])
+  assert.equal(byClass(rows[0], 'plan-status-svg').tagName, 'SVG')
+  assert.equal(byClass(rows[1], 'plan-status-spinner').tagName, 'SPAN')
+  assert.equal(byClass(rows[2], 'plan-status-svg').tagName, 'SVG')
+  assert.equal(byClass(rows[3], 'plan-status-svg').tagName, 'SVG')
   assert.deepEqual(rows.map(row => row.getAttribute('aria-current')), [null, 'step', null, null])
 })
 
@@ -358,26 +364,25 @@ test('a zero blocked count does not render a warning badge', () => {
   assert.equal(byClass(root, 'plan-panel-blocked').hidden, true)
 })
 
-test('the checklist heading reads "Marathon plan" (M1 rename; model unchanged)', () => {
+test('the checklist heading reads "Plan"', () => {
   const document = new FakeDocument()
   const root = document.createElement('div')
   const state = createPlanPanelModel().update(fixturePlan()).state
   renderPlanPanel(root, state)
-  assert.equal(byClass(root, 'plan-panel-heading').textContent, 'Marathon plan')
+  assert.equal(byClass(root, 'plan-panel-heading').textContent, 'Plan')
 })
 
-test('collapsed rendering hides only details and retains the current summary', () => {
+test('default collapsed rendering hides details and retains the active step summary', () => {
   const document = new FakeDocument()
   const root = document.createElement('div')
   const model = createPlanPanelModel()
-  model.update(fixturePlan())
-  renderPlanPanel(root, model.toggle())
+  renderPlanPanel(root, model.update(fixturePlan()).state)
   assert.equal(byClass(root, 'plan-panel-toggle').getAttribute('aria-expanded'), 'false')
   assert.equal(byClass(root, 'plan-panel-toggle').title, 'Expand plan')
   assert.equal(byClass(root, 'plan-panel-details').hidden, true)
   assert.equal(renderedItems(root).length, 4)
-  assert.match(root.textContent, /Current: Edit the selected text/)
-  assert.match(root.textContent, /1\/4 done/)
+  assert.match(root.textContent, /Edit the selected text/)
+  assert.match(root.textContent, /1\/4/)
 })
 
 test('the toggle callback supports a complete model and DOM wiring loop', () => {
@@ -398,13 +403,15 @@ test('the toggle callback supports a complete model and DOM wiring loop', () => 
   }
 
   paint()
-  byClass(root, 'plan-panel-toggle').click()
-  assert.equal(renders, 2)
-  assert.equal(model.getState().expanded, false)
   assert.equal(byClass(root, 'plan-panel-details').hidden, true)
   byClass(root, 'plan-panel-toggle').click()
-  assert.equal(renders, 3)
+  assert.equal(renders, 2)
   assert.equal(model.getState().expanded, true)
+  assert.equal(byClass(root, 'plan-panel-details').hidden, false)
+  byClass(root, 'plan-panel-toggle').click()
+  assert.equal(renders, 3)
+  assert.equal(model.getState().expanded, false)
+  assert.equal(byClass(root, 'plan-panel-details').hidden, true)
 })
 
 test('markup-like plan text is rendered strictly as text', () => {
@@ -431,8 +438,8 @@ test('expanded rows are bounded without truncating full-plan counts or current t
 
   assert.equal(renderedItems(root).length, PLAN_PANEL_LIMITS.items)
   assert.equal(byClass(root, 'plan-panel-overflow').textContent, '7 more plan items not shown')
-  assert.equal(byClass(root, 'plan-panel-count').textContent, `10/${PLAN_PANEL_LIMITS.items + omitted} done`)
-  assert.equal(byClass(root, 'plan-panel-current').textContent, `Current: Item ${PLAN_PANEL_LIMITS.items + 6}`)
+  assert.equal(byClass(root, 'plan-panel-count').textContent, `10/${PLAN_PANEL_LIMITS.items + omitted}`)
+  assert.equal(byClass(root, 'plan-panel-current').textContent, `Item ${PLAN_PANEL_LIMITS.items + 6}`)
   assert.equal(byClass(root, 'plan-panel-progress').max, PLAN_PANEL_LIMITS.items + omitted)
 })
 

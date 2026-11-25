@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createWatchSteerRuntime, formatWatcherAdvisory } from '../lib/watch-steer.js'
+import { MARATHON_WATCH_STEER_LIMITS, Watcher } from '../../../companion/watcher.mjs'
+import { WatchLedger } from '../../../companion/watch-ledger.mjs'
 
 function fakeBridge() {
   const logs = []
@@ -99,4 +101,50 @@ test('createWatchSteerRuntime fails closed on turn mismatch, idle agent, ended t
   assert.equal(bridge.activities.at(-1).reason, 'no-active-turn')
   assert.equal(agent.injected.length, 0)
   assert.equal(agent.steered.length, 0)
+})
+
+test('Marathon sustained deterministic stalls reach agent.inject without a judge', () => {
+  let now = 0
+  const bridge = fakeBridge()
+  const runtime = createWatchSteerRuntime({ bridge })
+  const agent = fakeAgent()
+  const ledger = new WatchLedger({ now: () => now })
+  const watcher = new Watcher({
+    ledger,
+    marathonEnabled: () => true,
+    publish: () => {},
+    now: () => now,
+    wallNow: () => now,
+    onSteer: frame => runtime.handleSteer(frame),
+    autoSteerEnabled: () => true,
+  })
+  runtime.setTurnContext({ turnId: 'turn-1', prompt: 'stall' })
+  runtime.claim(agent, 1)
+  ledger.startTurn({ turnId: 'turn-1', prompt: 'stall', marathon: true })
+  watcher.turnStarted({ marathon: true })
+  const loop = () => {
+    for (let i = 0; i < 3; i += 1) {
+      ledger.noteFrame({ type: 'chat.tool_call', callId: 'same', name: 'browser_click', args: { label: 'Next' } })
+      ledger.noteFrame({ type: 'chat.tool_result', callId: 'same', ok: true, text: 'clicked' })
+    }
+  }
+
+  loop()
+  watcher.tick()
+  now = MARATHON_WATCH_STEER_LIMITS.sustainedMs - 1000
+  watcher.tick()
+  assert.equal(agent.injected.length, 0)
+  now = MARATHON_WATCH_STEER_LIMITS.sustainedMs
+  watcher.tick()
+  assert.equal(agent.injected.length, 1, 'first sustained-stall advisory reaches agent.inject')
+  assert.match(agent.injected[0].content[0].text, /<watcher_advisory kind="stuck">/u)
+
+  now += MARATHON_WATCH_STEER_LIMITS.cooldownMs
+  watcher.tick()
+  assert.equal(agent.injected.length, 2, 'persistent stall delivers a repeated advisory')
+  assert.equal(agent.steered.length, 0, 'never wakes the agent through agent.steer')
+
+  now = 180_000
+  watcher.tick()
+  assert.equal(agent.injected.length, 2, 'a hard silent stall blocks further injection')
 })
