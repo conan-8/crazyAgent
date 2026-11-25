@@ -1649,3 +1649,58 @@ test('Diary turn-start injection, mid-turn sync, post-run suggestion accept/dism
   await globalTurn.done
   bridge.requestUi = prevUiRequest
 })
+
+test('session-pinned rules inject <session_rules>, handle /pin & /unpin locally without calling DSH, and reset on newChat/resumeChat', async () => {
+  const { controller, runner, bridge, frames, observed } = setup()
+  const uiFrames = []
+  bridge.sendToUi = frame => uiFrames.push(frame)
+
+  // Local /pin adds a rule without invoking DSH runner and pushes session_rules.state only to UI.
+  const pinRes = controller.submit({ text: '/pin do not click submit', origin: 'ui' })
+  assert.equal(pinRes.ok, true)
+  await pinRes.done
+  assert.equal(runner.runs.length, 0, '/pin must not invoke DSH runner')
+  assert.deepEqual(controller.sessionRulesState().map(r => r.text), ['do not click submit'])
+  assert.equal(frames.some(f => f.type === 'session_rules.state'), false, 'session_rules.state must never be broadcast to RemoteHub')
+  assert.deepEqual(uiFrames.at(-1), {
+    v: 1,
+    type: 'session_rules.state',
+    rules: controller.sessionRulesState(),
+  })
+  assert.match(frames.findLast(f => f.type === 'chat.done').text, /Pinned for this chat/)
+  assert.equal(observed.filter(e => e[0] === 'end').length, 1)
+
+  // Control helper add + remote /pin list work cleanly.
+  const added2 = controller.addSessionRule('only prompt kimi')
+  assert.equal(added2.ok, true)
+  const listRes = controller.submit({ text: '/pin', origin: 'remote', clientMessageId: 'rm-pin-list' })
+  assert.equal(listRes.ok, true)
+  await listRes.done
+  assert.equal(runner.runs.length, 0)
+  assert.equal(frames.some(f => f.type === 'chat.user' && f.text === '/pin'), true)
+  assert.match(frames.findLast(f => f.type === 'chat.done').text, /1\. do not click submit\n2\. only prompt kimi/)
+
+  // An ordinary turn carries <session_rules> immediately before the prompt.
+  const turn = controller.submit({ text: 'go', origin: 'ui' })
+  await runner.started()
+  const injectedPrompt = runner.runs.at(-1)[0].text
+  assert.match(injectedPrompt, /<session_rules>[\s\S]*1\. do not click submit\n2\. only prompt kimi[\s\S]*<\/session_rules>\n\ngo$/)
+  runner.current.resolve('DONE')
+  await turn.done
+
+  // /unpin 1 removes only rule 1; newChat clears remaining rules and emits empty session_rules.state to UI.
+  const unpinOne = controller.submit({ text: '/unpin 1', origin: 'ui' })
+  await unpinOne.done
+  assert.deepEqual(controller.sessionRulesState().map(r => r.text), ['only prompt kimi'])
+
+  await controller.newChat()
+  assert.deepEqual(controller.sessionRulesState(), [])
+  assert.deepEqual(uiFrames.at(-1), { v: 1, type: 'session_rules.state', rules: [] })
+
+  // Switching to a different saved session via resumeChat resets session rules too (but no-op resume does not).
+  controller.addSessionRule('stay on target')
+  await controller.resumeChat(runner.sessionId)
+  assert.deepEqual(controller.sessionRulesState().map(r => r.text), ['stay on target'])
+  await controller.resumeChat('session-other')
+  assert.deepEqual(controller.sessionRulesState(), [])
+})

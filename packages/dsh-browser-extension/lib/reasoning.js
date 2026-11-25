@@ -1,46 +1,33 @@
 /**
  * Reasoning-effort policy for browser turns.
  *
- * DSH fixes one effort per call. Auto requests `low` from the first model step
- * for navigation, action, and reactive game prompts, and `medium` for inspection
- * or synthesis. Explicit off/low/medium/high policies remain authoritative. The
- * resolved effort is held for every step of the turn (no request-header churn).
+ * DSH fixes one effort per call. Auto requests `minimal` from the first model
+ * step for trivial, navigation, action, and reactive game turns (escalating
+ * to `low` after 3 consecutive no-progress tool results), `low` for inspection,
+ * and `medium` for synthesis. Explicit off/minimal/low/medium/high/xhigh/max
+ * policies remain authoritative. The resolved effort is held for every step of
+ * the turn unless escalation fires (no spurious request-header churn).
  *
- * Prompt classification remains local, deterministic, and free. Reactive game
- * bursts are classified as `rapid`, short imperative work prompts as `act`, and
- * navigation-only prompts as `navigate`.
- *
- * What the run logs said (65 `reasoning.policy` events under
- * .dsh-home/browser-agent/logs/*\/events.jsonl): the classifier emitted
- * inspect 46, synthesize 8, rapid 6, navigate 3, act 2, while reasoning was
- * ~35% of output tokens and one turn spent 34.8s streaming reasoning before
- * its first action. Most work turns were misread for one of two reasons, both
- * fixed here:
- *
- * - A single observational verb (check/look/see/find/read) cancelled `act`
- *   wherever it appeared, so "add a few paragraphs to the doc and check it"
- *   came out inspect. A leading imperative now dominates an observational verb
- *   used as a side remark; only verbs that ask for information back (tell me /
- *   what / which / describe / ...) keep a turn classified as `inspect`.
- * - `write|compose|draft` were tested as synthesis before anything else, so
- *   "write a title and subtite too" came out synthesize. Authoring verbs are
- *   now `act` for short page edits and `synthesize` only for long-form content
- *   ("... about ...", "write a paragraph", "draft an email to ...").
- *
- * Reading turns such as "go to my emails and check what there is to respond
- * to" still classify `inspect`, preserving their intent in the policy logs.
+ * Prompt classification remains local, deterministic, and free.
  */
 
-const VIEW_BLOCK = /<current_view>[\s\S]*?<\/current_view>/giu
+const VIEW_BLOCK = /<current_view\b[^>]*\/>|<(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)(?:\s[^>]*)?>[\s\S]*?<\/(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)>/giu
+const USER_CONFIRM_TAG = /<user_confirmation\b[^>]*\/?>/giu
 
 /** @param {unknown} text */
 export function stripViewHeader(text) {
   return String(text ?? '').replace(VIEW_BLOCK, ' ').replace(/\s+/gu, ' ').trim()
 }
 
+// Pure greetings/acknowledgments and wait/timer nudges need only minimal effort.
+const TRIVIAL_GREETING = /^(?:hi|hey|hello|yo|sup|thanks|thank you|thx|ty|ok|okay|k|kk|cool|nice|great|awesome|good job|well done|got it|done|its done|it's done|all done|ready|never ?mind|nvm|yes|yeah|yep|yup|no|nope|nah|sure|sounds good|perfect|alright|aight)(?:\s+(?:there|bot|agent|bro|man|dude))?[!.]*$/iu
+const TRIVIAL_WAIT = /^(?:(?:please|ok|okay|now|just)\s+)*(?:wait(?:\s+\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?))?|\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?)?\s*more|how (?:about|bout)\s+\d+(?:\s+\w+){0,2})[!.]*$/iu
+
 // Prompt shapes that need reading or synthesis no matter which action verb
 // appears: comparing, summarizing, deciding, enumerating everything.
-const SYNTHESIZE = /\b(summar\w*|compare|contrast|analy[sz]\w*|evaluate|explain|why|how come|recommend|prioriti[sz]\w*|extract|list all|all about|detailed|in detail|step by step|outline|review|critique|assess|research|plan|organi[sz]e)\b/iu
+// "research itself / themselves / on its own" delegates research to another AI,
+// so it does not force synthesis effort on the browser agent.
+const SYNTHESIZE = /\b(summar\w*|compare|contrast|analy[sz]\w*|evaluate|explain|why|how come|recommend|prioriti[sz]\w*|extract|list all|all about|detailed|in detail|step by step|outline|review|critique|assess|research(?!\s+(?:itself|themselves|on its own))|plan|organi[sz]e)\b/iu
 // Authoring verbs. A short one ("write a title", "type the heading") is a page
 // edit; the long-form markers below turn it into a content request.
 const AUTHOR = /\b(write|rewrite|compose|draft|type|transcribe)\b/iu
@@ -64,15 +51,15 @@ const REPORT = /\b(tell me|what(?:'s|s| is| are| was| were| else)?|which|where|w
 // though "check the box" would be manipulation.
 const OBSERVE = /\b(check|look|looks|looking|see|sees|saw|find|finds|read|reading|search|locate|verify|inspect|make sure|whether|browse|scan|skim|glance)\b/iu
 const OBSERVE_LEAD = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:check|look|see|find|read|search|verify|inspect|scan|browse)\b/iu
-const ACT = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:add|align|apply|attach|bold|center|centre|change|click|close|compose|decrease|delete|download|drag|draft|edit|export|fill|fix|format|highlight|increase|insert|italicize|make|modify|move|open|put|redo|remove|rename|reply|replace|resize|resolve|scroll|select|send|set|submit|toggle|transcribe|type|underline|undo|update|upload|write)\b/iu
+const ACT = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:add|align|apply|attach|beat|bold|cancel|center|centre|change|clear|click|close|complete|compose|confirm|copy|decrease|delete|dismiss|do(?!\s+(?:you|i|we|they|he|she|there|not|n't)\b)|download|drag|draft|edit|enter|export|fill|finish|fix|format|give(?!\s+me\b)|highlight|increase|insert|italicize|log ?in|log ?out|make|modify|move|navigate|open|pass|paste|pause|pick|press|prompt|put|redo|refresh|reload|remember|remmeber|remove|rename|reply|replace|resize|resolve|restart|resume|retry|run|save|scroll|scrub|select|send|set|sign ?in|sign ?out|skip|solve|start|stop|submit|toggle|transcribe|try|type|underline|undo|update|upload|use|wait|write)\b/iu
 // Short corrections on the previous step ("smaller", "try again", "the other
 // one") carry no verb but are still pure browser work. Only short prompts
 // qualify so a long request that happens to say "again" stays inspectable.
-const FOLLOW_UP = /\b(smaller|bigger|larger|wider|narrower|taller|shorter|again|retry|not (?:that|this) (?:one|tab|button)|the other (?:one|tab|button)|other one|scroll(?:ed)? (?:up|down)|go back|go forward|undo(?: that)?|redo(?: that)?|wrong (?:one|tab|button)|next (?:one|tab|button)|previous (?:one|tab|button)|keep going|continue)\b/iu
-const FOLLOW_UP_MAX_WORDS = 6
+const FOLLOW_UP = /\b(smaller|bigger|larger|wider|narrower|taller|shorter|faster|slower|again|retry|not (?:that|this) (?:one|tab|button)|the other (?:one|tab|button)|other one|scroll(?:ed)? (?:up|down)|go back|go forward|undo(?: that)?|redo(?: that)?|wrong (?:one|tab|button|model|page|field|account|site)|next (?:one|tab|button)|previous (?:one|tab|button)|keep going|continue|start over|skip(?:ped)?(?: it| that| this)?|stop (?:overthinking|overtinking|thinking|submitting|clicking|saving)|do(?:n't|nt| not) (?:even )?(?:submit|save|think|click|edit|change)|get started|keep it simple|in recently (?:opened|closed)|just a promp?t|just a propmt|thats all|that's all)\b/iu
+const FOLLOW_UP_MAX_WORDS = 8
 // "one last try", "you can do it, please try": retry nudges on a turn that is
 // already doing browser work. Longer than a correction, but still not a request
-// for prose; Auto nevertheless requests low reasoning from the first step.
+// for prose.
 const RETRY = /\b(try again|try it again|one more (?:try|time|go|round)|one last (?:try|time|attempt)|another (?:try|go|attempt)|last try|give it another|do it again|please try|just try|try harder|keep trying|do your best)\b/iu
 const RETRY_MAX_WORDS = 12
 // Page-work verbs that can appear anywhere in a short prompt, not just first:
@@ -80,22 +67,31 @@ const RETRY_MAX_WORDS = 12
 // formatting. some is small some is bold" opens with the noun, and both are
 // pure formatting work. Observation verbs are deliberately absent so a short
 // lookup ("find the super matt email") is not mistaken for an edit.
-const WORK = /\b(format|reformat|unify|restyle|tidy|clean(?: ?up)?|spacing?|remove|delete|strip|prune|trim|add|insert|append|replace|rename|restructure|reorgani[sz]e|reorder|merge|split|convert|fix|correct|adjust|resize|indent|align|center|centre|bold|italicize|underline|bullet|heading|title|font|serif|sans|paste|apply|cramped|cluttered|messy|ugly|nicer|prettier)\b/iu
+const WORK = /\b(format|reformat|unify|restyle|tidy|clean(?: ?up)?|spacing?|remove|delete|strip|prune|trim|add|insert|append|replace|rename|restructure|reorgani[sz]e|reorder|merge|split|convert|fix|correct|adjust|resize|indent|align|center|centre|bold|italicize|underline|bullet|heading|title|font|serif|sans|paste|apply|cramped|cluttered|messy|ugly|nicer|prettier|submit|save|log ?in|sign ?in|scrub|skip|prompt|propmt|dashes|em[- ]?dashes|m[- ]?dashes|remember|remmeber)\b/iu
 // "do it", "do it and do it fast": a continuation of the previous turn's work
 // with no object of its own, so it is action work, not inspection.
-const CONTINUATION = /\b(do it|just do it|do that|do this|go ahead|finish it|wrap it up|proceed|carry on|keep going|same for|all of them|the rest)\b/iu
+const CONTINUATION = /\b(do it|just do it|do that|do this|go ahead|finish it|wrap it up|proceed|carry on|keep going|same for|all of them|the rest|get started|start over)\b/iu
 // Prompts this short that name page work anywhere are action turns.
 const SHORT_WORK_MAX_WORDS = 14
 
-/** @typedef {'navigate'|'inspect'|'synthesize'|'rapid'|'act'} TurnClass */
+/** @typedef {'trivial'|'navigate'|'inspect'|'synthesize'|'rapid'|'act'} TurnClass */
 
 /**
  * @param {string} text user prompt without the view header
  * @returns {TurnClass}
  */
 export function classifyPrompt(text) {
-  const clean = stripViewHeader(text)
+  let clean = stripViewHeader(text)
   if (clean.length === 0) return 'inspect'
+  if (USER_CONFIRM_TAG.test(clean)) {
+    const rem = clean.replace(USER_CONFIRM_TAG, ' ').replace(/\s+/gu, ' ').trim()
+    if (rem.length === 0) return 'act'
+    const remWords = rem.split(/\s+/u).filter(Boolean).length
+    const remQuestions = (rem.match(/\?/gu) ?? []).length
+    if (remWords <= SHORT_WORK_MAX_WORDS && remQuestions === 0 && !REPORT.test(rem) && !SYNTHESIZE.test(rem)) return 'act'
+    clean = rem
+  }
+  if (TRIVIAL_GREETING.test(clean) || TRIVIAL_WAIT.test(clean)) return 'trivial'
   const words = clean.split(/\s+/u).filter(Boolean).length
   const questions = (clean.match(/\?/gu) ?? []).length
   const reports = REPORT.test(clean)
@@ -110,17 +106,16 @@ export function classifyPrompt(text) {
   if (!reports && (GAME.test(clean) || (GAME_TARGET.test(clean) && GAME_ACTION.test(clean)))) return 'rapid'
   // 4. A short prompt that names page work anywhere is an action turn, even
   //    when the verb is not first ("its a bit cramped, format it nicely",
-  //    "unify the formatting", "do it and do it fast"). Measured on the
-  //    2026-10-23 run: those turns ran at `low` and spent 286-467 output
-  //    tokens per call, against 101-176 on browser-work turns under the former
-  //    off policy.
+  //    "unify the formatting", "do it and do it fast").
   if (!reports && !OBSERVE_LEAD.test(clean) && questions === 0 && words <= SHORT_WORK_MAX_WORDS
+    && !(observes && NAVIGATE_VERB.test(clean))
     && (WORK.test(clean) || CONTINUATION.test(clean))) return 'act'
   // 5. A leading imperative dominates an observational verb ("add a few
   //    paragraphs and check it"), but not a prompt that asks for a report back,
   //    opens with an observation, or only uses the leading verb to reach the
   //    content ("open the dashboard and check the numbers").
-  if (!reports && !OBSERVE_LEAD.test(clean) && ACT.test(clean) && !(observes && NAVIGATE_VERB.test(clean))) return 'act'
+  if (!reports && !OBSERVE_LEAD.test(clean) && !(questions > 0 && /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*do\b/iu.test(clean))
+    && ACT.test(clean) && !(observes && NAVIGATE_VERB.test(clean))) return 'act'
   // 6. Short retry and continuation nudges are browser work, not prose.
   if (!reports && questions === 0 && words <= RETRY_MAX_WORDS && RETRY.test(clean)) return 'act'
   if (!reports && questions === 0 && words <= FOLLOW_UP_MAX_WORDS && FOLLOW_UP.test(clean)) return 'act'
@@ -130,13 +125,15 @@ export function classifyPrompt(text) {
 }
 
 /**
- * Effort for one turn under the `auto` policy. Direct browser work starts low;
- * reading and synthesis keep medium reasoning from the first model step.
+ * Effort for one turn under the `auto` policy. Direct/trivial browser work
+ * starts `minimal`, inspection starts `low`, and synthesis keeps `medium`.
  * @param {TurnClass} classification
- * @returns {'low'|'medium'}
+ * @returns {'minimal'|'low'|'medium'}
  */
 export function autoEffort(classification) {
-  return classification === 'navigate' || classification === 'act' || classification === 'rapid' ? 'low' : 'medium'
+  if (classification === 'synthesize') return 'medium'
+  if (classification === 'inspect') return 'low'
+  return 'minimal'
 }
 
 const EXPLICIT_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -154,14 +151,14 @@ export function effortFor(policy, classification) {
 }
 
 /**
- * Turn an `off` effort into `low` for failure-based escalation. After several
- * consecutive tool results without visible progress, a little reasoning is
- * cheaper than more blind retries. Other efforts are returned unchanged.
- * @param {'off'|'low'|'medium'|'high'} effort
- * @returns {'off'|'low'|'medium'|'high'}
+ * Turn an `off` or `minimal` effort into `low` for failure-based escalation.
+ * After consecutive tool results without visible progress, a little reasoning
+ * is cheaper than more blind retries. Other efforts are returned unchanged.
+ * @param {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'} effort
+ * @returns {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'}
  */
 export function escalateEffort(effort) {
-  return effort === 'off' ? 'low' : effort
+  return effort === 'off' || effort === 'minimal' ? 'low' : effort
 }
 
 /**

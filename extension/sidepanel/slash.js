@@ -17,6 +17,7 @@ export const SLASH_COMMANDS = Object.freeze([
   Object.freeze({ id: 'new', usage: '/new', description: 'Start a new chat' }),
   Object.freeze({ id: 'model', usage: '/model', description: 'Choose the model for your next turn' }),
   Object.freeze({ id: 'marathon', usage: '/marathon', description: 'Plan every turn with a live checklist' }),
+  Object.freeze({ id: 'pin', usage: '/pin', description: 'Pin a rule for this chat (e.g. /pin do not submit)' }),
 ])
 
 /**

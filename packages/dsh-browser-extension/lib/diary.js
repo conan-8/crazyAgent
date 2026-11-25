@@ -21,7 +21,7 @@ export const DIARY_SITE_INJECT_MAX_CHARS = 1_500
 
 const CONTROL_CHARS_WITHOUT_NEWLINE_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu
 const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f]/u
-const PROMPT_XML_TAGS = /<\/?\s*(?:user_diary(?:_site)?|user_confirmation|confirm_mode|marathon_mode|docs_mode|current_view|current_time|watcher_advisory|system)\b[^>]*>/giu
+const PROMPT_XML_TAGS = /<\/?\s*(?:user_diary(?:_site)?|user_confirmation|confirm_mode|marathon_mode|docs_mode|current_view|current_time|watcher_advisory|session_rules|system)\b[^>]*>/giu
 const DISALLOWED_SCHEMES = /^(?:chrome|edge|file|javascript|data|about|chrome-extension|moz-extension|vbscript):/iu
 const IPV4_LITERAL = /^\d{1,3}(?:\.\d{1,3}){3}$/u
 

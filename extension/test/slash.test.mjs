@@ -48,18 +48,19 @@ test('ordinary prose and token-like text never open the menu', () => {
 /* ---------------------------------------------------------------- */
 
 test('commands filter by name prefix in display order', () => {
-  assert.deepEqual(matchSlashCommands('').map(command => command.id), ['new', 'model', 'marathon'])
+  assert.deepEqual(matchSlashCommands('').map(command => command.id), ['new', 'model', 'marathon', 'pin'])
   assert.deepEqual(matchSlashCommands('n').map(command => command.id), ['new'])
   assert.deepEqual(matchSlashCommands('M').map(command => command.id), ['model', 'marathon'])
   assert.deepEqual(matchSlashCommands('mo').map(command => command.id), ['model'])
   assert.deepEqual(matchSlashCommands('ma').map(command => command.id), ['marathon'])
   assert.deepEqual(matchSlashCommands('MARATHON').map(command => command.id), ['marathon'])
-  // The legacy /plan alias is unlisted: no prefix filter ever shows it.
-  assert.deepEqual(matchSlashCommands('p'), [])
+  // `/pin` matches `p`/`pi`, while the legacy /plan alias stays unlisted (`pl`/`plan`).
+  assert.deepEqual(matchSlashCommands('p').map(command => command.id), ['pin'])
+  assert.deepEqual(matchSlashCommands('pi').map(command => command.id), ['pin'])
   assert.deepEqual(matchSlashCommands('pl'), [])
   assert.deepEqual(matchSlashCommands('plan'), [])
   assert.deepEqual(matchSlashCommands('x'), [])
-  assert.deepEqual(matchSlashCommands().map(command => command.id), ['new', 'model', 'marathon'])
+  assert.deepEqual(matchSlashCommands().map(command => command.id), ['new', 'model', 'marathon', 'pin'])
 })
 
 test('command definitions are unique, display-ready slash tokens', () => {
@@ -86,7 +87,9 @@ test('only an exact slash token resolves to a command on send', () => {
   assert.equal(resolveSlashCommand('/model')?.id, 'model')
   assert.equal(resolveSlashCommand('/marathon')?.id, 'marathon')
   assert.equal(resolveSlashCommand('/MARATHON')?.id, 'marathon')
-  for (const value of ['', '/', '/n', '/new ', ' /new', '/new chat', '/model\n', 'new', '/models', '/marathon ', ' /marathon', '/marathon task', '/marathon\n', 'marathon', '/marathons']) {
+  assert.equal(resolveSlashCommand('/pin')?.id, 'pin')
+  assert.equal(resolveSlashCommand('/PIN')?.id, 'pin')
+  for (const value of ['', '/', '/n', '/new ', ' /new', '/new chat', '/model\n', 'new', '/models', '/marathon ', ' /marathon', '/marathon task', '/marathon\n', 'marathon', '/marathons', '/pin ', ' /pin', '/pin do not submit', '/pin\n', 'pin']) {
     assert.equal(resolveSlashCommand(value), null, JSON.stringify(value))
   }
   assert.equal(resolveSlashCommand(undefined), null)

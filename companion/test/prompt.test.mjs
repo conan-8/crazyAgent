@@ -341,3 +341,16 @@ test('buildPromptBlocks appends options.diaryBlock before the user request when 
   assert.ok(diaryIdx >= 0, 'diaryBlock should be included')
   assert.ok(promptIdx > diaryIdx, 'diaryBlock should appear before the user request')
 })
+
+test('buildPromptBlocks appends options.sessionRulesBlock after diaryBlock and immediately before the user request', () => {
+  const now = new Date('2026-11-16T12:00:00.000Z')
+  const diaryBlock = '<user_diary>\n- Primary email: alice@example.com\n</user_diary>'
+  const sessionRulesBlock = '<session_rules>\nPinned constraints for this chat:\n1. do not submit\n</session_rules>'
+  const text = buildPromptBlocks(view(), 'continue', now, [], { diaryBlock, sessionRulesBlock })[0].text
+  const diaryIdx = text.indexOf('<user_diary>')
+  const rulesIdx = text.indexOf('<session_rules>')
+  const promptIdx = text.lastIndexOf('\n\ncontinue')
+  assert.ok(diaryIdx >= 0)
+  assert.ok(rulesIdx > diaryIdx, 'sessionRulesBlock follows diaryBlock')
+  assert.ok(promptIdx > rulesIdx, 'user request immediately follows sessionRulesBlock')
+})

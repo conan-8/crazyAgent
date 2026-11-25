@@ -18,6 +18,7 @@ import { Watcher } from './watcher.mjs'
 import { formatDiaryPromptBlock, hostnameFromUrl, matchDiaryForTurn } from './diary.mjs'
 import { DiaryTurnCollector } from './diary-suggester.mjs'
 import { buildPromptBlocks, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from './prompt.mjs'
+import { SESSION_RULES_MAX, SessionRules, formatSessionRulesBlock, parsePinCommand } from './session-rules.mjs'
 import { PROTOCOL_VERSION, errorMessage, isRecord } from './protocol.mjs'
 
 export const BUSY_MESSAGE = 'A turn is already running. Wait for it to finish.'
@@ -119,6 +120,7 @@ export class SessionController {
       onSteer: typeof options.watch?.onSteer === 'function'
         ? options.watch.onSteer
         : (payload => typeof this.bridge?.sendWatchSteer === 'function' && this.bridge.sendWatchSteer(payload) === true),
+      onStatus: status => this.bridge?.sendToUi?.({ v: PROTOCOL_VERSION, type: 'watch.status', status }),
       log: (type, data, severity) => this.logStore.record('companion', type, data, { severity: severity ?? 'info', turnId: this.turnId }),
     })
     this.watchEnabled = options.watch?.enabled !== false
@@ -172,6 +174,8 @@ export class SessionController {
      * @type {undefined | {turnId: string, prompt: string, images: any[], input: Record<string, any>, resolve: () => void}}
      */
     this.pendingSteer = undefined
+    /** @type {SessionRules} */
+    this.sessionRules = new SessionRules()
     /**
      * The one companion-made capture in flight, if any. A turn that starts
      * meanwhile waits for it, so the capture never overlaps agent browser work.
@@ -394,6 +398,11 @@ export class SessionController {
     return this.watcher.watchProjection()
   }
 
+  /** UI-only live watcher timing status for chat.hello. */
+  watchStatusState() {
+    return this.watcher.watchStatus()
+  }
+
   /**
    * M3: finish the watch for a terminal frame. Emits any ended-incomplete
    * notice (via chat.watch) and returns the additive per-turn summary. Never
@@ -539,6 +548,190 @@ export class SessionController {
     this.bridge.sendToUi?.({ v: PROTOCOL_VERSION, type: 'diary.suggestions', turnId: null, suggestions: [] })
   }
 
+  /** @returns {Array<{id: string, text: string}>} */
+  sessionRulesState() {
+    return this.sessionRules.snapshot()
+  }
+
+  #publishSessionRules() {
+    this.bridge.sendToUi?.({
+      v: PROTOCOL_VERSION,
+      type: 'session_rules.state',
+      rules: this.sessionRules.snapshot(),
+    })
+  }
+
+  /**
+   * @param {unknown} raw
+   * @param {'control' | 'command'} [source]
+   */
+  addSessionRule(raw, source = 'control') {
+    const result = this.sessionRules.add(raw)
+    if (!result.ok) return result
+    this.logStore.record('companion', 'session.rules.updated', {
+      action: 'add',
+      source,
+      added: result.added,
+      count: result.rules.length,
+      rule: result.rule.text,
+    }, { severity: 'info' })
+    this.#publishSessionRules()
+    return result
+  }
+
+  /**
+   * @param {unknown} target
+   * @param {'control' | 'command'} [source]
+   */
+  removeSessionRule(target, source = 'control') {
+    const result = this.sessionRules.remove(target)
+    if (!result.ok) return result
+    this.logStore.record('companion', 'session.rules.updated', {
+      action: 'remove',
+      source,
+      count: result.rules.length,
+      rule: result.removed.text,
+    }, { severity: 'info' })
+    this.#publishSessionRules()
+    return result
+  }
+
+  /** @param {'control' | 'command'} [source] */
+  clearSessionRules(source = 'control') {
+    const result = this.sessionRules.clear()
+    this.logStore.record('companion', 'session.rules.updated', {
+      action: 'clear',
+      source,
+      cleared: result.cleared,
+      count: 0,
+    }, { severity: 'info' })
+    this.#publishSessionRules()
+    return result
+  }
+
+  /** @param {'new_chat' | 'resume_chat'} reason */
+  #resetSessionRules(reason) {
+    const { changed } = this.sessionRules.reset()
+    if (!changed) return
+    this.logStore.record('companion', 'session.rules.updated', {
+      action: 'reset',
+      reason,
+      count: 0,
+    }, { severity: 'info' })
+    this.#publishSessionRules()
+  }
+
+  /**
+   * Handle `/pin` and `/unpin` commands locally in the companion with zero LLM
+   * or browser calls.
+   * @param {{action: 'list'} | {action: 'add', text: string} | {action: 'clear'} | {action: 'remove', index: number}} pinCommand
+   * @param {{prompt: string, runner: any, input: Record<string, any>}} context
+   */
+  #runLocalPinCommand(pinCommand, { prompt, runner, input }) {
+    const turnId = newTurnId()
+    const origin = input.origin ?? 'ui'
+    const sessionId = runner.sessionId ?? null
+    const planMode = this.marathon.state.enabled
+
+    this.#notify('turnStarted', {
+      turnId,
+      origin,
+      clientMessageId: input.clientMessageId ?? null,
+      text: prompt,
+      imageCount: 0,
+      planMode,
+      marathon: planMode,
+      sessionId,
+    })
+    if (typeof sessionId === 'string') {
+      this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId })
+    }
+    if (origin !== 'ui') {
+      this.publish({ v: PROTOCOL_VERSION, type: 'chat.user', turnId, origin, text: prompt, imageCount: 0, ...(planMode ? { marathon: true } : {}) })
+    }
+
+    let replyText = ''
+    let ok = true
+    if (pinCommand.action === 'add') {
+      const res = this.addSessionRule(pinCommand.text, 'command')
+      ok = res.ok
+      if (!res.ok) {
+        replyText = res.error
+      } else if (res.duplicate) {
+        replyText = `Already pinned for this chat (${res.rules.length}/${SESSION_RULES_MAX}): ${res.rule.text}`
+      } else {
+        replyText = `Pinned for this chat (${res.rules.length}/${SESSION_RULES_MAX}): ${res.rule.text}`
+      }
+    } else if (pinCommand.action === 'remove') {
+      const res = this.removeSessionRule(pinCommand.index, 'command')
+      ok = res.ok
+      if (!res.ok) {
+        replyText = res.error
+      } else {
+        replyText = res.rules.length === 0
+          ? `Unpinned: ${res.removed.text} (no pinned rules left).`
+          : `Unpinned: ${res.removed.text} (${res.rules.length} remaining).`
+      }
+    } else if (pinCommand.action === 'clear') {
+      const res = this.clearSessionRules('command')
+      replyText = res.cleared === 0
+        ? 'No pinned rules to clear.'
+        : `Cleared ${res.cleared} pinned rule${res.cleared === 1 ? '' : 's'} for this chat.`
+    } else {
+      const rules = this.sessionRules.snapshot()
+      replyText = rules.length === 0
+        ? 'No pinned rules for this chat. Send /pin <rule> to add one.'
+        : `Pinned rules for this chat:\n${rules.map((r, idx) => `${idx + 1}. ${r.text}`).join('\n')}`
+    }
+
+    this.logStore.record('companion', 'session.rules.command', {
+      action: pinCommand.action,
+      ok,
+      count: this.sessionRules.snapshot().length,
+    }, { turnId, severity: 'info' })
+
+    const timings = {
+      totalMs: 0,
+      autoCaptureMs: 0,
+      firstEventMs: 0,
+      toolCalls: 0,
+      failedCalls: 0,
+      promptTextBytes: 0,
+      imageBytes: 0,
+    }
+    const usage = emptyUsageTotals()
+    this.publish({
+      v: PROTOCOL_VERSION,
+      type: 'chat.assistant',
+      text: replyText,
+    })
+    this.publish({
+      v: PROTOCOL_VERSION,
+      type: 'chat.done',
+      sessionId,
+      text: replyText,
+      timings,
+      usage,
+      label: null,
+      model: this.getModelId(),
+      provider: this.provider,
+      planMode: false,
+      marathon: false,
+    })
+    this.sendStatus('idle')
+    this.#notify('turnEnded', {
+      turnId,
+      outcome: 'done',
+      sessionId,
+      label: null,
+      usage,
+      timings,
+      marathon: false,
+      planOutcome: null,
+    })
+    return { ok: true, turnId, done: Promise.resolve(), localCommand: true }
+  }
+
   async #runDiarySuggestion(turnId, sessionId, turnDigest) {
     this.#abortDiarySuggestion()
     const abortController = new AbortController()
@@ -643,6 +836,12 @@ export class SessionController {
         requestedTurnId: pending.turnId,
       }, { severity: 'info' })
       this.pendingConfirmation = undefined
+    }
+    if (confirm === undefined && images.length === 0) {
+      const pinCommand = parsePinCommand(prompt)
+      if (pinCommand !== null) {
+        return this.#runLocalPinCommand(pinCommand, { prompt, runner, input })
+      }
     }
     return { ok: true, ...this.#begin({ turnId: newTurnId(), prompt, displayText, images, input, runner, confirmApproved: confirm === 'approve' }) }
   }
@@ -835,6 +1034,7 @@ export class SessionController {
       this.diaryCollector.resetSession()
       // A new chat never inherits the previous chat's marathon switch.
       this.#resetMarathon()
+      this.#resetSessionRules('new_chat')
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId })
       this.sendStatus('idle')
       return { ok: true, sessionId }
@@ -883,6 +1083,7 @@ export class SessionController {
       // Continuing a different saved chat resets the switch (the `already`
       // path above never reaches here: the session did not change).
       this.#resetMarathon()
+      this.#resetSessionRules('resume_chat')
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId: resumed, resumed: true })
       this.sendStatus('idle')
       return { ok: true, sessionId: resumed }
@@ -1000,7 +1201,15 @@ export class SessionController {
         prompt: shownText,
         startUrl: view?.tab?.url ?? null,
       })
-      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, confirmMode, docsMode, diaryBlock, marathon: { seed: planSeed } })
+      const sessionRulesSnapshot = this.sessionRules.snapshot()
+      const sessionRulesBlock = formatSessionRulesBlock(sessionRulesSnapshot)
+      if (sessionRulesBlock.length > 0) {
+        logStore.record('companion', 'session.rules.injected', {
+          count: sessionRulesSnapshot.length,
+          chars: sessionRulesBlock.length,
+        }, { turnId, severity: 'info' })
+      }
+      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, confirmMode, docsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
       const stats = promptStats(blocks)
       promptTextBytes = stats.textBytes
       imageBytes = stats.imageBytes
@@ -1046,7 +1255,7 @@ export class SessionController {
         const currentSeed = this.#currentPlanSeed()
         bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed: currentSeed, userPrompt: prompt, ...(diaryContext ? { diaryContext } : {}) })
         const notice = rerunCode === 'MALFORMED_RESPONSE' ? MALFORMED_RETRY_NOTICE : REQUEST_RETRY_NOTICE
-        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, confirmMode, docsMode, marathon: { seed: currentSeed } }))
+        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, confirmMode, docsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
       }
       // A run that still ended in a runtime error is a failed turn, never an
       // empty successful one.

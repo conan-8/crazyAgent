@@ -2,8 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { autoEffort, classifyPrompt, effortFor, escalateEffort, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
 
-test('strips the current-view header before classifying', () => {
-  const text = '<current_view>\ntab 1 "x" https://x\nscroll document y=0/0\n</current_view>\n\nscroll down'
+test('strips wrapped context headers before classifying', () => {
+  const text = [
+    '<current_view>\ntab 1 "x" https://x\nscroll document y=0/0\n</current_view>',
+    '<current_time>\nlocal Sun Nov 22\n</current_time>',
+    '<session_rules>\n1. do not submit\n</session_rules>',
+    'scroll down',
+  ].join('\n\n')
   assert.equal(stripViewHeader(text), 'scroll down')
 })
 
@@ -42,7 +47,7 @@ test('classifies short imperative work prompts as act', () => {
   ]
   for (const text of prompts) {
     assert.equal(classifyPrompt(text), 'act', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
 })
 
@@ -51,26 +56,26 @@ test('synthesize still wins over act for question and report prompts', () => {
   assert.equal(classifyPrompt('why should I delete it all?'), 'synthesize')
 })
 
-test('auto effort is low for direct work and medium for reading or synthesis', () => {
-  for (const classification of ['navigate', 'rapid', 'act']) {
-    assert.equal(autoEffort(classification), 'low', classification)
-    assert.equal(effortFor('auto', classification), 'low', classification)
+test('auto effort uses minimal for direct/trivial work, low for inspect, medium for synthesize', () => {
+  for (const classification of ['trivial', 'navigate', 'rapid', 'act']) {
+    assert.equal(autoEffort(classification), 'minimal', classification)
+    assert.equal(effortFor('auto', classification), 'minimal', classification)
   }
-  for (const classification of ['inspect', 'synthesize']) {
-    assert.equal(autoEffort(classification), 'medium', classification)
-    assert.equal(effortFor('auto', classification), 'medium', classification)
-  }
+  assert.equal(autoEffort('inspect'), 'low')
+  assert.equal(effortFor('auto', 'inspect'), 'low')
+  assert.equal(autoEffort('synthesize'), 'medium')
+  assert.equal(effortFor('auto', 'synthesize'), 'medium')
 })
 
-test('auto keeps reading and synthesis at medium', () => {
+test('auto keeps reading at low and synthesis at medium', () => {
   assert.equal(classifyPrompt('what is on this page?'), 'inspect')
-  assert.equal(autoEffort('inspect'), 'medium')
+  assert.equal(autoEffort('inspect'), 'low')
   assert.equal(classifyPrompt('go to docs and summarize'), 'synthesize')
   assert.equal(autoEffort('synthesize'), 'medium')
 })
 
 test('explicit policy overrides classification', () => {
-  for (const classification of ['navigate', 'inspect', 'synthesize', 'rapid', 'act']) {
+  for (const classification of ['trivial', 'navigate', 'inspect', 'synthesize', 'rapid', 'act']) {
     for (const policy of ['off', 'low', 'medium', 'high']) {
       assert.equal(effortFor(policy, classification), policy, `${policy}/${classification}`)
     }
@@ -78,7 +83,7 @@ test('explicit policy overrides classification', () => {
 })
 
 test('explicit policy preserves minimal, xhigh, and max', () => {
-  for (const classification of ['navigate', 'inspect', 'synthesize', 'rapid', 'act']) {
+  for (const classification of ['trivial', 'navigate', 'inspect', 'synthesize', 'rapid', 'act']) {
     for (const policy of ['minimal', 'xhigh', 'max']) {
       assert.equal(effortFor(policy, classification), policy, `${policy}/${classification}`)
     }
@@ -113,7 +118,7 @@ test('classifies common editing and formatting verbs as act', () => {
   ]
   for (const text of prompts) {
     assert.equal(classifyPrompt(text), 'act', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
 })
 
@@ -179,7 +184,7 @@ test('questions and report prompts still win over follow-up detection', () => {
 // .dsh-home/browser-agent/logs/*/events.jsonl (65 logged turns). They are the
 // evidence for the classification changes documented in lib/reasoning.js.
 
-test('logged manipulation turns are act/low even with an observational side verb', () => {
+test('logged manipulation turns are act/minimal even with an observational side verb', () => {
   // A read word used to cancel `act` wherever it appeared. Here "check it" is a
   // side remark on top of the leading imperative, not a request for a report.
   const prompts = [
@@ -197,11 +202,11 @@ test('logged manipulation turns are act/low even with an observational side verb
   ]
   for (const text of prompts) {
     assert.equal(classifyPrompt(text), 'act', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
 })
 
-test('logged retry nudges stay act with low reasoning', () => {
+test('logged retry nudges stay act with minimal reasoning', () => {
   const prompts = [
     'alright one last try',
     'yo one more time\\',
@@ -212,7 +217,7 @@ test('logged retry nudges stay act with low reasoning', () => {
   ]
   for (const text of prompts) {
     assert.equal(classifyPrompt(text), 'act', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
 })
 
@@ -236,31 +241,31 @@ test('logged reading turns stay inspect with low reasoning', () => {
   ]
   for (const text of prompts) {
     assert.equal(classifyPrompt(text), 'inspect', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
   }
 })
 
-test('logged navigation and game turns request low reasoning', () => {
+test('logged navigation and game turns request minimal reasoning', () => {
   for (const text of ['go to a google doc and click through the menus.', 'go to a new tab google docs']) {
     assert.equal(classifyPrompt(text), 'navigate', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
   // Typing a title after navigating is browser work whichever side of the
   // act/navigate line it lands on.
   const titleInNewDoc = 'go to a new doc and make a title. do it quickly.'
   assert.ok(['act', 'navigate'].includes(classifyPrompt(titleInNewDoc)), titleInNewDoc)
-  assert.equal(autoEffort(classifyPrompt(titleInNewDoc)), 'low', titleInNewDoc)
+  assert.equal(autoEffort(classifyPrompt(titleInNewDoc)), 'minimal', titleInNewDoc)
   // "first 20" is a quantity, not a synthesis request; opening the emails is
   // browser manipulation.
   const openEmails = 'go to email and click open each email, first 20'
   assert.notEqual(classifyPrompt(openEmails), 'synthesize', openEmails)
-  assert.equal(autoEffort(classifyPrompt(openEmails)), 'low', openEmails)
+  assert.equal(autoEffort(classifyPrompt(openEmails)), 'minimal', openEmails)
   const game = 'do it as quickly as possible, the game'
   assert.equal(classifyPrompt(game), 'rapid')
-  assert.equal(autoEffort(classifyPrompt(game)), 'low')
+  assert.equal(autoEffort(classifyPrompt(game)), 'minimal')
 })
 
-test('long-form writing is synthesize/medium, short page authoring is act/low', () => {
+test('long-form writing is synthesize/medium, short page authoring is act/minimal', () => {
   const prompts = [
     'write a paragraph about my summer and explain the theme',
     'write a paragraph about the museum trip',
@@ -275,7 +280,7 @@ test('long-form writing is synthesize/medium, short page authoring is act/low', 
   // Short typing into a page is an edit, not content synthesis.
   for (const text of ['write a title', 'type the heading', 'write a title and subtitle']) {
     assert.equal(classifyPrompt(text), 'act', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
   }
 })
 
@@ -291,20 +296,47 @@ test('browsing and observing prompts are not mistaken for navigation', () => {
   assert.equal(classifyPrompt('open the dashboard and check the numbers'), 'inspect')
 })
 
-test('ambiguous short continuations stay inspect (conservative)', () => {
-  // "more", "wrong", "hi" could continue a reading turn or an action turn; the
-  // classifier is stateless, so it keeps them inspectable when unsure.
-  for (const text of ['more', 'wrong', 'hi', 'what else can you do']) {
+test('greetings are trivial/minimal while ambiguous short continuations stay inspect/low', () => {
+  assert.equal(classifyPrompt('hi'), 'trivial')
+  assert.equal(autoEffort('trivial'), 'minimal')
+  for (const text of ['more', 'wrong', 'what else can you do']) {
     assert.equal(classifyPrompt(text), 'inspect', text)
-    assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
   }
 })
 
-test('escalateEffort turns off into low and leaves other efforts alone', () => {
+test('escalateEffort turns off and minimal into low and leaves other efforts alone', () => {
   assert.equal(escalateEffort('off'), 'low')
+  assert.equal(escalateEffort('minimal'), 'low')
   assert.equal(escalateEffort('low'), 'low')
   assert.equal(escalateEffort('medium'), 'medium')
   assert.equal(escalateEffort('high'), 'high')
+})
+
+test('classifies imperative task-execution verbs as act while keeping question prompts inspectable', () => {
+  for (const text of [
+    'do the medium level. 100% accuracy. fast  as possible.',
+    'complete the form',
+    'solve the challenge',
+    'finish the checkout',
+    'run the benchmark',
+    'start the medium level',
+    'beat the high score',
+    'pass the verification check',
+    'clear the popup notifications',
+  ]) {
+    assert.equal(classifyPrompt(text), 'act', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
+  }
+  for (const text of [
+    'do you see any errors?',
+    'do i have unread emails',
+    'do they match?',
+    'do the numbers add up?',
+  ]) {
+    assert.equal(classifyPrompt(text), 'inspect', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+  }
 })
 
 test('shouldEscalate needs three consecutive no-progress results', () => {
@@ -314,4 +346,73 @@ test('shouldEscalate needs three consecutive no-progress results', () => {
   assert.equal(shouldEscalate(4), true)
   assert.equal(shouldEscalate(2, 2), true)
   assert.equal(shouldEscalate(undefined), false)
+})
+
+test('classifies trivial greetings, acknowledgments, and waits as trivial/minimal', () => {
+  for (const text of [
+    'hi',
+    'hello',
+    'good job',
+    'done',
+    'its done',
+    'wait 30 seconds',
+    '30 more',
+    '60 more',
+    'how bout 20 acc',
+  ]) {
+    assert.equal(classifyPrompt(text), 'trivial', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
+  }
+})
+
+test('classifies user_confirmation approvals as act/minimal unless paired with a long or report follow-up', () => {
+  assert.equal(classifyPrompt('<user_confirmation decision="approve" action="Submit the answer for Easy task 1 (Button hunt)"/>'), 'act')
+  assert.equal(autoEffort('act'), 'minimal')
+  assert.equal(classifyPrompt('<user_confirmation decision="approve" action="Compare options and submit"/>\n\ngo ahead'), 'act')
+  assert.equal(classifyPrompt('<user_confirmation decision="deny" action="Submit"/>\n\nwhy did it try to submit and summarize the fields?'), 'synthesize')
+  assert.equal(classifyPrompt('<user_confirmation decision="deny" action="Submit"/>\n\nwhat is currently in the form?'), 'inspect')
+})
+
+test('classifies logged action, delegation, steering, and correction turns as act/minimal while preserving inspect/synthesize negatives', () => {
+  const actPrompts = [
+    'login to my myschoolapp for crescent school.',
+    'give the prompt to kimi, thats all im asking you to do',
+    'just a propmt. kimi can do research itself. keep',
+    'wrong model',
+    'use kimi k3.1 pro on max thinking please. start over.',
+    'try medium mode, get 100% accuracy',
+    'faster',
+    'oi stop overtinking',
+    'do the damn thing',
+    'no just do dont think',
+    'dont even save just fill in the stuff.',
+    'bro this is too many M dashes no M dashes no M dashes',
+    'myschoolapp is called greenroom. remmeber that',
+    'in recently opened',
+    'get started on this, keep it simple as possible',
+  ]
+  for (const text of actPrompts) {
+    assert.equal(classifyPrompt(text), 'act', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'minimal', text)
+  }
+
+  for (const text of [
+    'what is on this page?',
+    'does gpt show thinking nowadays',
+    'read this readme and tell me what could be better',
+    'How many millimeter diameter is the tap hole for a 32 screw?',
+    'open my account and check the numbers',
+    "alright don't change this i checked it up a little bit mark it for me and go hard like do not go easy tell me if it's full marks or any suggestions",
+  ]) {
+    assert.equal(classifyPrompt(text), 'inspect', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+  }
+
+  for (const text of [
+    'compare these two tabs and explain the differences',
+    'summarize this page',
+  ]) {
+    assert.equal(classifyPrompt(text), 'synthesize', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
+  }
 })

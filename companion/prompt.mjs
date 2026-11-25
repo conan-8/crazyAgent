@@ -189,7 +189,7 @@ function formatTimeContext(now) {
  * @param {string} text
  * @param {Date} now
  * @param {Array<{mimeType: string, data: string}>} images
- * @param {{planMode?: boolean, confirmMode?: boolean, docsMode?: boolean, diaryBlock?: string, marathon?: {seed?: unknown}}} [options]
+ * @param {{planMode?: boolean, confirmMode?: boolean, docsMode?: boolean, diaryBlock?: string, sessionRulesBlock?: string, marathon?: {seed?: unknown}}} [options]
  * @returns {Array<Record<string, unknown>>}
  */
 export function buildPromptBlocks(view, text, now = new Date(), images = [], options = {}) {
@@ -200,8 +200,9 @@ export function buildPromptBlocks(view, text, now = new Date(), images = [], opt
   const confirmGuidance = options.confirmMode === true ? `\n\n${CONFIRM_MODE_GUIDANCE}` : ''
   const docsGuidance = options.docsMode === true ? `\n\n${DOCS_MODE_GUIDANCE}` : ''
   const diaryGuidance = typeof options.diaryBlock === 'string' && options.diaryBlock.length > 0 ? `\n\n${options.diaryBlock}` : ''
+  const sessionRulesGuidance = typeof options.sessionRulesBlock === 'string' && options.sessionRulesBlock.length > 0 ? `\n\n${options.sessionRulesBlock}` : ''
   /** @type {Array<Record<string, unknown>>} */
-  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}\n\n${text}` }]
+  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
   for (const image of images) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
   if (typeof view?.image?.data === 'string' && view.image.data.length > 0 && typeof view.image.mimeType === 'string') {
     blocks.push({ type: 'image', data: view.image.data, mimeType: view.image.mimeType })
