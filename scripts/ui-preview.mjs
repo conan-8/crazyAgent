@@ -198,10 +198,17 @@ const HELLO_FRAMES = [
     llm: {
       provider: 'openrouter',
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, imageInput: true },
+      model: {
+        id: 'deepseek/deepseek-v4.1-flash-1017',
+        name: 'DeepSeek: DeepSeek V4.1 Flash 1017',
+        reasoning: true,
+        imageInput: true,
+        pricing: { prompt: 0.00000015, completion: 0.0000006, cacheRead: 0.000000003 },
+      },
       reasoningEffort: 'medium',
     },
     credentials: { configured: true, source: 'stored' },
+    manualUpdate: true,
     diary: { version: 1, entries: [], suppressedCount: 0 },
     diarySuggestions: [],
     log: { runId: 'run-preview', path: OUT },
@@ -214,7 +221,7 @@ const HELLO_FRAMES = [
     ok: true,
     baseUrl: 'https://openrouter.ai/api/v1',
     models: [
-      { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, reasoningEfforts: ['off', 'low', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000 },
+      { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, reasoningEfforts: ['off', 'low', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000, pricing: { prompt: 0.00000015, completion: 0.0000006, cacheRead: 0.000000003 } },
       { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000 },
       { id: 'openai/gpt-5', name: 'GPT-5', reasoning: true, reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh'], reasoningMandatory: true, imageInput: true, tools: true, contextWindow: 400000 },
       { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini', reasoning: false, reasoningEfforts: [], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 128000 },
@@ -260,15 +267,24 @@ async function pasteImage(page, name = 'screenshot.png') {
 }
 
 async function assertVisibleReasoning(page, selector, expectedText) {
-  const actual = await page.evaluate(`(() => {
-    const entry = document.querySelector(${JSON.stringify(selector)});
-    if (!entry) return { found: false, visible: false, text: '' };
-    const style = getComputedStyle(entry);
-    return {
-      found: true,
-      visible: entry.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden',
-      text: entry.querySelector('.activity-text')?.textContent ?? '',
+  const actual = await page.evaluate(`(async () => {
+    const end = performance.now() + 250;
+    const read = () => {
+      const entry = document.querySelector(${JSON.stringify(selector)});
+      if (!entry) return { found: false, visible: false, text: '' };
+      const style = getComputedStyle(entry);
+      return {
+        found: true,
+        visible: entry.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden',
+        text: entry.querySelector('.activity-text')?.textContent ?? '',
+      };
     };
+    let latest = read();
+    while ((!latest.found || !latest.visible || latest.text !== ${JSON.stringify(expectedText)}) && performance.now() < end) {
+      await new Promise(requestAnimationFrame);
+      latest = read();
+    }
+    return latest;
   })()`)
   assert.deepEqual(actual, { found: true, visible: true, text: expectedText }, selector)
 }
@@ -984,18 +1000,42 @@ async function playPlanScenario(page, capture) {
   await sleep(150)
   assert.deepEqual(await panel(), {
     badge: 'Marathon',
-    heading: 'Marathon plan',
+    heading: 'Plan',
     present: true,
     visible: true,
-    expanded: 'true',
-    detailsHidden: false,
-    count: '1/4 done',
-    current: 'Current: Choose and apply the best option',
+    expanded: 'false',
+    detailsHidden: true,
+    count: '1/4',
+    current: 'Choose and apply the best option',
     statuses: ['completed', 'in_progress', 'pending', 'blocked'],
     phase: 'Plan 1/4',
     collapsed: false,
   })
+  assert.ok(await page.evaluate(`document.querySelector('#plan-dock .plan-panel-current').getClientRects().length`) > 0, 'Active step summary shows when collapsed by default')
+  await capture('collapsed-default')
+
+  await page.evaluate(`document.querySelector('#plan-dock .plan-panel-toggle').click()`)
+  await sleep(150)
+  assert.equal((await panel()).expanded, 'true')
+  assert.equal((await panel()).detailsHidden, false)
   assert.equal(await page.evaluate(`document.querySelector('#plan-dock .plan-panel-current').getClientRects().length`), 0, 'Current summary hides while expanded')
+  const iconCheck = await page.evaluate(`(() => {
+    const rows = [...document.querySelectorAll('#plan-dock .plan-panel-item')];
+    return {
+      completedSvg: Boolean(rows[0]?.querySelector('.plan-status-svg')),
+      inProgressSpinner: Boolean(rows[1]?.querySelector('.plan-status-spinner')),
+      pendingSvg: Boolean(rows[2]?.querySelector('.plan-status-svg')),
+      blockedSvg: Boolean(rows[3]?.querySelector('.plan-status-svg')),
+      statusWidth: rows[0]?.querySelector('.plan-panel-item-status')?.getBoundingClientRect().width ?? 0,
+    };
+  })()`)
+  assert.deepEqual({
+    completedSvg: iconCheck.completedSvg,
+    inProgressSpinner: iconCheck.inProgressSpinner,
+    pendingSvg: iconCheck.pendingSvg,
+    blockedSvg: iconCheck.blockedSvg,
+  }, { completedSvg: true, inProgressSpinner: true, pendingSvg: true, blockedSvg: true })
+  assert.ok(iconCheck.statusWidth <= 18, `icon column stays compact (${iconCheck.statusWidth}px)`)
   await capture('live')
 
   for (let index = 0; index < 18; index += 1) {
@@ -1049,7 +1089,7 @@ async function playPlanScenario(page, capture) {
     ],
   })
   assert.equal((await panel()).expanded, 'false', 'updates preserve a manual collapse')
-  assert.equal((await panel()).count, '2/4 done')
+  assert.equal((await panel()).count, '2/4')
   await page.evaluate(`document.querySelector('#plan-dock .plan-panel-toggle').click()`)
   assert.equal((await panel()).detailsHidden, false)
   await sleep(MOTION_SETTLE_MS)
@@ -1162,18 +1202,29 @@ async function playWatchScenario(page, capture) {
   const card = () => page.evaluate(`(() => {
     const root = document.getElementById('watch-card');
     if (!root) return { present: false };
+    const wrap = root.querySelector('.watch-card-details-wrap');
     return {
       present: true,
       visible: !root.classList.contains('hidden'),
+      waiting: root.classList.contains('waiting'),
+      pinned: root.classList.contains('pinned'),
       id: root.dataset.watchId ?? null,
       kind: root.dataset.watchKind ?? null,
+      phase: root.dataset.watchPhase ?? null,
+      badge: root.querySelector('.watch-row-badge')?.textContent ?? null,
+      count: root.querySelector('.watch-card-count')?.textContent ?? null,
+      timing: root.querySelector('.watch-card-timing')?.textContent ?? null,
       reason: root.querySelector('.watch-card-reason')?.textContent ?? null,
+      steerNote: root.querySelector('.watch-steer-note')?.textContent ?? null,
+      historyCount: root.querySelectorAll('.watch-card-history-item').length,
+      detailsOpen: wrap ? (parseFloat(getComputedStyle(wrap).opacity) > 0.9 && wrap.getBoundingClientRect().height > 12) : false,
       buttons: [...root.querySelectorAll('.watch-row-actions button')].map(button => button.textContent),
     };
   })()`)
   const row = () => page.evaluate(`(() => {
     const root = [...document.querySelectorAll('.watch-row')].at(-1);
     if (!root) return { present: false };
+    const wrap = root.querySelector('.watch-row-details-wrap');
     return {
       present: true,
       inStepBody: root.closest('.step-body') !== null,
@@ -1181,7 +1232,11 @@ async function playWatchScenario(page, capture) {
       state: root.dataset.watchState,
       collapsed: root.classList.contains('collapsed'),
       alert: root.classList.contains('alert'),
+      badge: root.querySelector('.watch-row-badge')?.textContent ?? null,
+      nudged: root.querySelector('.watch-row-nudged')?.textContent ?? null,
       reason: root.querySelector('.watch-row-reason')?.textContent,
+      time: root.querySelector('.watch-row-time')?.textContent ?? null,
+      detailsOpen: wrap ? (parseFloat(getComputedStyle(wrap).opacity) > 0.9 && wrap.getBoundingClientRect().height > 12) : false,
       buttons: [...root.querySelectorAll('.watch-row-actions button')].map(button => button.textContent),
       signals: [...root.querySelectorAll('.watch-row-signal')].map(item => item.textContent),
     };
@@ -1193,9 +1248,10 @@ async function playWatchScenario(page, capture) {
     origin: enabled ? 'ui' : null, plan: null,
     watcher: watcher ?? { active: false, checks: 0, lastCheckAt: null, lastVerdict: null },
   })
-  const alertFrame = (id, kind, reason) => ({
+  const alertFrame = (id, kind, reason, extra = {}) => ({
     v: 1, type: 'chat.watch', id, turnId: 'turn-watch', kind, state: 'open', blocker: kind,
     reason, signals: [{ kind, level: 'hard', detail: `${kind} detail` }], source: 'heuristic', at: '2026-11-16T19:05:00.000Z',
+    ...extra,
   })
   await batch(HELLO_FRAMES)
   await sleep(300)
@@ -1207,30 +1263,100 @@ async function playWatchScenario(page, capture) {
   await sendPrompt(page, 'A long marathon task that may hang')
   await sleep(200)
 
-  // 1. Open a live step, emit a TOOL_HANG alert, then finish the step: the
-  // watch row must NOT live inside .step-body (collapsing the step must not
-  // hide it), and the pinned #watch-card stays visible above the composer.
+  // 0. Pre-alert 60s Marathon waiting status renders a quiet countdown bar (no buttons yet), expandable on hover.
   await recv({ v: 1, type: 'chat.activity', kind: 'model-start' })
   await sleep(100)
+  await recv({
+    v: 1,
+    type: 'watch.status',
+    status: {
+      turnId: 'turn-watch',
+      phase: 'waiting',
+      marathon: true,
+      autoSteer: true,
+      steersThisTurn: 0,
+      maxSteersPerTurn: 40,
+      lastSteerAt: null,
+      nextSteerAt: new Date(Date.now() + 42_000).toISOString(),
+      waitSinceAt: new Date(Date.now() - 18_000).toISOString(),
+      waitTotalMs: 60_000,
+      signals: [{ kind: 'REPEAT_LOOP', level: 'suspect', detail: '3 repeated clicks on Submit' }],
+    },
+  })
+  await sleep(150)
+  const waitingCard = await card()
+  assert.equal(waitingCard.visible, true)
+  assert.equal(waitingCard.waiting, true)
+  assert.equal(waitingCard.badge, 'Observing')
+  assert.match(waitingCard.timing, /^Waiting \d+s to nudge$/)
+  assert.deepEqual(waitingCard.buttons, [])
+  assert.equal(waitingCard.detailsOpen, false, 'waiting card details start collapsed')
+  await capture('waiting')
+
+  // 1. Emit a TOOL_HANG alert + manual watch.status, then finish the step: the
+  // watch row must NOT live inside .step-body, stays quiet 1-line with no buttons,
+  // and #watch-card shows compact Stop/Steer/Fine + "needs you" timing + hover details.
   await recv(alertFrame('watch-hang', 'TOOL_HANG', 'A browser call has not returned for several minutes.'))
+  await recv({
+    v: 1,
+    type: 'watch.status',
+    status: {
+      turnId: 'turn-watch',
+      phase: 'manual',
+      marathon: true,
+      autoSteer: true,
+      steersThisTurn: 0,
+      maxSteersPerTurn: 40,
+      lastSteerAt: null,
+      nextSteerAt: null,
+      waitSinceAt: null,
+      waitTotalMs: null,
+      signals: [{ kind: 'TOOL_HANG', level: 'hard', detail: 'TOOL_HANG detail' }],
+    },
+  })
   await sleep(150)
   await recv({ v: 1, type: 'chat.activity', kind: 'step-end' })
   await sleep(150)
-  assert.deepEqual(await row(), {
-    present: true, inStepBody: false, kind: 'TOOL_HANG', state: 'open', collapsed: false, alert: true,
-    reason: 'A browser call has not returned for several minutes.',
-    buttons: ['Stop', 'Steer…', "It's fine"],
-    signals: ['TOOL_HANG — TOOL_HANG detail'],
-  })
-  assert.deepEqual(await card(), {
-    present: true, visible: true, id: 'watch-hang', kind: 'TOOL_HANG',
-    reason: 'A browser call has not returned for several minutes.',
-    buttons: ['Stop', 'Steer…', "It's fine"],
-  })
+  const alertRow = await row()
+  assert.equal(alertRow.present, true)
+  assert.equal(alertRow.inStepBody, false)
+  assert.equal(alertRow.kind, 'TOOL_HANG')
+  assert.equal(alertRow.state, 'open')
+  assert.equal(alertRow.collapsed, false)
+  assert.equal(alertRow.alert, true)
+  assert.equal(alertRow.badge, 'Call not returning')
+  assert.equal(alertRow.reason, 'A browser call has not returned for several minutes.')
+  assert.ok(alertRow.time.length >= 4, 'transcript row renders HH:MM clock')
+  assert.deepEqual(alertRow.buttons, [], 'transcript row omits duplicate Stop/Steer/Fine buttons')
+  assert.deepEqual(alertRow.signals, ['TOOL_HANG — TOOL_HANG detail'])
+  assert.equal(alertRow.detailsOpen, false, 'transcript row details start collapsed')
+
+  const alertCard = await card()
+  assert.equal(alertCard.present, true)
+  assert.equal(alertCard.visible, true)
+  assert.equal(alertCard.id, 'watch-hang')
+  assert.equal(alertCard.kind, 'TOOL_HANG')
+  assert.equal(alertCard.phase, 'manual')
+  assert.equal(alertCard.reason, 'A browser call has not returned for several minutes.')
+  assert.match(alertCard.timing, /needs you$/)
+  assert.deepEqual(alertCard.buttons, ['Stop', 'Steer', 'Fine'])
+  assert.equal(alertCard.detailsOpen, false, 'pinned card details start collapsed until hover/click')
   assert.deepEqual(await chip(), { visible: true, alert: true, copy: 'May be stuck — review the alert' })
   await capture('alert')
 
-  // 2. "It's fine" on the pinned card sends marathon.watch.ack; companion answers dismissed.
+  // Hover #watch-card to verify smooth reveal of full reason and signals.
+  const hoverPt = await page.evaluate(`(() => {
+    const r = document.querySelector('#watch-card .watch-card-summary').getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`)
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hoverPt.x, y: hoverPt.y })
+  await sleep(240)
+  assert.equal((await card()).detailsOpen, true, 'hovering #watch-card expands full reason & signals')
+  await capture('alert-hover')
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 })
+  await sleep(220)
+
+  // 2. "Fine" on the pinned card sends marathon.watch.ack; companion answers dismissed.
   await page.evaluate(`document.querySelector('#watch-card .watch-row-dismiss').click()`)
   await sleep(150)
   assert.equal((await watchFrames()).at(-1).id, 'watch-hang')
@@ -1238,37 +1364,91 @@ async function playWatchScenario(page, capture) {
   await recv({ v: 1, type: 'chat.watch', id: 'watch-hang', turnId: 'turn-watch', kind: 'info', state: 'dismissed', blocker: null, reason: 'Dismissed; this alert kind is snoozed for 15 minutes.', signals: [], source: 'heuristic', at: '2026-11-16T19:06:00.000Z' })
   await sleep(200)
   assert.equal((await row()).collapsed, true)
-  assert.equal((await row()).buttons.length, 0)
+  assert.equal((await row()).badge, 'Dismissed')
   assert.equal((await card()).visible, false)
   assert.deepEqual(await chip(), { visible: true, alert: false, copy: 'Watching this turn' })
   await capture('dismissed')
 
   // 3. A new EXECUTOR_DOWN alert, then recovery collapses the row.
-  await recv(alertFrame('watch-down', 'EXECUTOR_DOWN', 'The browser executor disconnected while the turn was running.'))
+  await recv(alertFrame('watch-down', 'EXECUTOR_DOWN', 'The browser executor disconnected while the turn was running.', { at: '2026-11-16T19:07:00.000Z' }))
   await sleep(200)
   assert.equal((await row()).kind, 'EXECUTOR_DOWN')
   assert.equal((await chip()).alert, true)
   await recv({ v: 1, type: 'chat.watch', id: 'watch-down', turnId: 'turn-watch', kind: 'recovered', state: 'recovered', blocker: null, reason: 'The agent is making progress again.', signals: [], source: 'heuristic', at: '2026-11-16T19:08:00.000Z' })
   await sleep(200)
   assert.equal((await row()).collapsed, true)
+  assert.equal((await row()).badge, 'Recovered')
   assert.equal((await chip()).alert, false)
   await capture('recovered')
 
-  // 4. The turn ends unfinished: an ended-incomplete notice with actions.
+  // 3b. Multiple nudges consolidate into #watch-card with ×2 count pill, cooldown countdown,
+  // and full chronological history inside the hover/pin tray; superseded rows collapse quietly.
+  await recv(alertFrame('watch-steer-1', 'stuck', 'Repeating the same Submit click with no visible change.', {
+    steer: { id: 's1', text: 'Inspect validation errors above the form instead of clicking Submit.' },
+    signals: [{ kind: 'REPEAT_LOOP', level: 'suspect', detail: '3 repeated clicks' }],
+    source: 'both',
+    at: '2026-11-16T19:08:15.000Z',
+  }))
+  await recv(alertFrame('watch-steer-1', 'stuck', 'Still repeating the same form submission.', {
+    steer: { id: 's2', text: 'Scroll up to read the red error banner before filling the field.' },
+    signals: [{ kind: 'REPEAT_LOOP', level: 'suspect', detail: '4 repeated clicks' }],
+    source: 'heuristic',
+    at: '2026-11-16T19:09:15.000Z',
+  }))
+  await recv({
+    v: 1,
+    type: 'watch.status',
+    status: {
+      turnId: 'turn-watch',
+      phase: 'cooldown',
+      marathon: true,
+      autoSteer: true,
+      steersThisTurn: 2,
+      maxSteersPerTurn: 40,
+      lastSteerAt: new Date().toISOString(),
+      nextSteerAt: new Date(Date.now() + 48_000).toISOString(),
+      waitSinceAt: new Date().toISOString(),
+      waitTotalMs: 60_000,
+      signals: [{ kind: 'REPEAT_LOOP', level: 'suspect', detail: '4 repeated clicks' }],
+    },
+  })
+  await sleep(180)
+  await page.evaluate(`document.querySelector('#watch-card .watch-card-summary').click()`)
+  await sleep(220)
+  const multiCard = await card()
+  assert.equal(multiCard.pinned, true)
+  assert.equal(multiCard.count, '×4')
+  assert.match(multiCard.timing, /next \d+s$/)
+  assert.equal(multiCard.steerNote, 'Nudge sent: Scroll up to read the red error banner before filling the field.')
+  assert.equal(multiCard.historyCount, 6)
+  assert.equal(multiCard.detailsOpen, true)
+  assert.equal((await row()).nudged, 'Nudged ×2')
+  await capture('multi-nudge')
+
+  // A distinct alert supersedes the previous alert row in the transcript.
+  await recv(alertFrame('watch-blocked-2', 'blocked', 'A sign-in dialog is blocking further clicks.'))
+  await sleep(150)
+  assert.equal(await page.evaluate(`document.querySelector('.watch-row[data-watch-id="watch-steer-1"]').classList.contains('collapsed')`), true, 'superseded alert row collapses quietly')
+  assert.equal((await row()).kind, 'blocked')
+  await recv({ v: 1, type: 'chat.watch', id: 'watch-blocked-2', turnId: 'turn-watch', kind: 'recovered', state: 'recovered', blocker: null, reason: 'Recovered.', signals: [], source: 'heuristic', at: '2026-11-16T19:09:45.000Z' })
+  await sleep(150)
+
+  // 4. The turn ends unfinished: an ended-incomplete notice with actions on #watch-card.
   await recv({ v: 1, type: 'chat.done', sessionId: 'session-preview0001', text: 'PARTIAL — items remain', timings: { totalMs: 1 }, planMode: true, marathon: true, planOutcome: 'unfinished', planRevision: 2, watch: { checks: 6, alerts: 2, usage: 0 } })
   await recv({ v: 1, type: 'chat.status', status: 'idle' })
   await recv(alertFrame('watch-ended', 'ended-incomplete', 'The turn ended with work still open or blocked.'))
   await sleep(250)
   assert.equal((await row()).kind, 'ended-incomplete')
-  assert.deepEqual((await row()).buttons, ['Stop', 'Steer…', "It's fine"])
+  assert.deepEqual((await row()).buttons, [])
+  assert.deepEqual((await card()).buttons, ['Stop', 'Steer', 'Fine'])
   await capture('ended-incomplete')
 
   // 4b. V1: the next turn start closes the ended-incomplete notice (own id,
   // 'A new turn started.'); the row collapses and the amber chip clears.
-  await recv({ v: 1, type: 'chat.watch', id: 'watch-ended', turnId: 'turn-watch', kind: 'info', state: 'closed', blocker: null, reason: 'A new turn started.', signals: [], source: 'heuristic', at: '2026-11-16T19:09:00.000Z' })
+  await recv({ v: 1, type: 'chat.watch', id: 'watch-ended', turnId: 'turn-watch', kind: 'info', state: 'closed', blocker: null, reason: 'A new turn started.', signals: [], source: 'heuristic', at: '2026-11-16T19:10:00.000Z' })
   await sleep(200)
   assert.equal((await row()).collapsed, true)
-  assert.equal((await row()).buttons.length, 0)
+  assert.equal((await row()).badge, 'Closed')
   assert.equal((await chip()).alert, false)
   await capture('closed-new-turn')
 
@@ -1277,10 +1457,9 @@ async function playWatchScenario(page, capture) {
   await sleep(200)
   assert.equal((await row()).kind, 'TOOL_HANG')
   assert.equal((await chip()).alert, true)
-  await recv({ v: 1, type: 'chat.watch', id: 'watch-hang2', turnId: 'turn-watch', kind: 'info', state: 'closed', blocker: null, reason: 'Turn ended.', signals: [], source: 'heuristic', at: '2026-11-16T19:10:00.000Z' })
+  await recv({ v: 1, type: 'chat.watch', id: 'watch-hang2', turnId: 'turn-watch', kind: 'info', state: 'closed', blocker: null, reason: 'Turn ended.', signals: [], source: 'heuristic', at: '2026-11-16T19:10:30.000Z' })
   await sleep(200)
   assert.equal((await row()).collapsed, true)
-  assert.equal((await row()).buttons.length, 0)
   assert.equal((await card()).visible, false)
   assert.equal((await chip()).alert, false)
   await capture('closed-turn-end')
@@ -1303,25 +1482,39 @@ async function playWatchScenario(page, capture) {
       lastCheckAt: '2026-11-16T19:11:00.000Z',
       checks: 4,
     },
+    watchStatus: {
+      turnId: 'turn-watch',
+      phase: 'alert',
+      marathon: false,
+      autoSteer: true,
+      steersThisTurn: 1,
+      maxSteersPerTurn: 2,
+      lastSteerAt: '2026-11-16T19:11:00.000Z',
+      nextSteerAt: null,
+      waitSinceAt: null,
+      waitTotalMs: null,
+      signals: [],
+    },
   })
   await sleep(200)
   assert.equal((await chip()).visible, false)
-  assert.deepEqual(await card(), {
-    present: true, visible: true, id: 'watch-reopen', kind: 'stuck',
-    reason: 'Agent has been figuring out the same step for 3 minutes.',
-    buttons: ['Stop', 'Steer…', "It's fine"],
-  })
-  assert.equal(
-    await page.evaluate(`document.querySelector('#watch-card .watch-steer-note')?.textContent ?? null`),
-    'Watcher nudged agent: Inspect form validation errors instead of retrying Submit.',
-  )
+  const reopenCard = await card()
+  assert.equal(reopenCard.present, true)
+  assert.equal(reopenCard.visible, true)
+  assert.equal(reopenCard.id, 'watch-reopen')
+  assert.equal(reopenCard.kind, 'stuck')
+  assert.equal(reopenCard.reason, 'Agent has been figuring out the same step for 3 minutes.')
+  assert.equal(reopenCard.steerNote, 'Nudge sent: Inspect form validation errors instead of retrying Submit.')
+  assert.deepEqual(reopenCard.buttons, ['Stop', 'Steer', 'Fine'])
+  await page.evaluate(`document.querySelector('#watch-card .watch-card-summary').click()`)
+  await sleep(220)
   await capture('reconnect-non-marathon-card')
 
   // 5. The alert row and pinned card fit the narrowest panel.
   await page.send('Emulation.setDeviceMetricsOverride', { width: 280, height: 940, deviceScaleFactor: 2, mobile: false })
   await sleep(250)
   const narrow = await page.evaluate(`(() => {
-    const rowEl = document.querySelector('.watch-row');
+    const rowEl = [...document.querySelectorAll('.watch-row')].at(-1);
     const cardEl = document.getElementById('watch-card');
     const rect = rowEl.getBoundingClientRect();
     const cardRect = cardEl.getBoundingClientRect();
@@ -1432,8 +1625,8 @@ async function playMarathonScenario(page, capture) {
   assert.deepEqual(carried, {
     present: true,
     visible: true,
-    heading: 'Marathon plan',
-    count: '0/2 done',
+    heading: 'Plan',
+    count: '0/2',
     statuses: ['in_progress', 'pending'],
     contents: ['Fill the shipping form', 'Verify the confirmation page'],
   }, 'the carried list renders at turn start from marathon.state.plan')
@@ -1450,7 +1643,7 @@ async function playMarathonScenario(page, capture) {
     ],
   })
   await sleep(150)
-  assert.equal(await page.evaluate(`document.querySelector('#plan-dock .plan-panel-count')?.textContent`), '1/2 done')
+  assert.equal(await page.evaluate(`document.querySelector('#plan-dock .plan-panel-count')?.textContent`), '1/2')
   await finishPrompt(page, 'session-preview0001', 'Carried work done.')
 
   // 5. Mid-turn off (§2.4): the chip clears while the turn keeps running; the
@@ -1599,8 +1792,22 @@ async function playComposerScenario(page, capture) {
   )
 
   await hoverModelRow('anthropic/claude-sonnet-4.5')
-  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="auto"]').focus()`)
+  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="high"]').focus()`)
   await sleep(180)
+  const medActiveStyles = await page.evaluate(`(() => {
+    const row = document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"]');
+    const list = row.querySelector('.model-menu-efforts');
+    const med = row.querySelector('.model-effort-chip[data-effort="medium"]');
+    const medStyle = getComputedStyle(med);
+    return {
+      padTop: parseFloat(getComputedStyle(list).paddingTop),
+      color: medStyle.color,
+      boxShadow: medStyle.boxShadow,
+    };
+  })()`)
+  assert.ok(medActiveStyles.padTop >= 10, `top clearance >= 10px prevents Auto glow clipping, got ${medActiveStyles.padTop}`)
+  assert.equal(medActiveStyles.color, 'rgb(255, 195, 0)')
+  assert.equal(medActiveStyles.boxShadow, 'none')
   await capture('model-efforts-hover')
 
   await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="max"]').click()`)
@@ -1623,6 +1830,27 @@ async function playComposerScenario(page, capture) {
   assert.equal(autoCfg.reasoningEffort, 'auto')
   await recv({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false }, reasoningEffort: 'auto' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })
   assert.equal(await page.evaluate(`document.getElementById('composer-model-effort').textContent`), '· auto')
+
+  await page.evaluate(`document.getElementById('composer-model').click()`)
+  await sleep(80)
+  await hoverModelRow('anthropic/claude-sonnet-4.5')
+  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="auto"]').focus()`)
+  await sleep(180)
+  const autoActiveStyles = await page.evaluate(`(() => {
+    const auto = document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip.is-auto.is-active');
+    const s = getComputedStyle(auto);
+    return {
+      color: s.color,
+      hasGradient: s.backgroundImage.includes('linear-gradient'),
+      hasGlow: s.boxShadow !== 'none',
+    };
+  })()`)
+  assert.equal(autoActiveStyles.color, 'rgb(20, 18, 10)')
+  assert.equal(autoActiveStyles.hasGradient, true)
+  assert.equal(autoActiveStyles.hasGlow, true)
+  await capture('model-efforts-auto-active')
+  await page.evaluate(`document.getElementById('composer-model').click()`)
+  await sleep(80)
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
 
   // No listening pill inside the textarea; instead a living yellow aura radiates around
@@ -1950,10 +2178,15 @@ async function playSlashScenario(page, capture) {
   assert.equal(open.visible, true)
   assert.equal(open.expanded, 'true')
   assert.equal(open.activeDescendant, 'slash-command-new')
-  assert.deepEqual(open.items.map(item => item.name), ['/new', '/model', '/marathon'])
-  assert.deepEqual(open.items.map(item => item.description), ['Start a new chat', 'Choose the model for your next turn', 'Plan every turn with a live checklist'])
-  assert.deepEqual(open.items.map(item => item.selected), [true, false, false])
-  assert.deepEqual(open.items.map(item => item.role), ['option', 'option', 'option'])
+  assert.deepEqual(open.items.map(item => item.name), ['/new', '/model', '/marathon', '/pin'])
+  assert.deepEqual(open.items.map(item => item.description), [
+    'Start a new chat',
+    'Choose the model for your next turn',
+    'Plan every turn with a live checklist',
+    'Pin a rule for this chat (e.g. /pin do not submit)',
+  ])
+  assert.deepEqual(open.items.map(item => item.selected), [true, false, false, false])
+  assert.deepEqual(open.items.map(item => item.role), ['option', 'option', 'option', 'option'])
   assert.match(open.hint, /↑↓ navigate · Enter run · Esc dismiss/)
   assert.equal(open.controls, 'slash-menu-list')
   assert.equal(open.listRole, 'listbox')
@@ -1985,14 +2218,14 @@ async function playSlashScenario(page, capture) {
 
   // Arrow keys move and wrap the active option without rewriting the draft.
   await press('#input', 'ArrowDown')
-  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, true, false])
+  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, true, false, false])
   assert.equal((await menuState()).activeDescendant, 'slash-command-model')
   assert.equal(await inputValue(), '/')
   await press('#input', 'ArrowUp')
-  assert.deepEqual((await menuState()).items.map(item => item.selected), [true, false, false])
+  assert.deepEqual((await menuState()).items.map(item => item.selected), [true, false, false, false])
   await press('#input', 'ArrowUp')
-  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, false, true])
-  assert.equal((await menuState()).activeDescendant, 'slash-command-marathon')
+  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, false, false, true])
+  assert.equal((await menuState()).activeDescendant, 'slash-command-pin')
 
   // Filtering narrows the list and resets the selection.
   await type('/m')
@@ -2044,10 +2277,10 @@ async function playSlashScenario(page, capture) {
   await type('/')
   await focusComposer()
   await trustedKey('ArrowDown')
-  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, true, false])
+  assert.deepEqual((await menuState()).items.map(item => item.selected), [false, true, false, false])
   assert.equal(await page.evaluate(`document.activeElement.id`), 'input')
   await trustedKey('ArrowUp')
-  assert.deepEqual((await menuState()).items.map(item => item.selected), [true, false, false])
+  assert.deepEqual((await menuState()).items.map(item => item.selected), [true, false, false, false])
 
   // Trusted Escape closes the palette and drops activedescendant wiring.
   await trustedKey('Escape')
@@ -2184,6 +2417,69 @@ async function playSlashScenario(page, capture) {
 
   assert.equal(await page.evaluate(`document.getElementById('pause')`), null)
   assert.equal(await page.evaluate(`document.querySelector('.pause-toggle')`), null)
+
+  // /pin prefills `/pin `, /pin <rule> emits session_rules.add, session_rules.state renders wrapping chips without 280px overflow, chip × emits session_rules.remove, and /unpin emits session_rules.clear.
+  const sendsBeforePin = await frameCount('chat.send')
+  await type('/pi')
+  assert.deepEqual((await menuState()).items.map(item => item.name), ['/pin'])
+  await focusComposer()
+  await trustedKey('Enter')
+  assert.equal(await inputValue(), '/pin ')
+  assert.equal((await menuState()).visible, false)
+  assert.equal(await frameCount('chat.send'), sendsBeforePin)
+
+  await type('/pin do not submit without asking')
+  await focusComposer()
+  await trustedKey('Enter')
+  await sleep(150)
+  const addFrame = await page.evaluate(`window.__frames.filter(frame => frame.type === 'session_rules.add').at(-1)`)
+  assert.deepEqual(addFrame, { v: 1, type: 'session_rules.add', text: 'do not submit without asking' })
+  assert.equal(await frameCount('chat.send'), sendsBeforePin)
+  assert.equal(await inputValue(), '')
+
+  await recv({
+    v: 1,
+    type: 'session_rules.state',
+    ok: true,
+    rules: [
+      { id: 'rule-1', text: 'do not submit without asking' },
+      { id: 'rule-2', text: 'only prompt kimi on open tab and never edit or solve the task yourself' },
+    ],
+  })
+  await sleep(150)
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 280, height: 940, deviceScaleFactor: 2, mobile: false })
+  await sleep(200)
+  const rulesNarrow = await page.evaluate(`(() => {
+    const bar = document.getElementById('session-rules-bar');
+    const chips = [...bar.querySelectorAll('.session-rule-chip')];
+    const rect = bar.getBoundingClientRect();
+    return {
+      hidden: bar.classList.contains('hidden'),
+      chipCount: chips.length,
+      insidePanel: rect.left >= 0 && rect.right <= innerWidth + 1,
+      barOverflow: bar.scrollWidth > bar.clientWidth + 1,
+    };
+  })()`)
+  assert.deepEqual(rulesNarrow, { hidden: false, chipCount: 2, insidePanel: true, barOverflow: false })
+  await capture('session-rules')
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 940, deviceScaleFactor: 2, mobile: false })
+  await sleep(150)
+
+  await page.evaluate(`document.querySelector('.session-rule-chip[data-rule-id="rule-1"] .session-rule-remove').click()`)
+  await sleep(120)
+  const removeFrame = await page.evaluate(`window.__frames.filter(frame => frame.type === 'session_rules.remove').at(-1)`)
+  assert.deepEqual(removeFrame, { v: 1, type: 'session_rules.remove', id: 'rule-1' })
+
+  await type('/unpin')
+  await focusComposer()
+  await trustedKey('Enter')
+  await sleep(120)
+  const clearFrame = await page.evaluate(`window.__frames.filter(frame => frame.type === 'session_rules.clear').at(-1)`)
+  assert.deepEqual(clearFrame, { v: 1, type: 'session_rules.clear' })
+  assert.equal(await frameCount('chat.send'), sendsBeforePin)
+  await recv({ v: 1, type: 'session_rules.state', ok: true, rules: [] })
+  await sleep(120)
+  assert.equal(await page.evaluate(`document.getElementById('session-rules-bar').classList.contains('hidden')`), true)
 
   // A dropped bridge ends the live turn instead of stranding a "Working…" clock
   // or a /new draft whose sends would report a session that no longer exists.
@@ -2712,10 +3008,54 @@ async function playDiaryScenario(page, capture, setWidth) {
   await sleep(250)
   assert.equal(await page.evaluate(`document.getElementById('diary-suggest-card').classList.contains('hidden')`), false)
   assert.equal(await page.evaluate(`document.querySelectorAll('.diary-suggest-item').length`), 2)
+  const suggestCheck = await page.evaluate(`(() => {
+    const card = document.getElementById('diary-suggest-card');
+    const cardStyle = getComputedStyle(card);
+    const saveBtn = card.querySelector('.diary-suggest-save');
+    const saveStyle = getComputedStyle(saveBtn);
+    const wraps = [...card.querySelectorAll('.diary-suggest-details-wrap')];
+    return {
+      borderColor: cardStyle.borderColor,
+      saveBg: saveStyle.backgroundColor,
+      noQuestions: card.querySelectorAll('.diary-suggest-question').length === 0,
+      noPreviewBox: card.querySelectorAll('.diary-suggest-preview').length === 0,
+      allCollapsed: wraps.every(w => parseFloat(getComputedStyle(w).opacity) === 0 && w.getBoundingClientRect().height < 2),
+      hasHead: card.querySelectorAll('.diary-suggest-head').length === 1,
+    };
+  })()`)
+  assert.equal(suggestCheck.saveBg, 'rgb(255, 195, 0)', 'suggestion Save button uses primary yellow')
+  assert.ok(!suggestCheck.borderColor.includes('110, 168, 254'), `suggestion card is yellow-matched, not blue (${suggestCheck.borderColor})`)
+  assert.equal(suggestCheck.noQuestions, true)
+  assert.equal(suggestCheck.noPreviewBox, true)
+  assert.equal(suggestCheck.allCollapsed, true, 'suggestion details start collapsed until hovered/clicked')
+  assert.equal(suggestCheck.hasHead, true, 'multi-suggestion card shows compact count header')
   await capture('suggestions')
 
-  // Inline edit + Save on sug-1.
-  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-1"] .diary-suggest-actions button:nth-child(2)').click()`)
+  // Hover sug-1 to expand details smoothly and reveal Edit + content.
+  const sug1Pt = await page.evaluate(`(() => {
+    const r = document.querySelector('[data-suggestion-id="sug-1"] .diary-suggest-main').getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`)
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sug1Pt.x, y: sug1Pt.y })
+  await sleep(240)
+  const sug1Hover = await page.evaluate(`(() => {
+    const wrap = document.querySelector('[data-suggestion-id="sug-1"] .diary-suggest-details-wrap');
+    return {
+      open: parseFloat(getComputedStyle(wrap).opacity) > 0.9 && wrap.getBoundingClientRect().height > 20,
+      content: wrap.querySelector('.diary-suggest-content')?.textContent ?? '',
+    };
+  })()`)
+  assert.equal(sug1Hover.open, true, 'hovering a suggestion row expands its full note')
+  assert.equal(sug1Hover.content, sug1.content)
+  await capture('suggestions-hover')
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 })
+  await sleep(220)
+
+  // Click sug-1 to pin open, then inline edit + Save on sug-1.
+  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-1"] .diary-suggest-main').click()`)
+  await sleep(200)
+  assert.equal(await page.evaluate(`document.querySelector('[data-suggestion-id="sug-1"]').classList.contains('pinned')`), true)
+  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-1"] .diary-suggest-edit-btn').click()`)
   await sleep(100)
   await page.evaluate(`(() => {
     const item = document.querySelector('[data-suggestion-id="sug-1"]');
@@ -2730,6 +3070,7 @@ async function playDiaryScenario(page, capture, setWidth) {
   await recv({ v: 1, type: 'diary.suggestions', suggestions: [sug2] })
   await sleep(150)
   assert.equal(await page.evaluate(`document.querySelectorAll('.diary-suggest-item').length`), 1)
+  assert.equal(await page.evaluate(`document.querySelectorAll('#diary-suggest-card .diary-suggest-head').length`), 0, 'single suggestion omits redundant card header')
 
   // Confirm card temporarily hides suggestions without losing them.
   await recv({ v: 1, type: 'chat.done', sessionId: 'session-preview0001', text: 'BLOCKED — confirm', timings: { totalMs: 400 }, confirm: { action: 'Submit form', target: 'Submit button' } })
@@ -2740,17 +3081,25 @@ async function playDiaryScenario(page, capture, setWidth) {
   await sleep(150)
   assert.equal(await page.evaluate(`document.getElementById('diary-suggest-card').classList.contains('hidden')`), false, 'suggestion card returns once confirm card clears')
 
-  // Narrow 280px check on suggestion card.
+  // Narrow 280px check on suggestion card (both collapsed and pinned).
   await setWidth(280)
-  const narrowCard = await page.evaluate(`(() => {
+  const narrowCardCollapsed = await page.evaluate(`(() => {
     const card = document.getElementById('diary-suggest-card');
     return { scrollWidth: card.scrollWidth, clientWidth: card.clientWidth };
   })()`)
-  assert.ok(narrowCard.scrollWidth <= narrowCard.clientWidth + 1, `suggestion card fits 280px (${JSON.stringify(narrowCard)})`)
+  assert.ok(narrowCardCollapsed.scrollWidth <= narrowCardCollapsed.clientWidth + 1, `suggestion card fits 280px collapsed (${JSON.stringify(narrowCardCollapsed)})`)
+  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-2"] .diary-suggest-main').click()`)
+  await sleep(220)
+  const narrowCardPinned = await page.evaluate(`(() => {
+    const card = document.getElementById('diary-suggest-card');
+    return { scrollWidth: card.scrollWidth, clientWidth: card.clientWidth };
+  })()`)
+  assert.ok(narrowCardPinned.scrollWidth <= narrowCardPinned.clientWidth + 1, `suggestion card fits 280px pinned (${JSON.stringify(narrowCardPinned)})`)
+  await capture('suggestions-narrow')
   await setWidth(420)
 
   // Dismiss remaining suggestion.
-  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-2"] .diary-suggest-actions button:first-child').click()`)
+  await page.evaluate(`document.querySelector('[data-suggestion-id="sug-2"] .diary-suggest-dismiss').click()`)
   await sleep(150)
   assert.equal((await sentOf('diary.suggestion.dismiss')).at(-1).id, 'sug-2')
   await recv({ v: 1, type: 'diary.suggestions', suggestions: [] })
@@ -3482,6 +3831,23 @@ async function main() {
     assert.equal(meter.turns, '0 turns')
     assert.equal(meter.reasoningHidden, true)
     assert.match(meter.since, /first recorded turn/u)
+
+    const legacyUsage = {
+      version: 1,
+      turns: 116,
+      inputTokens: 9_026_930,
+      outputTokens: 532_817,
+      cacheReadTokens: 173_489_424,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 183_049_171,
+      startedAt: '2026-11-18T15:02:24.416Z',
+      updatedAt: '2026-11-22T02:26:17.742Z',
+    }
+    await recv({ v: 1, type: 'usage.updated', lifetimeUsage: legacyUsage })
+    meter = await readMeter()
+    assert.equal(meter.cost, '~$2.19')
+    assert.match(meter.costTitle, /Estimated from token counts/u)
 
     await recv({ v: 1, type: 'usage.updated', lifetimeUsage: usage })
     await showMeter()

@@ -338,3 +338,78 @@ test('a duplicated browser result keeps one full copy and references the rest by
   assert.match(store.summary(), /browser_click|click/)
   await store.close()
 })
+
+test('async screenshot persistence writes files by flush/exportBundle and rolls back failures cleanly', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'crazyagent-async-shot-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let releaseWrite
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  const writes = []
+  const store = new LogStore({
+    root: join(root, 'logs'),
+    runId: 'run-async',
+    secret: SECRET,
+    writeScreenshotFile: async (path, bytes) => {
+      writes.push({ path, bytes })
+      await gate
+      await writeFile(path, bytes)
+    },
+  })
+  await store.init()
+  store.turnStart('turn-async', 'snap', {})
+  store.recordBridge({
+    direction: 'in',
+    role: 'ui',
+    frame: {
+      v: 1,
+      type: 'browser.result',
+      id: 'cmd-async',
+      callId: 'call-async',
+      turnId: 'turn-async',
+      ok: true,
+      result: { op: 'snapshot', image: { data: IMAGE_B64, mimeType: 'image/jpeg', width: 2, height: 2 } },
+    },
+  })
+  assert.equal(writes.length, 0)
+  const flushing = store.flush()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(writes.length, 1)
+  releaseWrite()
+  await flushing
+  assert.equal(existsSync(writes[0].path), true)
+  const bundle = await store.exportBundle({ includeScreenshots: true })
+  const entries = unzipSync(Buffer.from(bundle.base64, 'base64'))
+  assert.ok(entries[`screenshots/${store.screenshotFiles[0].name}`])
+  await store.close()
+
+  const rootFail = await mkdtemp(join(tmpdir(), 'crazyagent-async-shot-fail-'))
+  t.after(() => rm(rootFail, { recursive: true, force: true }))
+  const failing = new LogStore({
+    root: join(rootFail, 'logs'),
+    runId: 'run-async-fail',
+    secret: SECRET,
+    writeScreenshotFile: async () => {
+      throw new Error('disk full simulated')
+    },
+  })
+  await failing.init()
+  failing.turnStart('turn-fail', 'snap', {})
+  failing.recordBridge({
+    direction: 'in',
+    role: 'ui',
+    frame: {
+      v: 1,
+      type: 'browser.result',
+      id: 'cmd-fail',
+      callId: 'call-fail',
+      turnId: 'turn-fail',
+      ok: true,
+      result: { op: 'snapshot', image: { data: IMAGE_B64, mimeType: 'image/jpeg', width: 2, height: 2 } },
+    },
+  })
+  await failing.close()
+  assert.equal(failing.screenshotFiles.length, 0)
+  assert.equal(failing.counts.screenshots, 0)
+  const events = await readEvents(failing)
+  assert.ok(events.some(e => e.type === 'signal' && e.data?.code === 'SCREENSHOT_SAVE_FAILED' && /disk full simulated/.test(e.data?.message ?? '')))
+})

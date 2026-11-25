@@ -12,14 +12,15 @@ import { textStreamDeltaAction, hasLeakedReplyRow, removeLeakedReplyRows } from 
 import { ClientLogger } from './logger.js'
 import { renderMarkdown } from './markdown.js'
 import { createPlanPanelModel, renderPlanPanel } from './plan-panel.js'
-import { watchNotice, watchNoticeFromOpen, renderWatchRow, renderWatchCard, watchIsActionable } from './watch-row.js'
+import { watchNotice, watchNoticeFromOpen, watchStatus as normalizeWatchStatus, renderWatchRow, renderWatchCard, updateWatchCardTiming, watchIsActionable } from './watch-row.js'
 import { PROTOCOL_VERSION, truncate, errorMessage, formatBytes } from './protocol.js'
 import { matchSlashCommands, nextSlashIndex, resolveSlashCommand, slashQuery } from './slash.js'
 import { completedUpdateNotice, settingsUpdateAction, settingsUpdateDetails, updateNotice } from './update-notice.js'
-import { formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage } from './usage-meter.js'
+import { formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage, resolveLifetimeCost } from './usage-meter.js'
 import { DIARY_CONTENT_MAX_CHARS, filterDiaryEntries, formatDiaryAppliedText, formatDiaryHeaderPill, mergeDiaryAppliedEntries, normalizeDiarySnapshot, normalizeDiarySuggestions, parseSitesInput, siteFromTabUrl } from './diary-panel.js'
 import { createInteractiveAuraState, createSpeechAuraState, estimateCaretFocusX, measureAudioFrame, stepInteractiveAura, stepSpeechAura, transcriptImpulse } from './speech-aura.js'
 import { browserErrorSummary, browserResultSummary, browserRunningText, chatErrorSummary, reasoningActivityText, toolResultSummary, toolRunningText } from './activity-presenter.js'
+import { createStreamBatcher } from './stream-batcher.js'
 
 const SETTINGS_KEY = 'crazyagent.settings'
 const EXECUTOR_CLAIM_TIMEOUT_MS = 15_000
@@ -53,6 +54,10 @@ let attachedImages = []
 let marathonState = { enabled: false, sessionId: null, since: null, origin: null, plan: null, watcher: { active: false, checks: 0, lastCheckAt: null, lastVerdict: null } }
 /** The open watch alert mirrored from chat.watch (null when none); amber chip. */
 let watchAlert = null
+let watchStatusState = null
+let watchHistory = []
+let watchCardPinned = false
+let watchTimingTimer = null
 /** @type {Array<{id: string, text: string, images: Array<{name: string, size: number, mimeType: string, data: string}>}>} */
 let queuedMessages = []
 let dictation = null
@@ -85,7 +90,10 @@ let bannerAction = () => {}
 let updateNoticePrefs = { completed: '', dismissed: '' }
 let companionVersion = ''
 let updateStatus = null
+const UPDATE_ACTION_TIMEOUT_MS = 12_000
 let updateActionPending = false
+let manualUpdateSupported = false
+let updateActionTimer = null
 let updateActionFeedback = ''
 let updateActionFeedbackTone = 'muted'
 let lifetimeUsage = normalizeLifetimeUsage(null)
@@ -121,11 +129,14 @@ let diaryDeleteConfirmId = null
 const DIARY_REQUEST_TIMEOUT_MS = 8_000
 let companionHelloReceived = false
 let diarySupported = false
+/** @type {Array<{id: string, text: string}>} */
+let sessionRules = []
 let diaryBusy = false
 let diaryBusyTimer = null
 let diaryEditorAwaitingSave = false
 let diarySuggestEditingId = null
 const diarySuggestPendingIds = new Set()
+const diarySuggestPinnedIds = new Set()
 /** @type {{baseUrl: string, models: Array<Record<string, any>>, loading: boolean, error: string}} */
 let modelsState = { baseUrl: '', models: [], loading: false, error: '' }
 let latestContextTokens = 0
@@ -134,13 +145,44 @@ let pendingLlmConfig = null
 let setupPrompted = false
 let modelsTimer = null
 let activityTurnStart = 0
-/** @type {{entry: HTMLElement, textEl: HTMLElement, kind: string, id?: string} | null} */
+/** @type {{entry: HTMLElement, textEl: HTMLElement, kind: string, id?: string, toolName?: string} | null} */
 let lastStreamEntry = null
 let lastReasoningStreamText = ''
+let lastReasoningPolishedText = ''
+let lastReasoningDomText = ''
+let lastReasoningPolishAt = 0
+let lastReasoningIncremental = false
+let lastTextStreamText = ''
 let sawReasoningStream = false
 let sawTextStream = false
 /** The current reply stream leaked tool-call markup; drop its remaining deltas. */
 let textStreamSuppressed = false
+const cancelledCommandIds = new Set()
+const streamBatcher = createStreamBatcher({
+  schedule: cb => {
+    let done = false
+    let rafId = null
+    let timerId = null
+    const run = () => {
+      if (done) return
+      done = true
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      if (timerId !== null) clearTimeout(timerId)
+      cb()
+    }
+    rafId = requestAnimationFrame(run)
+    timerId = setTimeout(run, 80)
+    return { rafId, timerId }
+  },
+  cancelSchedule: handle => {
+    if (!handle) return
+    if (handle.rafId !== null) cancelAnimationFrame(handle.rafId)
+    if (handle.timerId !== null) clearTimeout(handle.timerId)
+  },
+  onFlush: (kind, text) => {
+    appendStreamActivity(kind, text)
+  },
+})
 let liveClockTimer = null
 let turnNumber = 0
 /** @type {{number: number, startedAt: number, root: HTMLElement, divider: HTMLElement, durationEl: HTMLElement, stepCount: number, totalMs: number | null, done: boolean} | null} */
@@ -309,6 +351,7 @@ const els = {
   messageQueue: $('message-queue'),
   marathonMode: $('marathon-mode'),
   marathonModeCancel: $('marathon-mode-cancel'),
+  sessionRulesBar: $('session-rules-bar'),
   promptRail: $('prompt-rail'),
   promptRailList: $('prompt-rail-list'),
   promptRailPopup: $('prompt-rail-popup'),
@@ -737,6 +780,9 @@ function applyMarathonState(value) {
     },
   }
   if (!marathonState.enabled && watchAlert?.kind === 'ended-incomplete') {
+    watchCardPinned = false
+    watchStatusState = null
+    stopWatchTimingTimer()
     syncWatchAlert(null)
     return
   }
@@ -763,11 +809,85 @@ function watchActionHandlers(notice) {
   }
 }
 
+function stopWatchTimingTimer() {
+  if (watchTimingTimer === null) return
+  clearInterval(watchTimingTimer)
+  watchTimingTimer = null
+}
+
+function renderWatchBar() {
+  if (!els.watchCard) return
+  renderWatchCard(
+    els.watchCard,
+    watchAlert,
+    {
+      ...watchActionHandlers(watchAlert),
+      onTogglePin: () => {
+        watchCardPinned = !watchCardPinned
+        els.watchCard.classList.toggle('pinned', watchCardPinned)
+      },
+    },
+    {
+      status: watchStatusState,
+      history: watchHistory,
+      pinned: watchCardPinned,
+    },
+  )
+  const visible = !els.watchCard.classList.contains('hidden')
+  if (visible) {
+    if (watchTimingTimer === null) {
+      watchTimingTimer = setInterval(() => {
+        if (!els.watchCard || els.watchCard.classList.contains('hidden')) {
+          stopWatchTimingTimer()
+          return
+        }
+        updateWatchCardTiming(els.watchCard, watchAlert, watchStatusState)
+      }, 1000)
+    }
+  } else {
+    stopWatchTimingTimer()
+  }
+}
+
 /** Keep the pinned sidebar watch card and marathon chip in sync with the active alert. */
 function syncWatchAlert(notice) {
   watchAlert = watchIsActionable(notice) ? notice : null
-  renderWatchCard(els.watchCard, watchAlert, watchActionHandlers(watchAlert))
+  if (watchAlert === null) watchCardPinned = false
+  renderWatchBar()
   renderMarathonChip()
+}
+
+function applyWatchStatus(frameOrRaw) {
+  watchStatusState = normalizeWatchStatus(frameOrRaw)
+  renderWatchBar()
+}
+
+function recordWatchHistory(notice) {
+  const existing = watchHistory.findIndex(item => item.id === notice.id)
+  const entry = {
+    id: notice.id,
+    kind: notice.kind,
+    state: notice.state,
+    at: notice.at,
+    reason: notice.reason,
+    steerId: notice.steer?.id ?? null,
+    steerText: notice.steer?.text ?? null,
+  }
+  if (notice.state === 'open') {
+    if (existing >= 0) {
+      const prev = watchHistory[existing]
+      if (entry.steerText && (prev.steerId !== entry.steerId || prev.steerText !== entry.steerText)) {
+        watchHistory.push(entry)
+      } else {
+        watchHistory[existing] = entry
+      }
+    } else {
+      watchHistory.push(entry)
+    }
+  } else {
+    watchHistory.push(entry)
+  }
+  if (watchHistory.length > 20) watchHistory = watchHistory.slice(-20)
 }
 
 /**
@@ -785,6 +905,84 @@ function toggleMarathon() {
   logger.log('ui.marathon.toggle', { enabled }, 'info')
 }
 
+function normalizeSessionRules(list) {
+  if (!Array.isArray(list)) return []
+  const out = []
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    if (typeof entry.id !== 'string' || entry.id.length === 0) continue
+    if (typeof entry.text !== 'string' || entry.text.trim().length === 0) continue
+    out.push({ id: entry.id, text: entry.text.trim() })
+  }
+  return out
+}
+
+function applySessionRules(list) {
+  sessionRules = normalizeSessionRules(list)
+  renderSessionRules()
+}
+
+function removePinnedRule(id) {
+  if (!connected) {
+    toast('Not connected to the companion')
+    return
+  }
+  if (sendFrame({ v: PROTOCOL_VERSION, type: 'session_rules.remove', id })) {
+    logger.log('ui.session_rules.remove', { id }, 'info')
+  }
+}
+
+function renderSessionRules() {
+  if (!els.sessionRulesBar) return
+  els.sessionRulesBar.replaceChildren()
+  els.sessionRulesBar.classList.toggle('hidden', sessionRules.length === 0)
+  if (sessionRules.length === 0) return
+
+  const badge = document.createElement('span')
+  badge.className = 'session-rules-badge'
+  badge.textContent = 'Pinned'
+  els.sessionRulesBar.appendChild(badge)
+
+  for (const rule of sessionRules) {
+    const chip = document.createElement('span')
+    chip.className = 'session-rule-chip'
+    chip.dataset.ruleId = rule.id
+
+    const label = document.createElement('span')
+    label.className = 'session-rule-text'
+    label.textContent = rule.text
+    label.title = rule.text
+
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.className = 'session-rule-remove'
+    remove.textContent = '×'
+    remove.title = `Unpin rule: ${rule.text}`
+    remove.setAttribute('aria-label', `Unpin rule ${rule.text}`)
+    remove.addEventListener('click', () => removePinnedRule(rule.id))
+
+    chip.append(label, remove)
+    els.sessionRulesBar.appendChild(chip)
+  }
+}
+
+function parsePinUiCommand(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  const addMatch = /^\/pin\s+([\s\S]+)$/iu.exec(trimmed)
+  if (addMatch !== null) {
+    const ruleText = addMatch[1].trim()
+    if (ruleText.length > 0) return { action: 'add', text: ruleText }
+  }
+  if (/^\/unpin(?:\s+all)?$/iu.test(trimmed)) return { action: 'clear' }
+  const removeMatch = /^\/unpin\s+(\d+)$/iu.exec(trimmed)
+  if (removeMatch !== null) {
+    const index = Number(removeMatch[1])
+    if (Number.isSafeInteger(index) && index >= 1) return { action: 'remove', index }
+  }
+  return null
+}
+
 /**
  * A watch notice. Render/update a durable transcript row at the turn root
  * (never inside a collapsible step body) and mirror actionable alerts into the
@@ -796,16 +994,33 @@ function handleWatch(frame) {
   const notice = watchNotice(frame)
   if (notice === null) return
   logger.log('chat.watch', { id: notice.id, kind: notice.kind, state: notice.state, source: notice.source }, notice.state === 'open' ? 'warn' : 'info')
+  recordWatchHistory(notice)
+  const container = currentTurn?.root ?? els.activityLog
+  if (watchIsActionable(notice)) {
+    for (const prevRow of container.querySelectorAll('.watch-row.alert')) {
+      if (prevRow.dataset.watchId !== notice.id) {
+        prevRow.classList.remove('alert')
+        prevRow.classList.add('collapsed')
+      }
+    }
+  }
   let root = els.activityLog.querySelector(`.watch-row[data-watch-id="${CSS.escape(notice.id)}"]`)
   if (!root) {
     root = document.createElement('div')
     // Place on the turn root (sibling of .agent-turn-steps), never inside
     // currentStep.bodyEl, so collapsing a completed step never hides the row.
-    ;(currentTurn?.root ?? els.activityLog).appendChild(root)
+    container.appendChild(root)
     enterRow(root)
   }
-  renderWatchRow(root, notice, watchActionHandlers(notice))
-  syncWatchAlert(watchIsActionable(notice) ? notice : null)
+  const steerCount = watchHistory.filter(item => item.id === notice.id && item.steerText).length
+  renderWatchRow(root, notice, { steerCount })
+  const nextAlert = watchIsActionable(notice)
+    ? notice
+    : (watchAlert && watchAlert.id !== notice.id ? watchAlert : null)
+  if (!watchIsActionable(notice) && watchStatusState && (!notice.turnId || !watchStatusState.turnId || watchStatusState.turnId === notice.turnId)) {
+    watchStatusState = null
+  }
+  syncWatchAlert(nextAlert)
   if (notice.state === 'open' && notice.kind !== 'info') {
     els.activityLatest.textContent = activityPreview(`Watch: ${notice.reason}`)
     scrollActivity()
@@ -830,7 +1045,16 @@ function executeSlashCommand(command) {
     openModelMenu()
     return
   }
-  if (command.id === 'marathon') toggleMarathon()
+  if (command.id === 'marathon') {
+    toggleMarathon()
+    return
+  }
+  if (command.id === 'pin') {
+    els.input.value = '/pin '
+    resizeInput()
+    els.input.focus({ preventScroll: true })
+    els.input.setSelectionRange(els.input.value.length, els.input.value.length)
+  }
 }
 
 function formatFileSize(bytes) {
@@ -1357,6 +1581,7 @@ function handleModelsResult(frame) {
   }
   fillModelOptions()
   renderProviderStatus()
+  renderLifetimeUsage()
   logger.log('llm.models.result', { ok: true, count: modelsState.models.length, baseUrl: modelsState.baseUrl }, 'info')
 }
 
@@ -1382,6 +1607,7 @@ function handleLlmConfigured(frame) {
   renderEffortStatus()
   if (frame.dsh?.state) dshState = frame.dsh.state
   renderProviderStatus()
+  renderLifetimeUsage()
   if (frame.ok === true) {
     hideBanner()
     void saveSettings()
@@ -1457,6 +1683,15 @@ function setUsageMetric(element, value) {
   element.title = `${value.toLocaleString('en-US')} tokens`
 }
 
+function activeModelPricing() {
+  const catalogModel = modelsState.models.find(item => item.id === llmState.model?.id)
+  const catalogPricing = catalogModel?.pricing
+  if (catalogPricing && (Number.isFinite(Number(catalogPricing.prompt)) || Number.isFinite(Number(catalogPricing.completion)))) {
+    return catalogPricing
+  }
+  return llmState.model?.pricing ?? null
+}
+
 function renderLifetimeUsage() {
   const usage = lifetimeUsage
   const segments = lifetimeUsageSegments(usage)
@@ -1465,10 +1700,17 @@ function renderLifetimeUsage() {
   els.settingsUsageTotal.textContent = formatCompactTokenCount(usage.totalTokens)
   els.settingsUsageTotal.title = `${usage.totalTokens.toLocaleString('en-US')} total agent tokens`
   if (els.settingsUsageCost) {
-    els.settingsUsageCost.textContent = formatUsdCost(usage.totalCostUsd)
-    els.settingsUsageCost.title = usage.totalCostUsd > 0
-      ? `Estimated total cost: $${usage.totalCostUsd.toFixed(6)} USD (OpenRouter model rates)`
-      : 'Estimated total cost: $0.00 USD'
+    const resolved = resolveLifetimeCost(usage, activeModelPricing())
+    els.settingsUsageCost.textContent = `${resolved.estimated && resolved.costUsd > 0 ? '~' : ''}${formatUsdCost(resolved.costUsd)}`
+    if (resolved.estimated && resolved.costUsd > 0) {
+      els.settingsUsageCost.title = `Estimated from token counts using current model rates: $${resolved.costUsd.toFixed(6)} USD`
+    } else if (resolved.costUsd > 0) {
+      els.settingsUsageCost.title = `Estimated total cost: $${resolved.costUsd.toFixed(6)} USD (OpenRouter model rates)`
+    } else if (usage.totalTokens > 0 && !resolved.hasRates) {
+      els.settingsUsageCost.title = 'Select or load a model with pricing to estimate token cost'
+    } else {
+      els.settingsUsageCost.title = 'Estimated total cost: $0.00 USD'
+    }
   }
   setUsageMetric(els.settingsUsageInput, usage.inputTokens)
   setUsageMetric(els.settingsUsageCacheRead, usage.cacheReadTokens)
@@ -1667,10 +1909,27 @@ function saveUpdateNoticePrefs() {
   void chrome.storage.local.set({ [UPDATE_NOTICE_PREFS_KEY]: updateNoticePrefs }).catch(() => {})
 }
 
+function setUpdateActionPending(nextPending) {
+  if (updateActionTimer !== null) {
+    clearTimeout(updateActionTimer)
+    updateActionTimer = null
+  }
+  updateActionPending = nextPending === true
+  if (!updateActionPending) return
+  updateActionTimer = setTimeout(() => {
+    updateActionTimer = null
+    if (!updateActionPending) return
+    updateActionPending = false
+    updateActionFeedback = 'Update check timed out. Check your connection or restart the companion.'
+    updateActionFeedbackTone = 'error'
+    renderSettingsAbout()
+  }, UPDATE_ACTION_TIMEOUT_MS)
+}
+
 function applyUpdateStatus(status) {
   if (status !== undefined) updateStatus = status
   if (status?.state && status.state !== 'checking') {
-    updateActionPending = false
+    setUpdateActionPending(false)
     updateActionFeedback = ''
   }
   renderSettingsAbout()
@@ -1867,6 +2126,7 @@ function connect() {
 
   socket.onopen = () => {
     if (ws !== socket) return
+    cancelledCommandIds.clear()
     logger.log('bridge.open', { bridgeUrl: settings.bridgeUrl }, 'info')
     sendFrame({
       v: PROTOCOL_VERSION,
@@ -1920,7 +2180,8 @@ function connect() {
     setDiaryBusy(false)
     diaryEditorAwaitingSave = false
     diarySuggestPendingIds.clear()
-    updateActionPending = false
+    manualUpdateSupported = false
+    setUpdateActionPending(false)
     updateActionFeedback = ''
     if (!els.settingsModal.classList.contains('hidden')) renderSettingsAbout()
     if (!els.diaryModal.classList.contains('hidden')) renderDiaryModal()
@@ -2062,8 +2323,9 @@ function activityPreview(text, max = 190) {
 }
 
 function setActivityPhase(phase, state = 'online', latest) {
-  els.activityPhase.textContent = phase
-  els.activityDot.className = `dot ${state}`
+  if (els.activityPhase.textContent !== phase) els.activityPhase.textContent = phase
+  const dotClass = `dot ${state}`
+  if (els.activityDot.className !== dotClass) els.activityDot.className = dotClass
   if (latest !== undefined) {
     els.activityLatest.textContent = activityPreview(latest)
     els.activityLatest.title = String(latest ?? '')
@@ -2269,12 +2531,14 @@ function syncCompactTickerScroll(turn) {
 
 /** Stay pinned to the bottom for as long as new rows are still growing in. */
 function scrollActivity() {
-  if (currentTurn && !currentTurn.done) syncCompactTickerScroll(currentTurn)
   scrollFollowUntil = performance.now() + SCROLL_FOLLOW_MS
-  const body = currentStep?.bodyEl
-  if (body && body.scrollHeight - body.scrollTop - body.clientHeight < 32) scrollFollowBody = body
   if (scrollFollowFrame !== null) return
   const follow = () => {
+    if (currentTurn && !currentTurn.done) syncCompactTickerScroll(currentTurn)
+    const body = currentStep?.bodyEl
+    if (body && body !== scrollFollowBody && body.scrollHeight - body.scrollTop - body.clientHeight < 64) {
+      scrollFollowBody = body
+    }
     const feed = els.activityLog
     const target = feedScrollTarget()
     let settling = false
@@ -2489,6 +2753,12 @@ function startTurn(text, attachments = [], options = {}) {
   toolRows.clear()
   streamToolEntries.clear()
   browserRows.clear()
+  if (options.preserveWatch !== true) {
+    watchHistory = []
+    watchCardPinned = false
+    watchStatusState = null
+    renderWatchBar()
+  }
   if (!newChatDraft) els.activityEmpty?.classList.add('hidden')
 
   const divider = document.createElement('div')
@@ -2881,28 +3151,62 @@ function takeStreamedToolEntry(id) {
 
 function appendStreamActivity(kind, text) {
   if (typeof text !== 'string' || text.length === 0) return
+  if (kind === 'reasoning') {
+    sawReasoningStream = true
+    const prevLen = lastReasoningStreamText.length
+    lastReasoningStreamText = truncate(lastReasoningStreamText + text, 40_000)
+    const ts = performance.now()
+    let polished
+    if (lastReasoningStreamText.length <= 4_000 || prevLen === 0 || ts - lastReasoningPolishAt >= 250) {
+      polished = reasoningActivityText(lastReasoningStreamText)
+      lastReasoningPolishAt = ts
+      lastReasoningIncremental = false
+    } else {
+      polished = truncate(lastReasoningPolishedText + reasoningActivityText(text), 40_000)
+      lastReasoningIncremental = true
+    }
+    lastReasoningPolishedText = polished
+    if (lastStreamEntry !== null && lastStreamEntry.kind === 'reasoning') {
+      if (polished !== lastReasoningDomText) {
+        if (polished.startsWith(lastReasoningDomText) && polished.length < 40_000) {
+          appendStreamText(lastStreamEntry, polished.slice(lastReasoningDomText.length), polished)
+        } else {
+          const entry = lastStreamEntry.entry
+          const shownHeight = !reducedMotion.matches && !streamGlides.has(entry)
+            ? entry.getBoundingClientRect().height
+            : 0
+          lastStreamEntry.textEl.textContent = polished
+          glideStreamRow(entry, shownHeight)
+        }
+        lastReasoningDomText = polished
+      }
+      lastStreamEntry.entry.classList.add('streaming')
+    } else {
+      retireActiveStreamRow()
+      const created = pushActivity('reasoning', 'thinking', polished, { glide: true })
+      created.kind = 'reasoning'
+      created.entry.classList.add('streaming')
+      lastStreamEntry = created
+      lastReasoningDomText = polished
+      if (currentStep) setStepTitle(currentStep, 'Thinking…')
+    }
+    els.activityLatest.textContent = activityPreview(`thinking: ${polished.slice(0, 400)}`)
+    scrollActivity()
+    return
+  }
   if (lastStreamEntry !== null && lastStreamEntry.kind === kind) {
     appendStreamText(lastStreamEntry, text)
     lastStreamEntry.entry.classList.add('streaming')
   } else {
-    finalizeStreamActivity()
-    const label = kind === 'reasoning' ? 'thinking' : 'reply'
+    retireActiveStreamRow()
+    const label = 'reply'
     const created = pushActivity(kind, label, text, { glide: true })
     created.kind = kind
     created.entry.classList.add('streaming')
     lastStreamEntry = created
-    if (currentStep) setStepTitle(currentStep, kind === 'reasoning' ? 'Thinking…' : 'Responding…')
+    if (currentStep) setStepTitle(currentStep, 'Responding…')
   }
-  if (kind === 'reasoning') {
-    sawReasoningStream = true
-    lastReasoningStreamText = truncate(lastReasoningStreamText + text, 40_000)
-    const polished = reasoningActivityText(lastReasoningStreamText)
-    if (lastStreamEntry !== null && polished !== lastStreamEntry.textEl.textContent) {
-      lastStreamEntry.textEl.textContent = polished
-    }
-  }
-  const latest = kind === 'reasoning' ? reasoningActivityText(lastReasoningStreamText) : text
-  els.activityLatest.textContent = activityPreview(`${kind === 'reasoning' ? 'thinking' : 'assistant'}: ${latest}`)
+  els.activityLatest.textContent = activityPreview(`assistant: ${text.slice(0, 400)}`)
   scrollActivity()
 }
 
@@ -2910,12 +3214,17 @@ function appendStreamActivity(kind, text) {
  * Add streamed words to a row without re-laying out what is already there.
  * The new words fade in, and the row glides open to show them (`glideStreamRow`).
  */
-function appendStreamText(created, text) {
+function appendStreamText(created, text, totalText = lastTextStreamText) {
   const { entry, textEl } = created
-  const shownHeight = entry.getBoundingClientRect().height
-  if (textEl.textContent.length + text.length > 40_000) {
-    textEl.textContent = truncate(textEl.textContent + text, 40_000)
+  const shownHeight = !reducedMotion.matches && !streamGlides.has(entry)
+    ? entry.getBoundingClientRect().height
+    : 0
+  if (totalText.length >= 40_000) {
+    textEl.textContent = totalText
   } else {
+    if (textEl.childElementCount >= 120) {
+      textEl.textContent = textEl.textContent
+    }
     const chunk = document.createElement('span')
     chunk.className = 'stream-chunk'
     chunk.textContent = text
@@ -2990,7 +3299,21 @@ function stepStreamGlides(time) {
   streamGlideFrame = streamGlides.size > 0 ? requestAnimationFrame(stepStreamGlides) : null
 }
 
-function finalizeStreamActivity() {
+function retireActiveStreamRow() {
+  if (lastStreamEntry?.kind === 'reasoning') {
+    if (lastReasoningIncremental) {
+      const full = reasoningActivityText(lastReasoningStreamText)
+      if (full !== lastReasoningDomText) {
+        lastStreamEntry.textEl.textContent = full
+      }
+      lastReasoningPolishedText = full
+      lastReasoningIncremental = false
+    }
+    lastReasoningDomText = ''
+  }
+  if (lastStreamEntry?.kind === 'text') {
+    lastTextStreamText = ''
+  }
   for (const entry of els.activityLog.querySelectorAll('.activity-entry.streaming')) {
     entry.classList.remove('streaming')
     // Plain text again, so saved chats carry no per-chunk markup.
@@ -3002,7 +3325,14 @@ function finalizeStreamActivity() {
   textStreamSuppressed = false
 }
 
+function finalizeStreamActivity() {
+  streamBatcher.flush()
+  retireActiveStreamRow()
+  lastTextStreamText = ''
+}
+
 function clearActivity() {
+  streamBatcher.discard()
   fadeOutFeed()
   for (const child of [...els.activityLog.children]) {
     if (child !== els.activityEmpty) child.remove()
@@ -3013,6 +3343,11 @@ function clearActivity() {
   answerAnchor = null
   lastStreamEntry = null
   lastReasoningStreamText = ''
+  lastReasoningPolishedText = ''
+  lastReasoningDomText = ''
+  lastReasoningPolishAt = 0
+  lastReasoningIncremental = false
+  lastTextStreamText = ''
   sawReasoningStream = false
   sawTextStream = false
   liveClockTimer !== null && stopLiveClocks()
@@ -3080,13 +3415,19 @@ function handleActivity(frame) {
       finalizeStreamActivity()
       sawReasoningStream = false
       lastReasoningStreamText = ''
+      lastReasoningPolishedText = ''
+      lastReasoningDomText = ''
+      lastReasoningPolishAt = 0
+      lastReasoningIncremental = false
+      lastTextStreamText = ''
       sawTextStream = false
       setActivityPhase('Thinking…', 'busy')
       beginStep(frame)
       return
     case 'reasoning':
+      sawReasoningStream = true
       setActivityPhase('Thinking…', 'busy')
-      appendStreamActivity('reasoning', frame.text)
+      streamBatcher.push('reasoning', frame.text)
       return
     case 'text': {
       // A dead step can stream its tool call as literal DSML markup. Match on
@@ -3094,11 +3435,12 @@ function handleActivity(frame) {
       // markup render: drop the row at once (no fade-out that shows it) and
       // discard the rest of this stream. The ending still arrives as a
       // BLOCKED answer or a chat.error, never as the markup itself.
-      const priorText = lastStreamEntry !== null && lastStreamEntry.kind === 'text' ? lastStreamEntry.textEl.textContent : ''
-      const action = textStreamDeltaAction(priorText, frame.text, textStreamSuppressed)
+      const action = textStreamDeltaAction(lastTextStreamText, frame.text, textStreamSuppressed)
       if (action === 'drop') return
       if (action === 'suppress') {
         textStreamSuppressed = true
+        streamBatcher.discard()
+        lastTextStreamText = ''
         if (lastStreamEntry !== null && lastStreamEntry.kind === 'text') {
           endStreamGlide(lastStreamEntry.entry)
           lastStreamEntry.entry.remove()
@@ -3109,12 +3451,15 @@ function handleActivity(frame) {
         removeRow(activityContainer().querySelector(':scope > .thinking-wait:not(.leaving)'))
         return
       }
+      lastTextStreamText = truncate(lastTextStreamText + frame.text, 40_000)
       sawTextStream = true
       setActivityPhase('Responding…', 'busy')
-      appendStreamActivity('text', frame.text)
+      streamBatcher.push('text', frame.text)
       return
     }
     case 'tool-call-delta': {
+      const sameTool = lastStreamEntry !== null && lastStreamEntry.kind === 'tool' && lastStreamEntry.id === frame.id
+      if (sameTool && (!frame.name || lastStreamEntry.toolName === frame.name)) return
       const label = toolLabel(frame.name)
       const running = toolRunningText(frame.name)
       setActivityPhase(running, 'busy')
@@ -3122,15 +3467,20 @@ function handleActivity(frame) {
         setStepTitle(currentStep, running)
         setStepKind(currentStep, toolKind(frame.name))
       }
-      if (lastStreamEntry === null || lastStreamEntry.kind !== 'tool' || lastStreamEntry.id !== frame.id) {
+      if (!sameTool) {
         finalizeStreamActivity()
         const created = pushActivity('tool', label, running)
         created.kind = 'tool'
         created.id = frame.id
+        created.toolName = frame.name
         lastStreamEntry = created
         if (typeof frame.id === 'string') streamToolEntries.set(frame.id, created)
+        scrollActivity()
+      } else {
+        lastStreamEntry.toolName = frame.name
+        lastStreamEntry.kindEl.textContent = label
+        lastStreamEntry.textEl.textContent = running
       }
-      scrollActivity()
       return
     }
     case 'usage': {
@@ -3153,6 +3503,7 @@ function handleActivity(frame) {
       return
     case 'reasoning-committed':
       if (sawReasoningStream) return
+      finalizeStreamActivity()
       setActivityPhase('Thinking…', 'busy')
       pushActivity('reasoning', 'thinking', reasoningActivityText(frame.text))
       return
@@ -3191,6 +3542,7 @@ function handleFrame(frame) {
     case 'chat.hello':
       companionHelloReceived = true
       diarySupported = frame.diary !== null && typeof frame.diary === 'object'
+      manualUpdateSupported = frame.manualUpdate === true
       dshState = frame.dsh?.state ?? 'unknown'
       if (typeof frame.companion === 'string') companionVersion = frame.companion
       if (frame.llm && typeof frame.llm === 'object') llmState = { ...llmState, ...frame.llm }
@@ -3210,11 +3562,17 @@ function handleFrame(frame) {
       }
       // The hello carries the authoritative switch state and open watch alert (reconnect resync).
       applyMarathonState(frame.marathon)
-      syncWatchAlert(watchNoticeFromOpen(frame.watch?.open))
+      watchHistory = []
+      watchCardPinned = false
+      const helloWatchOpen = watchNoticeFromOpen(frame.watch?.open)
+      if (helloWatchOpen) recordWatchHistory(helloWatchOpen)
+      watchStatusState = normalizeWatchStatus(frame.watchStatus)
+      syncWatchAlert(helloWatchOpen)
       applyUpdateStatus(frame.update)
       applyLifetimeUsage(frame.lifetimeUsage)
       applyDiarySnapshot(frame.diary)
       applyDiarySuggestions(frame.diarySuggestions)
+      applySessionRules(frame.sessionRules)
       if (llmState.model?.id) {
         settings.modelId = llmState.model.id
         els.sessionInfo.dataset.model = llmState.model.id
@@ -3266,7 +3624,7 @@ function handleFrame(frame) {
         newChatOnNextConnect = false
         if (!busy && !stopping) {
           logger.log('chat.turn.attached', { origin: runningTurn.origin, turnId: runningTurn.turnId }, 'info')
-          startForeignTurn(runningTurn)
+          startForeignTurn(runningTurn, { preserveWatch: true })
         }
       } else if (newChatOnNextConnect) newChat()
       refreshStatus()
@@ -3320,7 +3678,7 @@ function handleFrame(frame) {
       applyUpdateStatus(frame.update)
       return
     case 'update.result':
-      updateActionPending = false
+      setUpdateActionPending(false)
       if (frame.update) applyUpdateStatus(frame.update)
       if (frame.ok === false && typeof frame.error === 'string' && frame.error.length > 0) {
         updateActionFeedback = frame.error
@@ -3336,8 +3694,20 @@ function handleFrame(frame) {
     case 'chat.watch':
       handleWatch(frame)
       return
+    case 'watch.status':
+      applyWatchStatus(frame)
+      return
     case 'browser.command':
       void handleBrowserCommand(frame)
+      return
+    case 'browser.cancel':
+      if (typeof frame.id === 'string' && frame.id.length > 0) {
+        cancelledCommandIds.add(frame.id)
+        if (cancelledCommandIds.size > 200) {
+          const oldest = cancelledCommandIds.values().next().value
+          if (oldest !== undefined) cancelledCommandIds.delete(oldest)
+        }
+      }
       return
     case 'llm.models.result':
       handleModelsResult(frame)
@@ -3371,6 +3741,12 @@ function handleFrame(frame) {
     case 'diary.suggestions':
       diarySupported = true
       applyDiarySuggestions(frame.suggestions)
+      return
+    case 'session_rules.state':
+      applySessionRules(frame.rules)
+      if (frame.ok === false && typeof frame.error === 'string' && frame.error.length > 0) {
+        toast(frame.error)
+      }
       return
     case 'log.stats.result':
       renderLogStats(frame.stats)
@@ -3687,6 +4063,11 @@ function beginUserTurn(text, attachments = [], options = {}) {
   sawReasoningStream = false
   sawTextStream = false
   lastReasoningStreamText = ''
+  lastReasoningPolishedText = ''
+  lastReasoningDomText = ''
+  lastReasoningPolishAt = 0
+  lastReasoningIncremental = false
+  lastTextStreamText = ''
   finalizeStreamActivity()
   setActivityPhase('Sending…', 'busy')
   startTurn(text, attachments, options)
@@ -3720,12 +4101,17 @@ function handleForeignPrompt(frame) {
 }
 
 /** @param {{text: string, attachments: Array<{name: string}>, label: string, origin: string}} prompt */
-function startForeignTurn(prompt) {
+function startForeignTurn(prompt, options = {}) {
   pendingForeignPrompt = null
   clearTimeout(queueDispatchTimer)
   queueDispatchTimer = null
   void beginDebuggerRun().catch(() => {})
-  beginUserTurn(prompt.text, prompt.attachments, { originLabel: prompt.label, origin: prompt.origin, marathon: prompt.marathon ?? marathonState.enabled })
+  beginUserTurn(prompt.text, prompt.attachments, {
+    originLabel: prompt.label,
+    origin: prompt.origin,
+    marathon: prompt.marathon ?? marathonState.enabled,
+    preserveWatch: options.preserveWatch === true,
+  })
   setActivityPhase('Working…', 'busy')
   setBusy(true)
   setStatus('busy', 'Working…')
@@ -3919,6 +4305,27 @@ function updateFooter() {
 async function handleBrowserCommand(frame) {
   const command = frame.command ?? {}
   const op = String(command.op ?? '')
+  if (typeof frame.id === 'string' && cancelledCommandIds.delete(frame.id)) {
+    logger.log('browser.command.skipped', {
+      commandId: frame.id,
+      callId: frame.callId,
+      turnId: frame.turnId,
+      op,
+      reason: 'cancelled',
+    }, 'info')
+    return
+  }
+  if (Number.isFinite(frame.deadlineAt) && Date.now() >= frame.deadlineAt) {
+    logger.log('browser.command.skipped', {
+      commandId: frame.id,
+      callId: frame.callId,
+      turnId: frame.turnId,
+      op,
+      reason: 'expired',
+      expiredByMs: Date.now() - frame.deadlineAt,
+    }, 'warn')
+    return
+  }
   const args = command.args && typeof command.args === 'object' ? command.args : {}
   const started = now()
   // Auto-capture outcomes stay in the debug log rather than the conversation.
@@ -4709,6 +5116,28 @@ function sendMessage() {
   }
   const text = els.input.value.trim()
   const images = attachedImages
+  const pinCommand = images.length === 0 ? parsePinUiCommand(text) : null
+  if (pinCommand !== null) {
+    if (newChatDraft) {
+      toast('Wait for the running session to finish')
+      return
+    }
+    if (!connected) {
+      showBanner('Not connected to the companion. Start it with npm run dev and reconnect.', 'Reconnect', () => connect())
+      return
+    }
+    const frame = pinCommand.action === 'add'
+      ? { v: PROTOCOL_VERSION, type: 'session_rules.add', text: pinCommand.text }
+      : pinCommand.action === 'remove'
+        ? { v: PROTOCOL_VERSION, type: 'session_rules.remove', index: pinCommand.index }
+        : { v: PROTOCOL_VERSION, type: 'session_rules.clear' }
+    if (sendFrame(frame)) {
+      logger.log('ui.session_rules.command', { action: pinCommand.action }, 'info')
+      clearComposerDraft()
+      els.input.focus({ preventScroll: true })
+    }
+    return
+  }
   if (text.length === 0 && images.length === 0) {
     // Enter (or Send) on a blank composer sends the first queued message:
     // immediately when idle, or as a steer while a turn is running — the same
@@ -4821,10 +5250,16 @@ function clearChat() {
   // The marathon chip is companion-owned: it clears when marathon.state off
   // arrives after chat.new, never optimistically here. The local watch-alert
   // mirror and pinned card clear with the transcript (rows removed by clearActivity).
+  watchHistory = []
+  watchCardPinned = false
+  watchStatusState = null
+  stopWatchTimingTimer()
   syncWatchAlert(null)
   diarySuggestions = []
+  applySessionRules([])
   diarySuggestEditingId = null
   diarySuggestPendingIds.clear()
+  diarySuggestPinnedIds.clear()
   renderDiarySuggestCard()
   els.app.classList.remove('new-chat-draft')
   clearTimeout(queueDispatchTimer)
@@ -4973,6 +5408,9 @@ function applyDiarySuggestions(value) {
   diarySuggestions = normalizeDiarySuggestions(value)
   for (const id of [...diarySuggestPendingIds]) {
     if (!diarySuggestions.some(item => item.id === id)) diarySuggestPendingIds.delete(id)
+  }
+  for (const id of [...diarySuggestPinnedIds]) {
+    if (!diarySuggestions.some(item => item.id === id)) diarySuggestPinnedIds.delete(id)
   }
   if (diarySuggestPendingIds.size === 0 && !diaryEditorAwaitingSave && diaryBusy) {
     setDiaryBusy(false)
@@ -5268,39 +5706,41 @@ function renderDiarySuggestCard() {
   }
 
   card.replaceChildren()
-  const head = document.createElement('div')
-  head.className = 'diary-suggest-head'
 
-  const heading = document.createElement('span')
-  heading.className = 'diary-suggest-badge'
-  heading.textContent = diarySuggestions.length === 1
-    ? 'Diary suggestion'
-    : `Diary suggestions (${diarySuggestions.length})`
+  if (diarySuggestions.length > 1) {
+    const head = document.createElement('div')
+    head.className = 'diary-suggest-head'
 
-  const dismissAll = document.createElement('button')
-  dismissAll.type = 'button'
-  dismissAll.className = 'diary-suggest-close'
-  dismissAll.textContent = '×'
-  dismissAll.title = 'Dismiss all diary suggestions'
-  dismissAll.setAttribute('aria-label', 'Dismiss all diary suggestions')
-  dismissAll.addEventListener('click', () => {
-    if (!connected) {
-      toast('Not connected to the companion')
-      return
-    }
-    if (diaryUnsupportedByCompanion()) {
-      toast('Restart the companion to use Diary (the running companion predates Diary support).')
-      return
-    }
-    diarySuggestEditingId = null
-    diarySuggestPendingIds.clear()
-    if (!sendFrame({ v: PROTOCOL_VERSION, type: 'diary.suggestion.dismiss', all: true })) {
-      toast('Could not send to the companion')
-    }
-  })
+    const heading = document.createElement('span')
+    heading.className = 'diary-suggest-badge'
+    heading.textContent = `Diary · ${diarySuggestions.length} suggestions`
 
-  head.append(heading, dismissAll)
-  card.appendChild(head)
+    const dismissAll = document.createElement('button')
+    dismissAll.type = 'button'
+    dismissAll.className = 'diary-suggest-close'
+    dismissAll.textContent = '×'
+    dismissAll.title = 'Dismiss all diary suggestions'
+    dismissAll.setAttribute('aria-label', 'Dismiss all diary suggestions')
+    dismissAll.addEventListener('click', () => {
+      if (!connected) {
+        toast('Not connected to the companion')
+        return
+      }
+      if (diaryUnsupportedByCompanion()) {
+        toast('Restart the companion to use Diary (the running companion predates Diary support).')
+        return
+      }
+      diarySuggestEditingId = null
+      diarySuggestPendingIds.clear()
+      diarySuggestPinnedIds.clear()
+      if (!sendFrame({ v: PROTOCOL_VERSION, type: 'diary.suggestion.dismiss', all: true })) {
+        toast('Could not send to the companion')
+      }
+    })
+
+    head.append(heading, dismissAll)
+    card.appendChild(head)
+  }
 
   const canMutate = diaryCanMutate()
 
@@ -5308,6 +5748,7 @@ function renderDiarySuggestCard() {
     const pending = diarySuggestPendingIds.has(sug.id)
     const row = document.createElement('div')
     row.className = 'diary-suggest-item'
+    row.classList.toggle('pinned', diarySuggestPinnedIds.has(sug.id))
     row.dataset.suggestionId = sug.id
 
     if (diarySuggestEditingId === sug.id) {
@@ -5442,51 +5883,51 @@ function renderDiarySuggestCard() {
       continue
     }
 
-    const meta = document.createElement('div')
-    meta.className = 'diary-suggest-meta'
-    const scopeBadge = document.createElement('span')
-    scopeBadge.className = sug.scope === 'site' ? 'diary-badge diary-badge-site' : 'diary-badge diary-badge-global'
-    scopeBadge.textContent = sug.scope === 'site' ? sug.sites.join(', ') : 'Global'
-    meta.appendChild(scopeBadge)
-    if (sug.action === 'update') {
-      const updateBadge = document.createElement('span')
-      updateBadge.className = 'diary-tag diary-tag-update'
-      updateBadge.textContent = 'Update'
-      meta.appendChild(updateBadge)
-    }
+    const summary = document.createElement('div')
+    summary.className = 'diary-suggest-summary'
 
-    const questionEl = document.createElement('p')
-    questionEl.className = 'diary-suggest-question'
-    questionEl.textContent = sug.question
+    const main = document.createElement('div')
+    main.className = 'diary-suggest-main'
+    main.title = 'Hover or click to view note'
+    main.addEventListener('click', () => {
+      if (diarySuggestPinnedIds.has(sug.id)) {
+        diarySuggestPinnedIds.delete(sug.id)
+        row.classList.remove('pinned')
+      } else {
+        diarySuggestPinnedIds.add(sug.id)
+        row.classList.add('pinned')
+      }
+    })
 
-    const preview = document.createElement('div')
-    preview.className = 'diary-suggest-preview'
-    const titleEl = document.createElement('strong')
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    icon.setAttribute('class', 'icon diary-suggest-icon')
+    icon.setAttribute('aria-hidden', 'true')
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use')
+    use.setAttribute('href', '#icon-diary')
+    icon.appendChild(use)
+
+    const titleEl = document.createElement('span')
     titleEl.className = 'diary-suggest-title'
     titleEl.textContent = sug.title
-    const contentEl = document.createElement('p')
-    contentEl.className = 'diary-suggest-content'
-    contentEl.textContent = sug.content
-    preview.append(titleEl, contentEl)
+    titleEl.title = sug.title
 
-    row.append(meta, questionEl, preview)
+    const scopeEl = document.createElement('span')
+    scopeEl.className = 'diary-suggest-scope'
+    const scopeText = sug.scope === 'site' ? sug.sites.join(', ') : 'Global'
+    scopeEl.textContent = sug.action === 'update' ? `${scopeText} · Update` : scopeText
 
-    if (sug.action === 'update' && sug.previousEntry) {
-      const prevEl = document.createElement('p')
-      prevEl.className = 'diary-suggest-prev'
-      prevEl.textContent = `Replaces: ${sug.previousEntry.title} — ${sug.previousEntry.content}`
-      row.appendChild(prevEl)
-    }
+    main.append(icon, titleEl, scopeEl)
 
-    const actions = document.createElement('div')
-    actions.className = 'diary-suggest-actions'
+    const quick = document.createElement('div')
+    quick.className = 'diary-suggest-quick'
 
     const saveBtn = document.createElement('button')
     saveBtn.type = 'button'
-    saveBtn.className = 'primary diary-suggest-btn'
+    saveBtn.className = 'primary diary-suggest-save'
     saveBtn.textContent = sug.action === 'update' ? 'Update' : 'Save'
     saveBtn.disabled = !canMutate || pending
-    saveBtn.addEventListener('click', () => {
+    saveBtn.addEventListener('click', event => {
+      event.stopPropagation()
       if (!connected) {
         toast('Not connected to the companion')
         return
@@ -5506,22 +5947,15 @@ function renderDiarySuggestCard() {
       }
     })
 
-    const editBtn = document.createElement('button')
-    editBtn.type = 'button'
-    editBtn.className = 'secondary diary-suggest-btn'
-    editBtn.textContent = 'Edit'
-    editBtn.disabled = pending
-    editBtn.addEventListener('click', () => {
-      diarySuggestEditingId = sug.id
-      renderDiarySuggestCard()
-    })
-
     const dismissBtn = document.createElement('button')
     dismissBtn.type = 'button'
-    dismissBtn.className = 'secondary diary-suggest-btn'
-    dismissBtn.textContent = 'Dismiss'
+    dismissBtn.className = 'diary-suggest-dismiss'
+    dismissBtn.textContent = '×'
+    dismissBtn.title = 'Dismiss suggestion'
+    dismissBtn.setAttribute('aria-label', 'Dismiss suggestion')
     dismissBtn.disabled = !canMutate || pending
-    dismissBtn.addEventListener('click', () => {
+    dismissBtn.addEventListener('click', event => {
+      event.stopPropagation()
       if (!connected) {
         toast('Not connected to the companion')
         return
@@ -5541,8 +5975,45 @@ function renderDiarySuggestCard() {
       }
     })
 
-    actions.append(dismissBtn, editBtn, saveBtn)
-    row.appendChild(actions)
+    quick.append(saveBtn, dismissBtn)
+    summary.append(main, quick)
+
+    const detailsWrap = document.createElement('div')
+    detailsWrap.className = 'diary-suggest-details-wrap'
+    const details = document.createElement('div')
+    details.className = 'diary-suggest-details'
+
+    const contentEl = document.createElement('p')
+    contentEl.className = 'diary-suggest-content'
+    contentEl.textContent = sug.content
+    details.appendChild(contentEl)
+
+    if (sug.action === 'update' && sug.previousEntry) {
+      const prevEl = document.createElement('p')
+      prevEl.className = 'diary-suggest-prev'
+      prevEl.textContent = `Replaces: ${sug.previousEntry.title} — ${sug.previousEntry.content}`
+      details.appendChild(prevEl)
+    }
+
+    const actions = document.createElement('div')
+    actions.className = 'diary-suggest-actions'
+
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'secondary diary-suggest-edit-btn'
+    editBtn.textContent = 'Edit'
+    editBtn.disabled = pending
+    editBtn.addEventListener('click', event => {
+      event.stopPropagation()
+      diarySuggestEditingId = sug.id
+      renderDiarySuggestCard()
+    })
+
+    actions.appendChild(editBtn)
+    details.appendChild(actions)
+    detailsWrap.appendChild(details)
+
+    row.append(summary, detailsWrap)
     card.appendChild(row)
   }
 
@@ -6143,12 +6614,18 @@ els.updateNoticeDismiss.addEventListener('click', () => {
 els.settingsCheckUpdate?.addEventListener('click', () => {
   const actionState = settingsUpdateAction(updateStatus, { connected, requesting: updateActionPending })
   if (actionState.disabled) return
-  updateActionPending = true
+  if (connected && companionHelloReceived && !manualUpdateSupported) {
+    updateActionFeedback = 'Restart the companion to check for updates (the running companion predates manual updates).'
+    updateActionFeedbackTone = 'error'
+    renderSettingsAbout()
+    return
+  }
+  setUpdateActionPending(true)
   updateActionFeedback = ''
   renderSettingsAbout()
   const type = actionState.action === 'install' ? 'update.install' : 'update.check'
   if (!sendFrame({ v: PROTOCOL_VERSION, type })) {
-    updateActionPending = false
+    setUpdateActionPending(false)
     updateActionFeedback = 'Could not reach companion.'
     updateActionFeedbackTone = 'error'
     renderSettingsAbout()

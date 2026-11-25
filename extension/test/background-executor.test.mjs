@@ -37,6 +37,7 @@ function setup(options = {}) {
     beginRun: async () => { state.calls.push(['beginRun']) },
     endRun: async () => { state.calls.push(['endRun']) },
     setBadge: active => state.badge.push(active),
+    now: () => state.now ?? 1_000,
     WebSocketImpl: FakeSocket,
     fetchImpl: async url => {
       state.fetches.push(url)
@@ -209,4 +210,22 @@ test('frames that are not JSON or not for the executor are ignored', async () =>
   await flush()
   assert.deepEqual(state.calls, [])
   assert.equal(sockets.length, 1)
+})
+
+test('M1 skips cancelled and expired browser.command frames without calling execute', async () => {
+  const { connected, state } = setup()
+  state.now = 5_000
+  const socket = await connected()
+
+  socket.frame({ type: 'browser.cancel', id: 'cmd-cancelled', reason: 'timeout' })
+  socket.frame({ type: 'browser.command', id: 'cmd-cancelled', deadlineAt: 10_000, command: { op: 'click', args: { label: 1 } } })
+  socket.frame({ type: 'browser.command', id: 'cmd-expired', deadlineAt: 5_000, command: { op: 'scroll', args: {} } })
+  await flush()
+  assert.deepEqual(state.calls, [])
+  assert.equal(socket.sent.some(frame => frame.type === 'browser.result'), false)
+
+  socket.frame({ type: 'browser.command', id: 'cmd-valid', deadlineAt: 5_001, command: { op: 'scroll', args: {} } })
+  await flush()
+  assert.deepEqual(state.calls, [['scroll', {}]])
+  assert.equal(socket.sent.at(-1).id, 'cmd-valid')
 })

@@ -62,6 +62,7 @@ export class BackgroundExecutor {
     this.clearTimer = deps.clearTimer ?? (timer => clearTimeout(timer))
     this.setRepeat = deps.setRepeat ?? ((fn, ms) => setInterval(fn, ms))
     this.clearRepeat = deps.clearRepeat ?? (timer => clearInterval(timer))
+    this.now = deps.now ?? (() => Date.now())
     /** @type {WebSocket | null} */
     this.socket = null
     this.ready = false
@@ -70,6 +71,8 @@ export class BackgroundExecutor {
     this.running = false
     this.ticking = false
     this.authFailedToken = null
+    /** @type {Set<string>} */
+    this.cancelledIds = new Set()
     /** @type {Set<{postMessage: (message: any) => void}>} */
     this.panels = new Set()
     this.keepalive = undefined
@@ -149,6 +152,7 @@ export class BackgroundExecutor {
   #clearConnection() {
     this.socket = null
     this.ready = false
+    this.cancelledIds.clear()
     if (this.keepalive !== undefined) this.clearRepeat(this.keepalive)
     this.keepalive = undefined
   }
@@ -160,6 +164,15 @@ export class BackgroundExecutor {
         this.keepalive = this.setRepeat(() => {
           if (this.socket === socket && socket.readyState === 1) socket.send(JSON.stringify({ v: PROTOCOL_VERSION, type: 'ping' }))
         }, KEEPALIVE_MS)
+        return
+      case 'browser.cancel':
+        if (typeof frame.id === 'string') {
+          this.cancelledIds.add(frame.id)
+          if (this.cancelledIds.size > 200) {
+            const oldest = this.cancelledIds.values().next().value
+            if (oldest !== undefined) this.cancelledIds.delete(oldest)
+          }
+        }
         return
       case 'browser.command':
         void this.#runCommand(socket, frame)
@@ -188,6 +201,12 @@ export class BackgroundExecutor {
   }
 
   async #runCommand(socket, frame) {
+    const cancelled = typeof frame.id === 'string' && this.cancelledIds.delete(frame.id)
+    const expired = Number.isFinite(frame.deadlineAt) && this.now() >= frame.deadlineAt
+    if (cancelled || expired) {
+      this.#yieldIfPanelWaiting()
+      return
+    }
     const command = frame.command !== null && typeof frame.command === 'object' ? frame.command : {}
     const op = String(command.op ?? '')
     const args = command.args !== null && typeof command.args === 'object' ? command.args : {}

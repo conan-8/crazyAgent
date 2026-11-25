@@ -12,7 +12,6 @@
  */
 
 import { appendFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
-import { mkdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { zipSync, strToU8 } from 'fflate'
@@ -172,6 +171,9 @@ export class LogStore {
     this.buffer = []
     this.flushTimer = null
     this.flushChain = Promise.resolve()
+    /** @type {Set<Promise<void>>} */
+    this.pendingScreenshotWrites = new Set()
+    this.writeScreenshotFile = options.writeScreenshotFile ?? writeFile
     this.closed = false
     this.eventBytes = 0
     this.counts = { events: 0, screenshots: 0, warnings: 0, errors: 0, signals: 0 }
@@ -715,13 +717,8 @@ export class LogStore {
     const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 8)
     const name = `${safeName(meta.turnId ?? 'run')}-${this.seq + 1}-${safeName(meta.op ?? 'snapshot')}-${hash}.${ext}`
     const filePath = join(this.screenshotsDir, name)
-    try {
-      writeFileSync(filePath, bytes)
-    } catch (error) {
-      this.signal('SCREENSHOT_SAVE_FAILED', error instanceof Error ? error.message : String(error), 'warn', { turnId: meta.turnId })
-      return undefined
-    }
-    this.screenshotFiles.push({ name, bytes: bytes.length, mimeType })
+    const fileEntry = { name, bytes: bytes.length, mimeType }
+    this.screenshotFiles.push(fileEntry)
     this.counts.screenshots += 1
     const ref = {
       path: `screenshots/${name}`,
@@ -733,6 +730,18 @@ export class LogStore {
       sha256: hash,
     }
     if (meta.turnId) this.#ensureTurn(meta.turnId).images.push(ref)
+    const writeTask = Promise.resolve()
+      .then(() => this.writeScreenshotFile(filePath, bytes))
+      .catch(error => {
+        const idx = this.screenshotFiles.indexOf(fileEntry)
+        if (idx >= 0) this.screenshotFiles.splice(idx, 1)
+        this.counts.screenshots = Math.max(0, this.counts.screenshots - 1)
+        this.signal('SCREENSHOT_SAVE_FAILED', error instanceof Error ? error.message : String(error), 'warn', { turnId: meta.turnId })
+      })
+      .finally(() => {
+        this.pendingScreenshotWrites.delete(writeTask)
+      })
+    this.pendingScreenshotWrites.add(writeTask)
     return ref
   }
 
@@ -750,10 +759,15 @@ export class LogStore {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
     }
-    if (this.buffer.length === 0) return this.flushChain
-    const chunk = this.buffer.join('\n') + '\n'
-    this.buffer = []
-    this.flushChain = this.flushChain.then(() => appendFile(this.eventsPath, chunk)).catch(() => {})
+    while (this.buffer.length > 0 || this.pendingScreenshotWrites.size > 0) {
+      if (this.buffer.length > 0) {
+        const chunk = this.buffer.join('\n') + '\n'
+        this.buffer = []
+        this.flushChain = this.flushChain.then(() => appendFile(this.eventsPath, chunk)).catch(() => {})
+      }
+      const pending = [...this.pendingScreenshotWrites]
+      await Promise.all([this.flushChain, ...pending])
+    }
     return this.flushChain
   }
 

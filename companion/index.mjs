@@ -357,6 +357,14 @@ function effortPolicy() {
   return reasoningEffortOverride ?? llmConfig?.reasoningEffort ?? reasoningEffort
 }
 
+function currentModelPricing() {
+  const modelId = llmConfig?.model?.id
+  const catalogModel = typeof modelId === 'string'
+    ? modelCatalog.models.find(item => item.id === modelId)
+    : undefined
+  return catalogModel?.pricing ?? llmConfig?.model?.pricing
+}
+
 function llmInfo() {
   return {
     provider: PROVIDER,
@@ -392,9 +400,12 @@ function sendCompanionHello(_ui) {
     },
     marathon: { ...marathonFrameBody(controller.marathonState()), watcher: controller.watcherPanelState() },
     watch: controller.watchState(),
+    watchStatus: controller.watchStatusState(),
     diary: diaryStore.snapshot(),
     diarySuggestions: controller.diarySuggestionsState(),
+    sessionRules: controller.sessionRulesState(),
     update: updater?.status() ?? null,
+    manualUpdate: true,
     lifetimeUsage: lifetimeUsage.snapshot(),
     // A panel that opens mid-turn shows the running turn instead of starting a new chat.
     turn: controller.runningTurn(),
@@ -900,6 +911,59 @@ async function handleControl(message) {
       })
       return
     }
+    if (message.type === 'session_rules.list') {
+      bridge.sendToUi({
+        v: PROTOCOL_VERSION,
+        type: 'session_rules.state',
+        ok: true,
+        rules: controller.sessionRulesState(),
+        ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
+      })
+      return
+    }
+    if (message.type === 'session_rules.add') {
+      const result = controller.addSessionRule(message.text, 'control')
+      if (!result.ok || message.requestId !== undefined) {
+        bridge.sendToUi({
+          v: PROTOCOL_VERSION,
+          type: 'session_rules.state',
+          ok: result.ok,
+          rules: result.rules,
+          ...(result.ok ? { added: result.added, rule: result.rule } : { code: result.code, error: result.error }),
+          ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
+        })
+      }
+      return
+    }
+    if (message.type === 'session_rules.remove') {
+      const target = message.id !== undefined ? message.id : (message.index !== undefined ? message.index : message.target)
+      const result = controller.removeSessionRule(target, 'control')
+      if (!result.ok || message.requestId !== undefined) {
+        bridge.sendToUi({
+          v: PROTOCOL_VERSION,
+          type: 'session_rules.state',
+          ok: result.ok,
+          rules: result.rules,
+          ...(result.ok ? { removed: result.removed } : { code: result.code, error: result.error }),
+          ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
+        })
+      }
+      return
+    }
+    if (message.type === 'session_rules.clear') {
+      const result = controller.clearSessionRules('control')
+      if (message.requestId !== undefined) {
+        bridge.sendToUi({
+          v: PROTOCOL_VERSION,
+          type: 'session_rules.state',
+          ok: true,
+          cleared: result.cleared,
+          rules: result.rules,
+          requestId: message.requestId,
+        })
+      }
+      return
+    }
     if (message.type === 'log.stats') {
       bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'log.stats.result', stats: logStore.stats() })
       return
@@ -1019,7 +1083,7 @@ controller.syncDiaryToTools()
 controller.addObserver({
   turnEnded: info => {
     try {
-      const result = lifetimeUsage.record(info.turnId, info.usage, { pricing: llmConfig?.model?.pricing })
+      const result = lifetimeUsage.record(info.turnId, info.usage, { pricing: currentModelPricing() })
       if (!result.changed) return
       bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'usage.updated', lifetimeUsage: result.usage })
       logStore.record('companion', 'usage.lifetime', result.usage, { severity: 'debug', turnId: info.turnId, noSignal: true })

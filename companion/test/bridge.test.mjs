@@ -797,6 +797,100 @@ test('update.* control frames reach onControl', async t => {
 
   ui.ws.send(JSON.stringify({ v: 1, type: 'update.check' }))
   ui.ws.send(JSON.stringify({ v: 1, type: 'update.install' }))
+  ui.ws.send(JSON.stringify({ v: 1, type: 'session_rules.add', text: 'do not submit' }))
   await sleep(50)
-  assert.deepEqual(controls.map(item => item.type), ['update.check', 'update.install'])
+  assert.deepEqual(controls.map(item => item.type), ['update.check', 'update.install', 'session_rules.add'])
+})
+
+test('M1 activity coalescing batches burst deltas and flushes before boundaries and browser.command', async t => {
+  const { bridge, url } = await setup(t, { activityCoalesceMs: 35 })
+  const ui = await connect(url, 'ui')
+  const tools = await connect(url, 'tools')
+  t.after(() => { ui.ws.close(); tools.ws.close() })
+  bridge.setTurnId('turn-m1')
+
+  for (let i = 0; i < 12; i += 1) {
+    tools.ws.send(JSON.stringify({ v: 1, type: 'activity', activity: { kind: 'reasoning', text: `r${i} ` } }))
+  }
+  tools.ws.send(JSON.stringify({ v: 1, type: 'activity', activity: { kind: 'text', text: 'hello ' } }))
+  tools.ws.send(JSON.stringify({ v: 1, type: 'activity', activity: { kind: 'text', text: 'world' } }))
+  tools.ws.send(JSON.stringify({ v: 1, type: 'activity', activity: { kind: 'tool-call-delta', id: 'tc1', name: 'browser_click', delta: '{"label":1}' } }))
+
+  const a1 = await ui.messages.next(m => m.type === 'chat.activity')
+  const a2 = await ui.messages.next(m => m.type === 'chat.activity')
+  const a3 = await ui.messages.next(m => m.type === 'chat.activity')
+  assert.deepEqual({ kind: a1.kind, text: a1.text, turnId: a1.turnId }, {
+    kind: 'reasoning',
+    text: Array.from({ length: 12 }, (_, i) => `r${i} `).join(''),
+    turnId: 'turn-m1',
+  })
+  assert.deepEqual({ kind: a2.kind, text: a2.text }, { kind: 'text', text: 'hello world' })
+  assert.equal(a3.kind, 'tool-call-delta')
+
+  tools.ws.send(JSON.stringify({ v: 1, type: 'activity', activity: { kind: 'text', text: 'before cmd' } }))
+  tools.ws.send(JSON.stringify({ v: 1, type: 'browser.command', id: 'cmd-coalesce', callId: 'c1', command: { op: 'snapshot', args: {} } }))
+
+  const flushedBeforeCmd = await ui.messages.next(m => m.type === 'chat.activity' || m.type === 'browser.command')
+  const cmdFrame = await ui.messages.next(m => m.type === 'chat.activity' || m.type === 'browser.command')
+  assert.equal(flushedBeforeCmd.type, 'chat.activity')
+  assert.equal(flushedBeforeCmd.text, 'before cmd')
+  assert.equal(cmdFrame.type, 'browser.command')
+  assert.equal(cmdFrame.id, 'cmd-coalesce')
+})
+
+test('M1 deadlineAt and browser.cancel forward cleanly, drop late results, and preserve LogStore order', async t => {
+  const { bridge, url, events } = await setup(t)
+  const ui = await connect(url, 'ui')
+  const tools = await connect(url, 'tools')
+  t.after(() => { ui.ws.close(); tools.ws.close() })
+  bridge.setTurnId('turn-cancel')
+
+  // deadlineAt forwarded to UI and browser.result logged in/ui before out/tools.
+  const deadlineAt = Date.now() + 5_000
+  tools.ws.send(JSON.stringify({
+    v: 1,
+    type: 'browser.command',
+    id: 'cmd-keep',
+    callId: 'call-keep',
+    deadlineAt,
+    command: { op: 'scroll', args: {} },
+  }))
+  const forwarded = await ui.messages.next(m => m.type === 'browser.command' && m.id === 'cmd-keep')
+  assert.equal(forwarded.deadlineAt, deadlineAt)
+  ui.ws.send(JSON.stringify({
+    v: 1,
+    type: 'browser.result',
+    id: 'cmd-keep',
+    ok: true,
+    result: { op: 'scroll', image: { data: 'AAAA', mimeType: 'image/jpeg' } },
+  }))
+  const delivered = await tools.messages.next(m => m.type === 'browser.result' && m.id === 'cmd-keep')
+  assert.equal(delivered.ok, true)
+  await sleep(30)
+  const resultLogs = events.filter(entry => entry.frame?.type === 'browser.result' && entry.frame?.id === 'cmd-keep')
+  assert.deepEqual(resultLogs.map(entry => `${entry.direction}:${entry.role}`), ['in:ui', 'out:tools'])
+
+  // tools browser.cancel forwards to UI and drops a late browser.result before reaching tools.
+  tools.ws.send(JSON.stringify({
+    v: 1,
+    type: 'browser.command',
+    id: 'cmd-abort',
+    callId: 'call-abort',
+    deadlineAt: Date.now() + 5_000,
+    command: { op: 'click', args: { label: 1 } },
+  }))
+  await ui.messages.next(m => m.type === 'browser.command' && m.id === 'cmd-abort')
+  tools.ws.send(JSON.stringify({ v: 1, type: 'browser.cancel', id: 'cmd-abort', reason: 'abort' }))
+  const cancelToUi = await ui.messages.next(m => m.type === 'browser.cancel' && m.id === 'cmd-abort')
+  assert.equal(cancelToUi.reason, 'abort')
+  ui.ws.send(JSON.stringify({ v: 1, type: 'browser.result', id: 'cmd-abort', ok: true, result: { op: 'click' } }))
+  await sleep(50)
+  assert.equal(tools.messages.seen.some(m => m.type === 'browser.result' && m.id === 'cmd-abort'), false)
+
+  // requestUi sends browser.cancel on timeout.
+  await assert.rejects(bridge.requestUi({ op: 'snapshot', args: {} }, 'auto-timeout', 40), /within 40ms/)
+  const autoCmd = await ui.messages.next(m => m.type === 'browser.command' && m.callId === 'auto-timeout')
+  assert.equal(Number.isFinite(autoCmd.deadlineAt), true)
+  const autoCancel = await ui.messages.next(m => m.type === 'browser.cancel' && m.id === autoCmd.id)
+  assert.equal(autoCancel.reason, 'timeout')
 })

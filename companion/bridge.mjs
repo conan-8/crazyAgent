@@ -32,6 +32,11 @@ import {
 export const DEFAULT_UI_GRACE_MS = 8_000
 /** Environment override for the side-panel reconnect grace window. */
 export const UI_GRACE_ENV = 'CRAZYAGENT_UI_GRACE_MS'
+/** Default coalesce window for streamed text/reasoning chat.activity deltas. */
+export const DEFAULT_ACTIVITY_COALESCE_MS = 40
+/** Environment override for activity delta coalescing (0 disables). */
+export const ACTIVITY_COALESCE_ENV = 'CRAZYAGENT_ACTIVITY_COALESCE_MS'
+const ACTIVITY_COALESCE_MAX_CHARS = 2_048
 /** Retryable error code used when the side panel is gone or reloading. */
 export const SIDE_PANEL_CLOSED = 'SIDE_PANEL_CLOSED'
 
@@ -59,6 +64,7 @@ export class Bridge {
    *   onActivity?: (frame: Record<string, any>) => void,
    *   onImage?: (info: {image: Record<string, any>, turnId?: string, callId?: string, source: 'auto' | 'tool'}) => void,
    *   uiGraceMs?: number,
+   *   activityCoalesceMs?: number,
    * }} options
    */
   constructor(options) {
@@ -81,6 +87,8 @@ export class Bridge {
     this.onImage = options.onImage
     /** Reconnect grace window before browser commands fail with SIDE_PANEL_CLOSED. */
     this.uiGraceMs = resolveUiGraceMs(options.uiGraceMs)
+    /** Coalesce window for streamed reasoning/text activity deltas. */
+    this.activityCoalesceMs = resolveActivityCoalesceMs(options.activityCoalesceMs)
     /** @type {(() => Record<string, unknown>) | undefined} */
     this.healthExtra = undefined
     /** @type {import('ws').WebSocket | undefined} */
@@ -95,6 +103,10 @@ export class Bridge {
     this.currentDiaryContext = null
     /** @type {Map<string, {ws: import('ws').WebSocket, turnId?: string, callId?: string, command?: Record<string, unknown>}>} */
     this.upstream = new Map()
+    /** @type {Set<string>} */
+    this.cancelledCommandIds = new Set()
+    /** @type {{frame: Record<string, any>, timer: NodeJS.Timeout} | null} */
+    this.pendingActivity = null
     /** @type {Map<string, {resolve: (v: any) => void, reject: (e: Error) => void, timer: NodeJS.Timeout, turnId?: string, callId?: string, command?: Record<string, unknown>}>} */
     this.uiRequests = new Map()
     /** @type {import('node:http').Server | undefined} */
@@ -153,6 +165,7 @@ export class Bridge {
 
   async stop() {
     this.stopped = true
+    this.#clearPendingActivity()
     for (const waiter of this.uiWaiters) {
       clearTimeout(waiter.timer)
       waiter.reject(new Error('bridge stopped'))
@@ -336,11 +349,37 @@ export class Bridge {
 
   /** @param {Record<string, unknown>} frame */
   sendToUi(frame) {
-    if (this.ui === undefined) return false
     // Transient model activity is logged on the inbound side only; skip the
     // duplicate outbound copy in events.jsonl.
-    if (frame.type === 'chat.activity') return send(this.ui, frame)
+    if (frame.type === 'chat.activity') {
+      return this.ui === undefined ? false : send(this.ui, frame)
+    }
+    this.#flushPendingActivity()
+    if (this.ui === undefined) return false
     return this.#send(this.ui, 'ui', frame)
+  }
+
+  #dispatchActivity(frame) {
+    this.sendToUi(frame)
+    try {
+      this.onActivity?.(frame)
+    } catch {
+      // An observer must never break provider activity forwarding.
+    }
+  }
+
+  #flushPendingActivity() {
+    const pending = this.pendingActivity
+    if (pending === null) return
+    this.pendingActivity = null
+    clearTimeout(pending.timer)
+    this.#dispatchActivity(pending.frame)
+  }
+
+  #clearPendingActivity() {
+    if (this.pendingActivity === null) return
+    clearTimeout(this.pendingActivity.timer)
+    this.pendingActivity = null
   }
 
   /** @param {Record<string, unknown>} frame */
@@ -374,6 +413,7 @@ export class Bridge {
     return new Promise((resolve, reject) => {
       const id = `auto-${randomUUID()}`
       const turnId = this.currentTurnId
+      const deadlineAt = Date.now() + timeoutMs
       const timer = setTimeout(() => {
         this.uiRequests.delete(id)
         this.#emit({
@@ -381,6 +421,7 @@ export class Bridge {
           role: 'companion',
           frame: { type: 'bridge.timeout', id, command, turnId, callId },
         })
+        this.sendToUi({ v: PROTOCOL_VERSION, type: 'browser.cancel', id, reason: 'timeout' })
         reject(new Error(`side panel did not answer ${command.op} within ${timeoutMs}ms`))
       }, timeoutMs)
       timer.unref?.()
@@ -392,6 +433,7 @@ export class Bridge {
         callId,
         command,
         turnId,
+        deadlineAt,
       })
       if (!sent) {
         clearTimeout(timer)
@@ -448,6 +490,7 @@ export class Bridge {
     ws.on('close', (code, reason) => {
       if (handshakeTimer !== undefined) clearTimeout(handshakeTimer)
       if (this.ui === ws) {
+        this.#flushPendingActivity()
         this.ui = undefined
         this.#failUpstream(new Error('the crazyAgent side panel disconnected'))
         for (const request of this.uiRequests.values()) {
@@ -463,8 +506,10 @@ export class Bridge {
         this.onConnectionChange?.()
       }
       if (this.tools === ws) {
+        this.#flushPendingActivity()
         this.tools = undefined
         this.upstream.clear()
+        this.cancelledCommandIds.clear()
         this.#emit({
           direction: 'event',
           role: 'companion',
@@ -486,6 +531,7 @@ export class Bridge {
   /** @param {import('ws').WebSocket} ws */
   #claimUi(ws, origin, host) {
     if (this.ui !== undefined && this.ui !== ws) {
+      this.#flushPendingActivity()
       this.#emit({ direction: 'event', role: 'companion', frame: { type: 'bridge.ui.replaced' } })
       this.#failUpstream(new Error('the crazyAgent side panel was replaced'))
       close(this.ui, 4000, 'replaced by a newer side panel')
@@ -618,7 +664,7 @@ export class Bridge {
         this.#send(ws, role, { v: PROTOCOL_VERSION, type: 'pong' })
         return
       }
-      if (typeof message.type === 'string' && (message.type.startsWith('log.') || message.type.startsWith('llm.') || message.type.startsWith('settings.') || message.type.startsWith('diary.') || message.type.startsWith('update.')) && this.onControl !== undefined) {
+      if (typeof message.type === 'string' && (message.type.startsWith('log.') || message.type.startsWith('llm.') || message.type.startsWith('settings.') || message.type.startsWith('diary.') || message.type.startsWith('session_rules.') || message.type.startsWith('update.')) && this.onControl !== undefined) {
         Promise.resolve(this.onControl(message, ws)).catch(error => {
           this.#send(ws, role, { v: PROTOCOL_VERSION, type: 'log.error', message: errorMessage(error) })
         })
@@ -630,12 +676,54 @@ export class Bridge {
       const activity = { ...message.activity, turnId: this.currentTurnId }
       this.#emit({ direction: 'in', role: 'tools', frame: { ...message, activity } })
       const frame = { v: PROTOCOL_VERSION, type: 'chat.activity', ...activity }
-      this.sendToUi(frame)
-      try {
-        this.onActivity?.(frame)
-      } catch {
-        // An observer must never break provider activity forwarding.
+      const coalescable = this.activityCoalesceMs > 0
+        && (frame.kind === 'reasoning' || frame.kind === 'text')
+        && typeof frame.text === 'string'
+      if (!coalescable) {
+        this.#flushPendingActivity()
+        this.#dispatchActivity(frame)
+        return
       }
+      const pending = this.pendingActivity
+      if (pending !== null && (pending.frame.kind !== frame.kind || pending.frame.turnId !== frame.turnId)) {
+        this.#flushPendingActivity()
+      }
+      if (this.pendingActivity === null) {
+        if (frame.text.length >= ACTIVITY_COALESCE_MAX_CHARS) {
+          this.#dispatchActivity(frame)
+          return
+        }
+        const timer = setTimeout(() => {
+          this.#flushPendingActivity()
+        }, this.activityCoalesceMs)
+        timer.unref?.()
+        this.pendingActivity = { frame, timer }
+        return
+      }
+      this.pendingActivity.frame = {
+        ...this.pendingActivity.frame,
+        text: this.pendingActivity.frame.text + frame.text,
+      }
+      if (this.pendingActivity.frame.text.length >= ACTIVITY_COALESCE_MAX_CHARS) {
+        this.#flushPendingActivity()
+      }
+      return
+    }
+
+    if (message.type === 'browser.cancel' && typeof message.id === 'string') {
+      this.upstream.delete(message.id)
+      this.cancelledCommandIds.add(message.id)
+      if (this.cancelledCommandIds.size > 200) {
+        const oldest = this.cancelledCommandIds.values().next().value
+        if (oldest !== undefined) this.cancelledCommandIds.delete(oldest)
+      }
+      this.#emit({ direction: 'in', role: 'tools', frame: message })
+      this.sendToUi({
+        v: PROTOCOL_VERSION,
+        type: 'browser.cancel',
+        id: message.id,
+        reason: typeof message.reason === 'string' ? message.reason : 'cancelled',
+      })
       return
     }
 
@@ -666,8 +754,10 @@ export class Bridge {
    * @param {Record<string, any>} enriched
    */
   async #onToolsBrowserCommand(ws, role, message, enriched) {
+    if (this.cancelledCommandIds.delete(message.id)) return
     if (!this.hasUi()) {
       const { connected } = await this.#awaitUiGrace(message.command)
+      if (this.cancelledCommandIds.delete(message.id) || this.tools !== ws) return
       if (!connected) {
         this.#send(ws, role, {
           v: PROTOCOL_VERSION,
@@ -692,6 +782,7 @@ export class Bridge {
       callId: message.callId ?? null,
       command: this.#guardedCommand(message.command),
       turnId: enriched.turnId,
+      ...(Number.isFinite(message.deadlineAt) ? { deadlineAt: message.deadlineAt } : {}),
     })
     if (!sent) {
       this.upstream.delete(message.id)
@@ -705,7 +796,7 @@ export class Bridge {
     }
   }
 
-  /** @param {Record<string, any>} message */
+  /** @param {Record<string, any>} frame */
   #onBrowserResult(frame) {
     // People see `displayImage`, the capture without the model's numbered boxes.
     // It stops here: the model, the logs, and later clients get the normal frame.
@@ -714,6 +805,23 @@ export class Bridge {
     if (id === undefined) return
     const request = this.uiRequests.get(id)
     const upstream = this.upstream.get(id)
+    let outbound
+    if (upstream !== undefined) {
+      this.upstream.delete(id)
+      outbound = {
+        ...message,
+        turnId: upstream.turnId,
+        callId: upstream.callId,
+      }
+      // Forward to the provider before logging or RemoteHub work so disk/image
+      // serialization cannot delay the next model step.
+      send(upstream.ws, outbound)
+    } else if (request !== undefined) {
+      this.uiRequests.delete(id)
+      clearTimeout(request.timer)
+      if (message.ok === true) request.resolve(message.result)
+      else request.reject(new Error(message.error?.message ?? 'browser command failed'))
+    }
     const annotated = {
       ...message,
       ...(request?.turnId !== undefined || upstream?.turnId !== undefined
@@ -740,20 +848,8 @@ export class Bridge {
         // An observer must never break result delivery.
       }
     }
-    if (request !== undefined) {
-      this.uiRequests.delete(id)
-      clearTimeout(request.timer)
-      if (message.ok === true) request.resolve(message.result)
-      else request.reject(new Error(message.error?.message ?? 'browser command failed'))
-      return
-    }
-    if (upstream !== undefined) {
-      this.upstream.delete(id)
-      this.#send(upstream.ws, 'tools', {
-        ...message,
-        turnId: upstream.turnId,
-        callId: upstream.callId,
-      })
+    if (outbound !== undefined) {
+      this.#emit({ direction: 'out', role: 'tools', frame: outbound })
     }
   }
 
@@ -819,6 +915,14 @@ function resolveUiGraceMs(configured) {
   const fromEnv = parseGraceMs(process.env[UI_GRACE_ENV])
   if (fromEnv !== undefined) return fromEnv
   return DEFAULT_UI_GRACE_MS
+}
+
+function resolveActivityCoalesceMs(configured) {
+  const explicit = parseGraceMs(configured)
+  if (explicit !== undefined) return explicit
+  const fromEnv = parseGraceMs(process.env[ACTIVITY_COALESCE_ENV])
+  if (fromEnv !== undefined) return fromEnv
+  return DEFAULT_ACTIVITY_COALESCE_MS
 }
 
 /** @param {unknown} value @returns {number | undefined} */

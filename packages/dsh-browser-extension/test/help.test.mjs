@@ -92,7 +92,15 @@ test('the registered tool sends no browser command and its request rides the dur
     await new Promise(resolve => server.close(resolve))
   })
   const started = Date.now()
-  while (socket?.readyState !== 1 && Date.now() - started < 2_000) await new Promise(resolve => setTimeout(resolve, 20))
+  while (
+    (socket?.readyState !== 1 || !frames.some(frame => frame.type === 'log.event' && frame.event?.type === 'bridge.connected'))
+    && Date.now() - started < 2_000
+  ) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(socket?.readyState, 1, 'bridge websocket connected')
+  assert.ok(
+    frames.some(frame => frame.type === 'log.event' && frame.event?.type === 'bridge.connected'),
+    'bridge completed hello handshake',
+  )
 
   const tool = fake.tools.get('agent_request_help')
   assert.ok(tool, 'agent_request_help is a standing tool')
