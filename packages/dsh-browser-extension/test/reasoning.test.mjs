@@ -416,3 +416,33 @@ test('classifies logged action, delegation, steering, and correction turns as ac
     assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
   }
 })
+
+test('long non-reporting imperatives classify as inspect/low while long synthesis, report, observe, author, or prose stay synthesize/medium', () => {
+  assert.equal(classifyPrompt('create a 3x3 table'), 'act')
+  assert.equal(autoEffort('act'), 'minimal')
+
+  const inspectPrompts = [
+    'Create a 3x3 table in the Google Doc with columns Item, Status, and Owner; set row 1 to Alpha, Ready, Mia; set row 2 to Beta, Blocked, Leo; set row 3 to Gamma, Active, Zoe; apply bold white text on dark slate shading #3f3f3f to row 1, center-align the Status column, border every header cell cleanly, and keep 12pt Georgia throughout.',
+    'In the active Google Doc, format each table row with light gray alternating fill #f3f3f3, bold the first column labels across all six entries, set cell padding to crisp spacing, underline every header label cleanly, italicize the third column notes, apply dark navy #1c4587 text, and resize column one wider.',
+  ]
+  for (const text of inspectPrompts) {
+    assert.ok(text.length > 220, text)
+    assert.equal(classifyPrompt(text), 'inspect', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+  }
+
+  const synthesizePrompts = [
+    'a'.repeat(400),
+    'The monthly newsletter needs a refreshed look for the spring showcase event across our regional offices, and the title on page two feels flat next to the banner artwork we picked last week so something warmer and better spaced would fit the mood overall.',
+    'Open the invoice spreadsheet across our regional accounts, extract every overdue line item across all four quarterly tabs from January through December, compare those subtotals against last year, and summarize which vendor owes the largest balance.',
+    'Open the invoice table on this regional billing dashboard page, click each expanded row from top to bottom, scroll down to the footer section, and tell me which account numbers appear next to the pending balance column today.',
+    'Create a 3x3 table in the Google Doc with columns Item, Status, and Owner, set row 1 to Alpha, Ready, Mia, set row 2 to Beta, Blocked, Leo, set row 3 to Gamma, Active, Zoe, apply 12pt Georgia throughout — should we apply #3f3f3f shading?',
+    'Read all the table cells on the first regional billing tab, check every status badge across the six regional sheets, apply the yellow filter preset to the visible header, and scroll slowly down the footer container until the very bottom row.',
+    'Write a detailed paragraph about the quarterly engineering milestones, product launch lessons, and customer onboarding feedback across all regional teams so our leadership group has clear written context before tomorrow afternoon.',
+  ]
+  for (const text of synthesizePrompts) {
+    assert.ok(text.length > 220, text)
+    assert.equal(classifyPrompt(text), 'synthesize', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
+  }
+})

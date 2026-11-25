@@ -3,8 +3,9 @@
  *
  * DSH fixes one effort per call. Auto requests `minimal` from the first model
  * step for trivial, navigation, action, and reactive game turns (escalating
- * to `low` after 3 consecutive no-progress tool results), `low` for inspection,
- * and `medium` for synthesis. Explicit off/minimal/low/medium/high/xhigh/max
+ * to `low` after 3 consecutive no-progress tool results), `low` for inspection
+ * (including long non-reporting, non-synthesis imperatives), and `medium` for
+ * synthesis. Explicit off/minimal/low/medium/high/xhigh/max policies remain
  * policies remain authoritative. The resolved effort is held for every step of
  * the turn unless escalation fires (no spurious request-header churn).
  *
@@ -51,7 +52,7 @@ const REPORT = /\b(tell me|what(?:'s|s| is| are| was| were| else)?|which|where|w
 // though "check the box" would be manipulation.
 const OBSERVE = /\b(check|look|looks|looking|see|sees|saw|find|finds|read|reading|search|locate|verify|inspect|make sure|whether|browse|scan|skim|glance)\b/iu
 const OBSERVE_LEAD = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:check|look|see|find|read|search|verify|inspect|scan|browse)\b/iu
-const ACT = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:add|align|apply|attach|beat|bold|cancel|center|centre|change|clear|click|close|complete|compose|confirm|copy|decrease|delete|dismiss|do(?!\s+(?:you|i|we|they|he|she|there|not|n't)\b)|download|drag|draft|edit|enter|export|fill|finish|fix|format|give(?!\s+me\b)|highlight|increase|insert|italicize|log ?in|log ?out|make|modify|move|navigate|open|pass|paste|pause|pick|press|prompt|put|redo|refresh|reload|remember|remmeber|remove|rename|reply|replace|resize|resolve|restart|resume|retry|run|save|scroll|scrub|select|send|set|sign ?in|sign ?out|skip|solve|start|stop|submit|toggle|transcribe|try|type|underline|undo|update|upload|use|wait|write)\b/iu
+const ACT = /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*(?:add|align|apply|attach|beat|bold|cancel|center|centre|change|clear|click|close|complete|compose|confirm|copy|create|decrease|delete|dismiss|do(?!\s+(?:you|i|we|they|he|she|there|not|n't)\b)|download|drag|draft|edit|enter|export|fill|finish|fix|format|give(?!\s+me\b)|highlight|increase|insert|italicize|log ?in|log ?out|make|modify|move|navigate|open|pass|paste|pause|pick|press|prompt|put|redo|refresh|reload|remember|remmeber|remove|rename|reply|replace|resize|resolve|restart|resume|retry|run|save|scroll|scrub|select|send|set|sign ?in|sign ?out|skip|solve|start|stop|submit|toggle|transcribe|try|type|underline|undo|update|upload|use|wait|write)\b/iu
 // Short corrections on the previous step ("smaller", "try again", "the other
 // one") carry no verb but are still pure browser work. Only short prompts
 // qualify so a long request that happens to say "again" stays inspectable.
@@ -96,12 +97,21 @@ export function classifyPrompt(text) {
   const questions = (clean.match(/\?/gu) ?? []).length
   const reports = REPORT.test(clean)
   const observes = OBSERVE.test(clean)
-  // 1. Shapes that need reading or synthesis whatever verbs they contain.
-  if (words > 60 || clean.length > 220 || questions >= 2) return 'synthesize'
-  if (SYNTHESIZE.test(clean)) return 'synthesize'
+  // 1. Explicit synthesis, multiple questions, or long-form authoring always
+  //    need medium effort.
+  if (questions >= 2 || SYNTHESIZE.test(clean)) return 'synthesize'
   // 2. Authoring is manipulation for a short page edit, synthesis for
   //    long-form content ("write a paragraph about ...", "draft an email to").
   if (AUTHOR.test(clean) && (questions > 0 || words > 30 || AUTHOR_LONG_FORM.test(clean))) return 'synthesize'
+  // 3. Long prompts: a long non-reporting imperative specification (e.g. a
+  //    multi-step Docs formatting or table checklist) starts at inspect/low
+  //    rather than defaulting to synthesize/medium, while long non-imperative,
+  //    question, or report prompts remain synthesize/medium.
+  if (words > 60 || clean.length > 220) {
+    const scopedLead = /^(?:on|in|for|from)\s+(?:this|the)\b[^.?!]{0,60}[,:]\s+/iu
+    const leadImperative = ACT.test(clean) || (scopedLead.test(clean) && ACT.test(clean.replace(scopedLead, '')))
+    return !reports && questions === 0 && !OBSERVE_LEAD.test(clean) && leadImperative ? 'inspect' : 'synthesize'
+  }
   // 3. Reactive game bursts.
   if (!reports && (GAME.test(clean) || (GAME_TARGET.test(clean) && GAME_ACTION.test(clean)))) return 'rapid'
   // 4. A short prompt that names page work anywhere is an action turn, even
