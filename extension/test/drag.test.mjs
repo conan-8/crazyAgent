@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execute as executeBrowser } from '../sidepanel/browser.js'
 import {
   DragError,
   dispatchTrustedDrag,
@@ -577,6 +578,8 @@ test('a fully measured no-op fails even when native drop dispatch completed', as
     assert.equal(error.dispatch.dropDispatched, true)
     assert.equal(error.outcome.changed, false)
     assert.equal(error.outcome.complete, true)
+    assert.equal(error.source?.tag, 'div')
+    assert.equal(error.destination?.tag, 'div')
     return true
   })
   assert.equal(fake.probes.some(probe => probe.phase === 'after'), true)
@@ -1173,4 +1176,185 @@ test('executeDrag keeps both sides exact before input and checks the held source
       'source:held:drop', 'destination:drop:drop',
     ],
   )
+})
+
+test('probe allows symmetric hover scaling on source before press while still rejecting translation and cover', t => {
+  const dom = installTreeDom(t)
+  // Centered dot centered at (100, 100), initial radius 6 -> 12x12 box [94..106]
+  const svg = dom.make('SVG', '', box(0, 0, 600, 400))
+  const port = dom.make('CIRCLE', '', box(94, 94, 12, 12))
+  const destPort = dom.make('CIRCLE', '', box(294, 94, 12, 12))
+  svg.append(port, destPort)
+  dom.body.append(svg)
+  dom.paint = [port, destPort, svg, dom.body, dom.html]
+
+  assert.equal(dragProbe({ phase: 'prepare', side: 'source', token: 'hover-scale', x: 100, y: 100 }).ok, true)
+  assert.equal(dragProbe({ phase: 'prepare', side: 'destination', token: 'hover-scale', x: 300, y: 100 }).ok, true)
+
+  // Symmetric hover scale to radius 9 -> 18x18 box [91..109], same center (100, 100).
+  port.rect = box(91, 91, 18, 18)
+  assert.deepEqual(dragProbe({ phase: 'revalidate', side: 'source', token: 'hover-scale', check: 'exact', stage: 'press' }), { ok: true })
+  // Hover stage or destination still rejects any movement, and translated source fails even in press.
+  assert.equal(dragProbe({ phase: 'revalidate', side: 'source', token: 'hover-scale', check: 'exact', stage: 'hover' }).code, 'DRAG_STALE_TARGET')
+  port.rect = box(91, 94, 18, 18)
+  assert.equal(dragProbe({ phase: 'revalidate', side: 'source', token: 'hover-scale', check: 'exact', stage: 'press' }).code, 'DRAG_STALE_TARGET')
+  port.rect = box(91, 91, 18, 18)
+  destPort.rect = box(291, 91, 18, 18)
+  assert.equal(dragProbe({ phase: 'revalidate', side: 'destination', token: 'hover-scale', check: 'exact', stage: 'press' }).code, 'DRAG_STALE_TARGET')
+})
+
+test('probe allows live-reordering sortable siblings before drop while refusing container shift or cover', t => {
+  const dom = installTreeDom(t)
+  const list = dom.make('UL', '', box(100, 100, 300, 200))
+  const itemA = dom.make('LI', '', box(110, 110, 280, 40))
+  const labelA = dom.make('SPAN', 'Row A', box(120, 118, 100, 24))
+  const itemB = dom.make('LI', '', box(110, 160, 280, 40))
+  const labelB = dom.make('SPAN', 'Row B', box(120, 168, 100, 24))
+  itemA.append(labelA)
+  itemB.append(labelB)
+  list.append(itemA, itemB)
+  dom.body.append(list)
+  dom.paint = [labelA, itemA, labelB, itemB, list, dom.body, dom.html]
+
+  assert.equal(dragProbe({ phase: 'prepare', side: 'source', token: 'sortable', x: 150, y: 130 }).ok, true)
+  assert.equal(dragProbe({ phase: 'prepare', side: 'destination', token: 'sortable', x: 150, y: 180 }).ok, true)
+
+  // Live hover reorder swaps itemA and itemB inside unmoved list.
+  list.append(itemB, itemA)
+  dom.translate(itemB, 0, -50)
+  dom.translate(itemA, 0, 50)
+  assert.deepEqual(dragProbe({ phase: 'revalidate', side: 'destination', token: 'sortable', check: 'drop', stage: 'drop' }), { ok: true })
+
+  // Unrelated modal over the drop point still fails closed.
+  const modal = dom.make('DIV', 'Alert', box(80, 80, 400, 300))
+  dom.body.append(modal)
+  dom.paint.unshift(modal)
+  const covered = dragProbe({ phase: 'revalidate', side: 'destination', token: 'sortable', check: 'drop', stage: 'drop' })
+  assert.equal(covered.code, 'DRAG_STALE_TARGET')
+  assert.match(covered.message, /covered by div "Alert"/)
+  modal.remove()
+
+  // Moving the list container itself fails closed.
+  dom.translate(list, 0, 20)
+  const containerMoved = dragProbe({ phase: 'revalidate', side: 'destination', token: 'sortable', check: 'drop', stage: 'drop' })
+  assert.equal(containerMoved.code, 'DRAG_STALE_TARGET')
+})
+
+test('probe measures SVG geometry additions as svg-changed even when source bounds stay fixed', t => {
+  const dom = installTreeDom(t)
+  const svg = dom.make('SVG', '', box(0, 0, 600, 400))
+  const shapes = []
+  svg.querySelectorAll = () => shapes
+  const port = dom.make('CIRCLE', '', box(94, 94, 12, 12))
+  port.ownerSVGElement = svg
+  shapes.push(port)
+  svg.append(port)
+  dom.body.append(svg)
+  dom.paint = [port, svg, dom.body, dom.html]
+
+  const prep = dragProbe({ phase: 'prepare', side: 'source', token: 'svg-wire', x: 100, y: 100 })
+  assert.equal(prep.before.svg.measured, true)
+
+  // Unchanged SVG reports no change.
+  const afterSame = dragProbe({ phase: 'after', token: 'svg-wire' })
+  assert.equal(evaluateDragOutcome(prep.before, afterSame.source).changed, false)
+
+  // Appending a new wire <path> reports svg-changed while circle bounds stayed identical.
+  const path = dom.make('PATH', '', box(100, 100, 200, 0))
+  path.attributes.set('d', 'M 100 100 L 300 100')
+  shapes.push(path)
+  svg.append(path)
+  const afterWired = dragProbe({ phase: 'after', token: 'svg-wire' })
+  const outcome = evaluateDragOutcome(prep.before, afterWired.source)
+  assert.equal(outcome.changed, true)
+  assert.deepEqual(outcome.signals, ['svg-changed'])
+})
+
+test('execute("drag") returns a fresh full view on post-dispatch DRAG_STALE_TARGET while throwing pre-input', async t => {
+  const prev = {
+    chrome: globalThis.chrome,
+    OffscreenCanvas: globalThis.OffscreenCanvas,
+    createImageBitmap: globalThis.createImageBitmap,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  globalThis.createImageBitmap = async () => ({ width: 800, height: 600, close: () => {} })
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) { this.width = width; this.height = height }
+    getContext() { return { drawImage() {}, save() {}, restore() {}, scale() {}, strokeRect() {}, fillRect() {}, fillText() {}, measureText: () => ({ width: 8 }) } }
+    async convertToBlob({ type }) { return new Blob(['mock'], { type }) }
+  }
+  const tab = { id: 55, title: 'Drag', url: 'https://example.test/drag', status: 'complete', active: true, windowId: 1 }
+  let revalidateCount = 0
+  let failStage = 'drop'
+  const cdpCalls = []
+  const labels = () => ([
+    { id: 1, tag: 'div', role: 'button', text: 'Source', x: 20, y: 20, w: 60, h: 30 },
+    { id: 2, tag: 'div', role: 'region', text: 'Dest', x: 200, y: 200, w: 80, h: 40 },
+  ])
+  const metrics = () => ({
+    url: tab.url,
+    title: tab.title,
+    timeOrigin: 100,
+    readyState: 'complete',
+    viewport: { width: 800, height: 600, dpr: 1 },
+    scroll: { x: 0, y: 0, maxX: 0, maxY: 0, container: 'document', atTop: true, atBottom: true },
+    fingerprint: { url: tab.url, title: tab.title, scrollX: 0, scrollY: 0, textLen: 4, active: '', layout: [] },
+  })
+  const evt = () => ({ addListener() {}, removeListener() {} })
+  globalThis.chrome = {
+    windows: { getCurrent: async () => ({ id: 1 }), update: async () => {} },
+    tabs: { query: async () => [{ ...tab }], get: async () => ({ ...tab }), captureVisibleTab: async () => 'data:image/jpeg;base64,AAAA', onUpdated: evt(), onRemoved: evt() },
+    webNavigation: { getAllFrames: async () => [{ frameId: 0 }] },
+    scripting: {
+      executeScript: async req => {
+        const fn = req.func
+        const [arg] = req.args ?? []
+        if (fn.name === 'labelPage') return [{ result: { ...metrics(), labels: labels(), knownLabels: labels(), surfaces: [] } }]
+        if (fn.name === 'pageMetrics') return [{ result: metrics() }]
+        if (fn.name === 'clearLabelsPage' || fn.name === 'waitForPaint' || fn.name === 'waitInPage') return [{ result: {} }]
+        if (fn.name === 'dragProbe') {
+          if (arg.phase === 'prepare') {
+            return [{ result: { ok: true, x: arg.localId === 1 ? 50 : 240, y: arg.localId === 1 ? 35 : 220, coordinateSpace: 'top', viewport: { width: 800, height: 600 }, target: { id: arg.localId, tag: 'div', text: 'T', native: false, surface: null }, before: {} } }]
+          }
+          if (arg.phase === 'revalidate') {
+            revalidateCount += 1
+            if (arg.stage === failStage && arg.side === 'destination') {
+              return [{ result: { ok: false, code: 'DRAG_STALE_TARGET', message: `The destination element moved before ${failStage}.` } }]
+            }
+            return [{ result: { ok: true } }]
+          }
+          return [{ result: { ok: true } }]
+        }
+        return [{ result: { ok: true } }]
+      },
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      onEvent: evt(),
+      onDetach: evt(),
+      sendCommand: async (_t, method, params) => { cdpCalls.push({ method, params }); return {} },
+    },
+  }
+
+  await executeBrowser('snapshot', {}, {})
+  // Post-dispatch drop failure attaches a fresh full view and structured error.
+  const staleDrop = await executeBrowser('drag', { label: 1, to_label: 2, view: 'compact' }, {})
+  assert.equal(staleDrop.op, 'drag')
+  assert.equal(staleDrop.ok, false)
+  assert.equal(staleDrop.attempted, true)
+  assert.equal(staleDrop.mutationPossible, true)
+  assert.equal(staleDrop.error?.code, 'DRAG_STALE_TARGET')
+  assert.equal(staleDrop.view, 'full')
+  assert.ok(staleDrop.image?.data, 'post-dispatch DRAG_STALE_TARGET attaches a full screenshot')
+  assert.ok(revalidateCount > 0)
+
+  // Pre-input hover failure still throws instead of masking pre-dispatch errors.
+  failStage = 'hover'
+  await assert.rejects(executeBrowser('drag', { label: 1, to_label: 2 }, {}), err => err.code === 'DRAG_STALE_TARGET' && err.mutationPossible === false)
 })

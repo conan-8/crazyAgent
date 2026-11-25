@@ -155,6 +155,13 @@ test('drag evidence separates scoped effects, measured no-op, and unknown rerend
   })
   assert.equal(unknown.observed, 'unknown')
   assert.equal(unknown.mutationPossible, true)
+
+  const svg = deriveObservedChange({
+    op: 'drag', attempted: true, ok: true, changed: true, mutationPossible: true,
+    signals: ['svg-changed'], drag: { outcome: { complete: true } },
+  })
+  assert.equal(svg.observed, 'changed')
+  assert.deepEqual(svg.signals, ['svg-changed'])
 })
 
 test('batch summaries preserve guard failures, attempted state, and mutation possibility per step', () => {

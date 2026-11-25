@@ -18,7 +18,8 @@
     "webNavigation",
     "topSites",
     "bookmarks",
-    "history"
+    "history",
+    "sessions"
   ],
   "host_permissions": [
     "<all_urls>"

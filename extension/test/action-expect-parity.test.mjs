@@ -71,7 +71,7 @@ test('batch item schema conditions mirror per-operation batch capabilities', () 
     )
   }
   const unsupported = conditions.at(-1)
-  assert.deepEqual(unsupported.if.properties.op.enum, ['hover', 'select_option', 'scroll', 'wait_for', 'navigate', 'select'])
+  assert.deepEqual(unsupported.if.properties.op.enum, ['drag', 'hover', 'select_option', 'scroll', 'wait_for', 'navigate', 'select'])
   assert.equal(unsupported.then.properties.expect, false)
   assert.equal(unsupported.then.properties.args.properties.expect, false)
 })

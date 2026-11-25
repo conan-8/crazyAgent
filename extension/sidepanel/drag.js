@@ -174,6 +174,19 @@ export function evaluateDragOutcome(before, after) {
   } else {
     checks.selection = 'unchanged'
   }
+  const beforeSvg = before?.svg
+  const afterSvg = after?.svg
+  if (beforeSvg?.measured !== true && afterSvg?.measured !== true) {
+    checks.svg = 'not-applicable'
+  } else if (!sourceConnected || beforeSvg?.measured !== true || afterSvg?.measured !== true) {
+    checks.svg = 'unknown'
+  } else if (!sameValue(beforeSvg.signature, afterSvg.signature)) {
+    checks.svg = 'changed'
+  } else if (beforeSvg.truncated === true || afterSvg.truncated === true) {
+    checks.svg = 'unknown'
+  } else {
+    checks.svg = 'unchanged'
+  }
   const signals = Object.entries(checks).filter(([, status]) => status === 'changed').map(([name]) => {
     if (name === 'ariaValueNow') return 'aria-valuenow-changed'
     return `${name.replace(/([A-Z])/gu, letter => `-${letter.toLowerCase()}`)}-changed`
@@ -255,7 +268,7 @@ function normalizeDispatchRequest(request) {
     to: { x: request.to.x, y: request.to.y },
     holdMs: boundedMs(request.holdMs, DRAG_DEFAULT_HOLD_MS, DRAG_MAX_HOLD_MS, 'holdMs'),
     stepMs: boundedMs(request.stepMs, 16, 250, 'stepMs'),
-    destinationHoldMs: boundedMs(request.destinationHoldMs, 100, 1_000, 'destinationHoldMs'),
+    destinationHoldMs: boundedMs(request.destinationHoldMs, 60, 1_000, 'destinationHoldMs'),
     intercept: request.intercept !== false,
   }
 }
@@ -292,7 +305,7 @@ export async function dispatchTrustedDrag(rawRequest, io = {}) {
     clickCount: type === 'mouseMoved' && !pressed ? 0 : 1,
   })
   const distance = Math.hypot(request.to.x - request.from.x, request.to.y - request.from.y)
-  const steps = distance === 0 ? 0 : Math.max(8, Math.min(40, Math.ceil(distance / 24)))
+  const steps = distance === 0 ? 0 : Math.max(8, Math.min(16, Math.ceil(distance / 40)))
   const at = fraction => ({
     x: request.from.x + (request.to.x - request.from.x) * fraction,
     y: request.from.y + (request.to.y - request.from.y) * fraction,
@@ -329,7 +342,7 @@ export async function dispatchTrustedDrag(rawRequest, io = {}) {
       interceptAttempted = true
       await send('Input.setInterceptDrags', { enabled: true })
     }
-    if (typeof io.moveCursor === 'function') await io.moveCursor(request.from, { press: true, maxMs: 300 })
+    if (typeof io.moveCursor === 'function') void io.moveCursor(request.from, { press: true, maxMs: 140 })
     if (typeof io.beforeHover === 'function') await io.beforeHover()
     inputAttempted = true
     await mouse('mouseMoved', request.from)
@@ -337,12 +350,12 @@ export async function dispatchTrustedDrag(rawRequest, io = {}) {
     pressAttempted = true
     await mouse('mousePressed', request.from, true)
     await io.sleep(request.holdMs)
-    if (typeof io.moveCursor === 'function') void io.moveCursor(request.to, { maxMs: Math.max(190, steps * request.stepMs) })
+    if (typeof io.moveCursor === 'function') void io.moveCursor(request.to, { maxMs: Math.max(120, steps * request.stepMs) })
     if (distance > 0) {
       current = activation
       await mouse('mouseMoved', current, true)
       movementCount += 1
-      if (!intercepted) await io.sleep(50)
+      if (!intercepted) await io.sleep(request.intercept ? 50 : 25)
     }
     let nextStep = 1
     if (!intercepted) {
@@ -608,6 +621,33 @@ export function dragProbe(request) {
       return { measured: false }
     }
   }
+  const svgSnapshot = element => {
+    try {
+      const svgRoot = element.ownerSVGElement ?? (element.tagName?.toLowerCase() === 'svg' ? element : null)
+      if (!svgRoot?.isConnected || typeof svgRoot.querySelectorAll !== 'function') return { measured: false }
+      const nodes = Array.from(svgRoot.querySelectorAll('path,line,polyline,polygon,rect,circle,ellipse,g') ?? [])
+      const raw = JSON.stringify([
+        nodes.length,
+        ...nodes.map(node => [
+          String(node.tagName ?? '').toLowerCase(),
+          node.getAttribute?.('d') ?? '',
+          node.getAttribute?.('points') ?? '',
+          node.getAttribute?.('x1') ?? '',
+          node.getAttribute?.('y1') ?? '',
+          node.getAttribute?.('x2') ?? '',
+          node.getAttribute?.('y2') ?? '',
+          node.getAttribute?.('transform') ?? '',
+        ]),
+      ])
+      return {
+        measured: true,
+        signature: raw.slice(0, 100_000),
+        truncated: raw.length > 100_000,
+      }
+    } catch {
+      return { measured: false }
+    }
+  }
   const sourceSnapshot = element => {
     const connected = element.isConnected === true
     let bounds = null
@@ -638,6 +678,7 @@ export function dragProbe(request) {
       value,
       ariaValueNow,
       selection: readSelection(element),
+      svg: connected ? svgSnapshot(element) : { measured: false },
     }
   }
   const destinationSnapshot = element => {
@@ -674,6 +715,53 @@ export function dragProbe(request) {
       destination: session.destination ? destinationSnapshot(session.destination.element) : { connected: false },
     }
   }
+  const hoverScaledInPlace = (before, after) => {
+    if (!before || !after) return false
+    const beforeCx = before.left + before.width / 2
+    const beforeCy = before.top + before.height / 2
+    const afterCx = after.left + after.width / 2
+    const afterCy = after.top + after.height / 2
+    if (Math.abs(afterCx - beforeCx) > 1.5 || Math.abs(afterCy - beforeCy) > 1.5) return false
+    const maxW = Math.max(before.width * 2.5, before.width + 16)
+    const maxH = Math.max(before.height * 2.5, before.height + 16)
+    return after.width >= before.width * 0.5 && after.width <= maxW
+      && after.height >= before.height * 0.5 && after.height <= maxH
+  }
+  const sortableInfo = (sourceElement, destElement) => {
+    try {
+      const chainOf = start => {
+        const list = []
+        for (let node = start, depth = 0; node && depth < 64 && node !== document.body && node !== document.documentElement; node = parentOf(node), depth += 1) {
+          list.push(node)
+        }
+        return list
+      }
+      const srcChain = chainOf(sourceElement)
+      const dstChain = chainOf(destElement)
+      for (let i = 1; i < srcChain.length; i += 1) {
+        const container = srcChain[i]
+        const j = dstChain.indexOf(container)
+        if (j <= 0) continue
+        const sourceItem = srcChain[i - 1]
+        const destItem = dstChain[j - 1]
+        if (sourceItem !== destItem && sourceItem.parentElement === container && destItem.parentElement === container) {
+          const children = Array.from(container.children ?? [])
+          return {
+            container,
+            containerRect: rectOf(container),
+            sourceItem,
+            destItem,
+            sourceRect: rectOf(sourceItem),
+            destRect: rectOf(destItem),
+            sourceIndex: children.indexOf(sourceItem),
+            destIndex: children.indexOf(destItem),
+          }
+        }
+        break
+      }
+    } catch {}
+    return null
+  }
   if (request.phase === 'revalidate') {
     // check: 'exact' (unmoved and topmost at its point), 'held' (still attached:
     // a pressed source may follow the cursor), or 'drop' (exact, except that the
@@ -696,7 +784,41 @@ export function dragProbe(request) {
       return { ok: false, code: 'DRAG_STALE_TARGET', message: `The ${request.side} element is no longer measurable ${when}.` }
     }
     if (movedFrom(entry.rect, rect)) {
-      return { ok: false, code: 'DRAG_STALE_TARGET', message: `The ${request.side} element moved ${when}.` }
+      if (request.stage === 'press' && request.side === 'source' && hoverScaledInPlace(entry.rect, rect)) {
+        // Hover enlargement centered on the source stays anchored on the target; ownedHit still checks top-most cover.
+      } else if (request.stage === 'drop' && request.side === 'destination' && request.check === 'drop') {
+        const sortable = session?.sortable
+        if (sortable?.container?.isConnected === true) {
+          try {
+            const containerRectAfter = rectOf(sortable.container)
+            const children = Array.from(sortable.container.children ?? [])
+            const sourceMoved = sortable.sourceItem?.parentElement === sortable.container
+              && movedFrom(sortable.sourceRect, rectOf(sortable.sourceItem))
+            const srcIdxAfter = children.indexOf(sortable.sourceItem)
+            const dstIdxAfter = children.indexOf(sortable.destItem)
+            const reordered = sourceMoved || srcIdxAfter !== sortable.sourceIndex || dstIdxAfter !== sortable.destIndex
+            const destItemRectAfter = rectOf(sortable.destItem)
+            const insideContainer = destItemRectAfter.left >= containerRectAfter.left - 2
+              && destItemRectAfter.top >= containerRectAfter.top - 2
+              && destItemRectAfter.right <= containerRectAfter.right + 2
+              && destItemRectAfter.bottom <= containerRectAfter.bottom + 2
+            const sameDestSize = Math.abs(rect.width - entry.rect.width) <= 2 && Math.abs(rect.height - entry.rect.height) <= 2
+            if (!movedFrom(sortable.containerRect, containerRectAfter)
+              && sortable.sourceItem?.parentElement === sortable.container
+              && sortable.destItem?.parentElement === sortable.container
+              && reordered
+              && insideContainer
+              && sameDestSize) {
+              const coverHit = dropHit(entry.x, entry.y, session.source, sortable.container)
+              if (ownedHit(sortable.container, coverHit)) return { ok: true }
+              return { ok: false, code: 'DRAG_STALE_TARGET', message: `The ${request.side} point is covered by ${describe(coverHit)} ${when}.` }
+            }
+          } catch {}
+        }
+        return { ok: false, code: 'DRAG_STALE_TARGET', message: `The ${request.side} element moved ${when}.` }
+      } else {
+        return { ok: false, code: 'DRAG_STALE_TARGET', message: `The ${request.side} element moved ${when}.` }
+      }
     }
     const hit = request.check === 'drop'
       ? dropHit(entry.x, entry.y, session.source, entry.element)
@@ -748,6 +870,9 @@ export function dragProbe(request) {
   session[request.side] = { element, x: point.x, y: point.y, rect: { ...rect } }
   // Lets the drop check tell the dragged item (or its clone) from a real cover.
   if (request.side === 'source') session.source.chain = sourceChain(element)
+  if (request.side === 'destination' && session.source?.element) {
+    session.sortable = sortableInfo(session.source.element, element)
+  }
   sessions.set(request.token, session)
   const text = String(element.getAttribute('aria-label') ?? element.textContent ?? '').replace(/\s+/gu, ' ').trim().slice(0, 120)
   // Content drawn inside these elements is invisible to DOM probes in this frame.
@@ -937,6 +1062,8 @@ export async function executeDrag(args, io = {}) {
         outcome,
         sourceOutcome,
         destinationOutcome,
+        source: source.target,
+        destination: destination.target,
       })
     }
     return {

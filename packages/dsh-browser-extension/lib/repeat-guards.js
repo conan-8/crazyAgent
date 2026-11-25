@@ -58,7 +58,7 @@ function isObservationCall(toolName, args) {
   return OBSERVATION_TOOLS.has(toolName)
     || (toolName === 'browser_table' && isRecord(args) && args.action === 'read')
     || (toolName === 'browser_docs_table' && isRecord(args) && args.action === 'read')
-    || (toolName === 'browser_find' && isRecord(args) && args.reveal !== true)
+    || (toolName === 'browser_find' && isRecord(args) && args.reveal !== true && args.scroll !== true)
 }
 
 /**
@@ -195,6 +195,13 @@ function createCallGuard(options) {
     const incompleteBatch = (docsAction === 'replace_many' && docsStatus !== 'completed')
       || (docsAction === 'format_many' && docsStatus !== 'completed' && docsStatus !== 'already_applied')
     if (!isObservationCall(toolName, args)) lastMutationSucceeded = !error && !incompleteBatch
+    if (toolName === 'browser_scroll' && !error) {
+      const movedMatch = /moved dx=(-?\d+) dy=(-?\d+)/u.exec(toolResultText(result))
+      if (movedMatch && (Math.abs(Number(movedMatch[1])) >= 1 || Math.abs(Number(movedMatch[2])) >= 1)) {
+        const semantic = semanticCall(toolName, args)
+        mutationFingerprints.delete(`${semantic.toolName}\u0000${canonicalJson(semantic.args)}`)
+      }
+    }
     if (!docsReplacementCall(toolName, args)) return
     if (!error && !incompleteBatch) {
       docsFailures = 0

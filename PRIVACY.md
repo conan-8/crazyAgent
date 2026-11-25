@@ -51,9 +51,9 @@ Mirrored screenshots are held in companion and app memory only, bounded to 24 im
 
 Clipboard contents returned to the model are provider-bound like other tool results. Preservation buffers are not returned to the model or written to logs. Treat system clipboard data as sensitive; it may contain secrets unrelated to the page.
 
-## Shortcuts, bookmarks, and history
+## Shortcuts, bookmarks, history, and recently closed tabs
 
-`browser_places` reads new-tab shortcuts, bookmarks, and recent history only when explicitly called. It returns bounded HTTP(S) results and has no write/delete operation. There is no startup sync, automatic history attachment, background read, or separate persistent copy. Returned titles, URLs, and visit metadata enter the model conversation and local debug logs.
+`browser_places` reads new-tab shortcuts, bookmarks, recent history, and recently closed tabs/windows (`recently_closed`) only when explicitly called. It returns bounded HTTP(S) results and has no write/delete operation. There is no startup sync, automatic history attachment, background read, or separate persistent copy. Returned titles, URLs, and visit/closed metadata enter the model conversation and local debug logs.
 
 ## Downloads and uploads
 
@@ -102,7 +102,7 @@ The side-panel export dialog can omit screenshots and the raw DSH session. Bundl
 - `debugger`, `webNavigation` — trusted surface input, coordinate mapping, frame ownership, and file-input assignment.
 - `downloads` — explicit direct-URL/link downloads and completion/path inspection.
 - `clipboardRead`, `clipboardWrite` — explicit system clipboard operations and temporary virtual-image staging/restoration.
-- `topSites`, `bookmarks`, `history` — explicit read-only `browser_places` lookups.
+- `topSites`, `bookmarks`, `history`, `sessions` — explicit read-only `browser_places` lookups (shortcuts, bookmarks, history, and recently closed tabs).
 - `<all_urls>` — capture and script sites visited by the user; this does not imply continuous reading of every page.
 
 ## Controls

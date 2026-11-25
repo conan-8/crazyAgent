@@ -27,6 +27,7 @@ function fakeBrowser(t, options = {}) {
   const metrics = () => ({
     title: tab.title,
     url: tab.url,
+    timeOrigin: 1_700_000_000_000,
     readyState: 'complete',
     viewport: { width: 800, height: 600, dpr: 1 },
     scroll: { x: 0, y: 0, maxX: 0, maxY: 0, container: 'document', pageHeight: 600, pageWidth: 800, atTop: true, atBottom: true },
@@ -73,12 +74,28 @@ function fakeBrowser(t, options = {}) {
       },
     },
     debugger: {
-      attach: async () => { throw new Error('debugger unavailable') },
+      attach: async () => {
+        if (!options.enableDebugger) throw new Error('debugger unavailable')
+      },
       detach: async () => {},
       onEvent: chromeEvent(),
       onDetach: chromeEvent(),
-      sendCommand: async () => {},
+      sendCommand: async (_target, method, params) => {
+        options.onDebuggerCommand?.(method, params)
+      },
     },
+  }
+  if (options.onDragProbe) {
+    const origExec = globalThis.chrome.scripting.executeScript
+    globalThis.chrome.scripting.executeScript = async request => {
+      const name = request.func?.name
+      if (name === 'dragProbe') {
+        fake.scriptCalls.push({ name, args: request.args })
+        return [{ result: options.onDragProbe(request.args[0]) }]
+      }
+      if (name === 'dragCursorTarget') return [{ result: null }]
+      return origExec(request)
+    }
   }
   t.after(() => {
     globalThis.chrome = previousChrome
@@ -270,4 +287,83 @@ test('read-only canvas batches allow guards but still finish with one full view'
   assert.equal(result.actions[0].after.found, true)
   assert.equal(result.view, 'full')
   assert.equal(fake.captures, 1)
+})
+
+test('batch supports multiple op:"drag" actions with one final screenshot and fails closed on DRAG_NO_EFFECT or Docs', async t => {
+  let dragNoEffectOnSecond = false
+  let afterCount = 0
+  const fake = fakeBrowser(t, {
+    enableDebugger: true,
+    onDragProbe: req => {
+      if (req.phase === 'prepare') {
+        const isSrc = req.side === 'source'
+        return {
+          ok: true,
+          x: req.x,
+          y: req.y,
+          coordinateSpace: 'top',
+          viewport: { width: 800, height: 600 },
+          target: { id: `${req.side}-id`, tag: 'div', text: isSrc ? 'Port A' : 'Port B', native: false, surface: null },
+          before: isSrc
+            ? { connected: true, parent: 'p', index: 0, bounds: { left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 }, value: { measured: false }, ariaValueNow: { measured: false }, selection: { measured: true, collapsed: true }, svg: { measured: true, signature: 's0' } }
+            : { connected: true, children: { measured: true, signature: '[]', truncated: false }, text: { measured: true, signature: '{"length":6,"text":"Port B"}', truncated: false } },
+        }
+      }
+      if (req.phase === 'revalidate') return { ok: true }
+      if (req.phase === 'after') {
+        afterCount += 1
+        const unchanged = dragNoEffectOnSecond && afterCount >= 2
+        return {
+          ok: true,
+          source: { connected: true, parent: 'p', index: 0, bounds: { left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 }, value: { measured: false }, ariaValueNow: { measured: false }, selection: { measured: true, collapsed: true }, svg: { measured: true, signature: unchanged ? 's0' : `s${afterCount}` } },
+          destination: { connected: true, children: { measured: true, signature: '[]', truncated: false }, text: { measured: true, signature: '{"length":6,"text":"Port B"}', truncated: false } },
+        }
+      }
+      return { ok: true }
+    },
+  })
+
+  await execute('snapshot', { detail: 'normal' }, {})
+  const okBatch = await execute('batch', {
+    view: 'full',
+    actions: [
+      { op: 'drag', args: { x: 100, y: 100, to_x: 200, to_y: 200, space: 'css', hold_ms: 0, settle_ms: 0 } },
+      { op: 'drag', args: { x: 250, y: 100, to_x: 350, to_y: 200, space: 'css', hold_ms: 0, settle_ms: 0 } },
+    ],
+  }, {})
+  assert.equal(okBatch.batch.ok, true)
+  assert.equal(okBatch.batch.succeeded, 2)
+  assert.equal(fake.captures, 2, 'initial snapshot + 1 final batch screenshot only')
+  assert.equal(okBatch.actions[0].changed, true)
+  assert.deepEqual(okBatch.actions[0].signals, ['svg-changed'])
+
+  afterCount = 0
+  dragNoEffectOnSecond = true
+  const stopped = await execute('batch', {
+    view: 'full',
+    actions: [
+      { op: 'drag', args: { x: 100, y: 100, to_x: 200, to_y: 200, space: 'css', hold_ms: 0, settle_ms: 0 } },
+      { op: 'drag', args: { x: 250, y: 100, to_x: 350, to_y: 200, space: 'css', hold_ms: 0, settle_ms: 0 } },
+      { op: 'drag', args: { x: 400, y: 100, to_x: 450, to_y: 200, space: 'css', hold_ms: 0, settle_ms: 0 } },
+    ],
+  }, {})
+  assert.equal(stopped.batch.ok, false)
+  assert.equal(stopped.batch.stoppedEarly, true)
+  assert.equal(stopped.batch.failedIndex, 2)
+  assert.equal(stopped.batch.executed, 2)
+  assert.equal(stopped.actions[1].error.code, 'DRAG_NO_EFFECT')
+  assert.equal(stopped.actions[1].attempted, true)
+  assert.equal(stopped.actions[1].mutationPossible, true)
+  assert.equal(stopped.actions[1].drag?.source?.text, 'Port A')
+  assert.equal(stopped.actions[1].drag?.destination?.text, 'Port B')
+
+  const docsFake = fakeBrowser(t, { url: 'https://docs.google.com/document/d/abc/edit' })
+  await assert.rejects(execute('batch', {
+    view: 'none',
+    actions: [
+      { op: 'drag', args: { x: 10, y: 10, to_x: 20, to_y: 20, space: 'css' } },
+      { op: 'drag', args: { x: 30, y: 10, to_x: 40, to_y: 20, space: 'css' } },
+    ],
+  }, {}), error => error.code === 'CANVAS_BATCH_UNSUPPORTED')
+  assert.equal(docsFake.captures, 0)
 })

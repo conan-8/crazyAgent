@@ -10,6 +10,7 @@ const POSITIVE_SIGNALS = new Set([
   'bounds-changed',
   'aria-valuenow-changed',
   'selection-changed',
+  'svg-changed',
   'destination-children-changed',
   'destination-text-changed',
   'dialog-change',

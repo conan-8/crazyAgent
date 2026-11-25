@@ -18,7 +18,7 @@ export const ACTION_EXPECT_BATCH_CHECKS = Object.freeze({
   press_key: Object.freeze(['text_landed', 'dialog']),
 })
 export const ACTION_TOOLBAR_ATTRIBUTES = Object.freeze([...STYLE_KEYS])
-const BATCH_UNSUPPORTED_OPS = ['hover', 'select_option', 'scroll', 'wait_for', 'navigate', 'select']
+const BATCH_UNSUPPORTED_OPS = ['drag', 'hover', 'select_option', 'scroll', 'wait_for', 'navigate', 'select']
 
 const TOOLBAR_STYLE_SCHEMA = {
   type: 'object',
