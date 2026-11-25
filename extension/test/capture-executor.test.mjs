@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execute } from '../sidepanel/browser.js'
+import { cleanImageFor, execute } from '../sidepanel/browser.js'
 
 let nextTabId = 4_000
 
@@ -422,4 +422,84 @@ test('H2: region and full-page captures on an inner-scrolling app use document s
 
   await execute('snapshot', { scope: 'full_page', to_clipboard: true }, {})
   assert.deepEqual(restoredArgs, [[0, 0]])
+})
+
+test('M4: snapshot uses fast HTMLCanvasElement.toDataURL when DOM canvas is available without fetch', async t => {
+  const fake = fakeCaptureBrowser(t, { focused: true })
+  const prevDoc = globalThis.document
+  const prevFetch = globalThis.fetch
+  const prevOffscreen = globalThis.OffscreenCanvas
+  t.after(() => {
+    globalThis.document = prevDoc
+    globalThis.fetch = prevFetch
+    globalThis.OffscreenCanvas = prevOffscreen
+  })
+
+  let fetchCalls = 0
+  let offscreenCalls = 0
+  let domToDataUrlCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    throw new Error('fetch should not be called for base64 data URLs')
+  }
+  globalThis.OffscreenCanvas = class {
+    constructor() { offscreenCalls += 1 }
+  }
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas')
+      let paintedGrid = false
+      const ctx = {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'medium',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        save() {},
+        restore() {},
+        scale() {},
+        drawImage() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() { paintedGrid = true },
+        measureText: () => ({ width: 8 }),
+      }
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ctx,
+        toDataURL(mime, quality) {
+          domToDataUrlCalls += 1
+          assert.equal(mime, 'image/jpeg')
+          assert.ok(quality > 0 && quality <= 1)
+          const raw = paintedGrid ? 'fast-annotated' : 'fast-clean'
+          return `data:image/jpeg;base64,${Buffer.from(raw).toString('base64')}`
+        },
+      }
+    },
+  }
+
+  // Trigger resize/overlay path (bitmap 1600x1200 > maxWidth) with viewport grid overlay on canvas-only page.
+  const captureTab = globalThis.chrome.tabs.captureVisibleTab
+  globalThis.chrome.tabs.captureVisibleTab = async () => {
+    const out = await captureTab()
+    return `data:image/png;base64,${Buffer.from('png-source').toString('base64')}`
+  }
+  const origScript = globalThis.chrome.scripting.executeScript
+  globalThis.chrome.scripting.executeScript = async req => {
+    const res = await origScript(req)
+    if (req.func?.name === 'labelPage') res[0].result.surfaces = [{ kind: 'canvas', x: 0, y: 0, w: 800, h: 600 }]
+    return res
+  }
+
+  const shot = await execute('snapshot', {}, {})
+  assert.equal(fetchCalls, 0)
+  assert.equal(offscreenCalls, 0)
+  assert.equal(domToDataUrlCalls, 2)
+  assert.equal(Buffer.from(shot.image.data, 'base64').toString('utf8'), 'fast-annotated')
+  assert.equal(Buffer.from(cleanImageFor(shot.image).data, 'base64').toString('utf8'), 'fast-clean')
+  assert.equal(fake.state.visibleCaptureCalls, 1)
 })

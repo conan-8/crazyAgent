@@ -53,6 +53,7 @@ import {
   publicDocsTable,
   resolveDocsTableCreateSpec,
   selectDocsTable,
+  splitDocsTableFormatEdits,
   verifyDocsTableCellBackgroundBatch,
   verifyDocsTableDelete,
   verifyDocsTableMerge,
@@ -3693,10 +3694,14 @@ function base64ByteLength(base64) {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding)
 }
 
+function hasDomCanvas() {
+  return typeof document !== 'undefined' && typeof document.createElement === 'function'
+}
+
 function makeCanvas(width, height) {
   // HTMLCanvasElement.toDataURL('image/jpeg') is ~20-35x faster than OffscreenCanvas.convertToBlob in Chromium;
   // Node tests leave document undefined and mock OffscreenCanvas.
-  if (typeof document?.createElement === 'function') {
+  if (hasDomCanvas()) {
     const element = document.createElement('canvas')
     element.width = width
     element.height = height
@@ -3707,8 +3712,11 @@ function makeCanvas(width, height) {
 }
 
 async function encodeCanvasJpeg(canvas, quality) {
+  const normalizedQuality = Number.isFinite(Number(quality))
+    ? (Number(quality) > 1 ? Math.min(1, Number(quality) / 100) : Math.max(0, Number(quality)))
+    : 0.72
   if (typeof canvas.toDataURL === 'function') {
-    const url = canvas.toDataURL('image/jpeg', quality)
+    const url = canvas.toDataURL('image/jpeg', normalizedQuality)
     const prefix = 'data:image/jpeg;base64,'
     if (typeof url === 'string' && url.startsWith(prefix)) {
       const data = url.slice(prefix.length)
@@ -3722,9 +3730,9 @@ async function encodeCanvasJpeg(canvas, quality) {
     }
   }
   const blob = typeof canvas.convertToBlob === 'function'
-    ? await canvas.convertToBlob({ type: 'image/jpeg', quality })
+    ? await canvas.convertToBlob({ type: 'image/jpeg', quality: normalizedQuality })
     : await new Promise((resolve, reject) => {
-        canvas.toBlob(value => value ? resolve(value) : reject(new Error('canvas.toBlob returned null')), 'image/jpeg', quality)
+        canvas.toBlob(value => value ? resolve(value) : reject(new Error('canvas.toBlob returned null')), 'image/jpeg', normalizedQuality)
       })
   const buffer = await blob.arrayBuffer()
   return {
@@ -3760,7 +3768,7 @@ async function compressDataUrl(dataUrl, maxWidth, quality, options = {}) {
   const sourceHeight = bitmap.height
   const target = scaleDimensions(sourceWidth, sourceHeight, maxWidth)
 
-  const canDrawCanvas = typeof OffscreenCanvas === 'function' || typeof document?.createElement === 'function'
+  const canDrawCanvas = typeof OffscreenCanvas === 'function' || hasDomCanvas()
   const wantsOverlay = Boolean(hitboxes || viewportGrid || regionLoupe)
   const unchanged = sourceIsJpeg && target.width === sourceWidth && target.height === sourceHeight
   if (unchanged && (!wantsOverlay || !canDrawCanvas)) {
@@ -3853,7 +3861,7 @@ async function compressDataUrl(dataUrl, maxWidth, quality, options = {}) {
  * @param {number} quality
  */
 async function annotateMissedClickImage(tabId, shot, missedMarkers, quality) {
-  if ((typeof OffscreenCanvas !== 'function' && typeof document?.createElement !== 'function')
+  if ((typeof OffscreenCanvas !== 'function' && !hasDomCanvas())
     || !shot?.image?.data
     || !Number(shot?.viewport?.width)
     || !Array.isArray(missedMarkers)
@@ -7405,10 +7413,11 @@ async function navigate(settings, args) {
   return { ...shot, op: 'navigate', navigated }
 }
 
-const WAIT_CONDITION_FIELDS = ['text', 'url', 'idle', 'ms', 'timeout_ms']
+const WAIT_CONDITION_FIELDS = ['text', 'url', 'idle', 'ms', 'timeout_ms', 'reason']
 
 function parseWaitView(args) {
-  const view = args?.view === undefined ? 'full' : args.view
+  const view = args?.view
+  if (view === undefined) return undefined
   if (!['auto', 'full', 'compact', 'none'].includes(view)) {
     throw new BrowserError('BAD_VIEW', 'view must be auto, full, compact, or none')
   }
@@ -7465,7 +7474,17 @@ function parseWaitConditions(args, allowView) {
     }
     timeoutMs = value
   }
-  return { conditions, timeoutMs }
+  let reason
+  if (args.reason !== undefined) {
+    if (typeof args.reason !== 'string' || !args.reason.trim() || args.reason.trim().length > 200) {
+      throw new BrowserError('BAD_WAIT', 'reason must be a non-empty string up to 200 characters')
+    }
+    reason = args.reason.trim()
+  }
+  if ((conditions.ms ?? 0) > 5_000 && !reason) {
+    throw new BrowserError('BAD_WAIT', 'fixed waits longer than 5000ms require a non-empty reason')
+  }
+  return { conditions, timeoutMs, ...(reason ? { reason } : {}) }
 }
 
 /**
@@ -7594,7 +7613,8 @@ async function waitFor(settings, args) {
   const waited = await waitForTabConditions(tab, request, started)
   if (batchDepth > 0) return { waited }
   const activeTab = await getActiveTab(windowId).catch(() => tab)
-  const { payload } = await buildActionView(activeTab, settings, actionViewForTab(activeTab, requestedView))
+  const resolvedView = requestedView ?? (waited.navigatedDuringWait ? 'full' : 'compact')
+  const { payload } = await buildActionView(activeTab, settings, actionViewForTab(activeTab, resolvedView))
   return { ...payload, op: 'wait_for', waited }
 }
 
@@ -9756,8 +9776,25 @@ const DOCS_VERIFY_SAVE_POLL_MS = 150
 const DOCS_VERIFY_SAVE_MAX_WAIT_MS = 4_500
 const DOCS_VERIFY_POST_SAVE_SETTLE_MS = 150
 
+function recordDocsStage(context, stage, durationMs) {
+  if (!context || typeof stage !== 'string' || !Number.isFinite(durationMs) || durationMs < 0) return
+  if (!context.stageTimings) context.stageTimings = {}
+  context.stageTimings[stage] = (context.stageTimings[stage] ?? 0) + Math.round(durationMs)
+}
+
+async function timeDocsStage(context, stage, fn) {
+  const now = () => (context?.driver?.now ? context.driver.now() : performance.now())
+  const started = now()
+  try {
+    return await fn()
+  } finally {
+    recordDocsStage(context, stage, Math.max(0, now() - started))
+  }
+}
+
 async function docsVerifyInitialSettle(context, verificationEnd) {
   const now = () => context.driver.now()
+  const settleStarted = now()
   const boundedSleep = async ms => {
     const remaining = verificationEnd - now()
     const wait = Math.min(ms, Math.max(0, remaining - 1_000))
@@ -9772,21 +9809,27 @@ async function docsVerifyInitialSettle(context, verificationEnd) {
       return undefined
     }
   }
-  const initial = await boundedSleep(DOCS_VERIFY_SAVE_GRACE_MS)
-  const first = await probeSaveStatus()
-  if (first?.available !== true) {
-    await boundedSleep(Math.max(0, DOCS_VERIFY_INITIAL_SETTLE_MS - initial))
-    return
+  try {
+    const initial = await boundedSleep(DOCS_VERIFY_SAVE_GRACE_MS)
+    const first = await probeSaveStatus()
+    if (first?.available !== true) {
+      await boundedSleep(Math.max(0, DOCS_VERIFY_INITIAL_SETTLE_MS - initial))
+      return
+    }
+    const waitEnd = Math.min(verificationEnd - 1_500, now() + DOCS_VERIFY_SAVE_MAX_WAIT_MS)
+    let status = first
+    let waitedForSave = false
+    while (status?.available === true && status.saved !== true && now() < waitEnd) {
+      const wait = Math.min(DOCS_VERIFY_SAVE_POLL_MS, Math.max(0, waitEnd - now()))
+      if (wait <= 0) break
+      waitedForSave = true
+      await context.driver.sleep(wait)
+      status = await probeSaveStatus()
+    }
+    if (waitedForSave) await boundedSleep(DOCS_VERIFY_POST_SAVE_SETTLE_MS)
+  } finally {
+    recordDocsStage(context, 'saveSettleMs', Math.max(0, now() - settleStarted))
   }
-  const waitEnd = Math.min(verificationEnd - 1_500, now() + DOCS_VERIFY_SAVE_MAX_WAIT_MS)
-  let status = first
-  while (status?.available === true && status.saved !== true && now() < waitEnd) {
-    const wait = Math.min(DOCS_VERIFY_SAVE_POLL_MS, Math.max(0, waitEnd - now()))
-    if (wait <= 0) break
-    await context.driver.sleep(wait)
-    status = await probeSaveStatus()
-  }
-  await boundedSleep(DOCS_VERIFY_POST_SAVE_SETTLE_MS)
 }
 
 async function docsKey(context, stage, spec, mask = 0) {
@@ -9980,6 +10023,9 @@ async function docsFinish(context, details) {
   const rateLimit = context?.exportStats?.rateLimitRetries > 0
     ? { exportRateLimit: { retries: context.exportStats.rateLimitRetries, waitMs: context.exportStats.rateLimitWaitMs } }
     : {}
+  const stageTimings = context?.stageTimings && Object.keys(context.stageTimings).length > 0
+    ? { stageTimings: { ...context.stageTimings } }
+    : {}
   if (details.status === 'completed' && details.verifiedBy === 'export') {
     const current = await docsCurrent(context, 'final-summary')
     return {
@@ -9988,7 +10034,7 @@ async function docsFinish(context, details) {
       screenshotSkipped: true,
       capture: { status: 'skipped', reason: 'DOCS_EXPORT_VERIFIED' },
       tab: tabSummary(current),
-      docs: { action: context.action ?? 'set_font', ...details, ...rateLimit },
+      docs: { action: context.action ?? 'set_font', ...details, ...rateLimit, ...stageTimings },
     }
   }
   docsCheckDeadline(context, 'final-snapshot')
@@ -9998,7 +10044,7 @@ async function docsFinish(context, details) {
   } catch (error) {
     throw docsDriverError('final-snapshot', 'DOCS_SNAPSHOT_FAILED', error)
   }
-  return { ...shot, op: 'docs', docs: { action: context.action ?? 'set_font', ...details, ...rateLimit } }
+  return { ...shot, op: 'docs', docs: { action: context.action ?? 'set_font', ...details, ...rateLimit, ...stageTimings } }
 }
 
 async function docsRemoveMatchedText(context, text) {
@@ -10747,114 +10793,118 @@ async function docsFormatManyFlow(context, edits, options = {}) {
     results: docsFormatManyAttributeResults(edit, []),
   }))
   try {
-    const baselineHtml = options.baselineHtml ?? await docsExport(context, 'format-many-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
+    const baselineHtml = options.baselineHtml ?? await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'format-many-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
     const baseline = parseDocStructure(baselineHtml)
     const baselineInherited = parseInheritedTextMarks(baselineHtml)
     plans = planDocsFormatEdits(baseline, edits, { maxEdits: options.maxEdits })
     for (const [index, plan] of plans.entries()) results[index].occurrence = plan.occurrence
 
-    for (const [index, edit] of edits.entries()) {
-      attemptedCount = index + 1
-      context.attemptedCount = attemptedCount
-      const editResult = results[index]
-      const plan = plans[index]
-      let attributeResults = []
-      let editFailure
-      let failedAttribute
-      try {
-        const handled = typeof options.selectEdit === 'function' ? await options.selectEdit(index, edit, plan) : false
-        if (!handled) {
-          const selected = await docsSelectOccurrence(context, edit.text, edit.occurrence)
-          if (selected.occurrence !== plan.occurrence || selected.matchCount !== plan.matchCount) {
-            const error = docsFailure(
-              'format-many-select',
-              'DOCS_FORMAT_SELECTION_MISMATCH',
-              `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the baseline plan requires occurrence ${plan.occurrence} of ${plan.matchCount}`,
-            )
-            error.expected = { occurrence: plan.occurrence, matchCount: plan.matchCount }
-            error.actual = { occurrence: selected.occurrence, matchCount: selected.matchCount }
-            throw error
-          }
-        }
-        const wanted = Object.fromEntries(DOCS_FORMAT_ATTRIBUTES
-          .filter(attribute => edit[attribute] !== undefined)
-          .map(attribute => [attribute, docsFormatValue(edit, attribute)]))
-        if (Object.keys(wanted).length > 0) {
-          invalidateDocsExportCache(context.initialUrl)
-          context.toggleEvidence = docsFormatToggleEvidence(baseline, plan)
-          let applied
-          try {
-            applied = await docsApplyFormatStates(context, wanted, edit.text)
-          } finally {
-            delete context.toggleEvidence
-          }
-          attributeResults = applied.results
-          fontAdded = fontAdded || applied.fontAdded
-          if (applied.fontMissing) {
-            failedAttribute = 'font'
-            editFailure = {
-              index,
-              text: edit.text,
-              code: 'DOCS_FONT_MISSING',
-              attribute: 'font',
-              message: `Font ${JSON.stringify(wanted.font)} is unavailable; no text was deleted`,
-              priorResults: attributeResults.map(result => ({ ...result })),
+    await timeDocsStage(context, 'mutateMs', async () => {
+      for (const [index, edit] of edits.entries()) {
+        attemptedCount = index + 1
+        context.attemptedCount = attemptedCount
+        const editResult = results[index]
+        const plan = plans[index]
+        let attributeResults = []
+        let editFailure
+        let failedAttribute
+        try {
+          const handled = typeof options.selectEdit === 'function' ? await options.selectEdit(index, edit, plan) : false
+          if (!handled) {
+            const selected = await docsSelectOccurrence(context, edit.text, edit.occurrence)
+            if (selected.occurrence !== plan.occurrence || selected.matchCount !== plan.matchCount) {
+              const error = docsFailure(
+                'format-many-select',
+                'DOCS_FORMAT_SELECTION_MISMATCH',
+                `Native Find selected occurrence ${selected.occurrence} of ${selected.matchCount}; the baseline plan requires occurrence ${plan.occurrence} of ${plan.matchCount}`,
+              )
+              error.expected = { occurrence: plan.occurrence, matchCount: plan.matchCount }
+              error.actual = { occurrence: selected.occurrence, matchCount: selected.matchCount }
+              throw error
             }
           }
-        }
-        if (!editFailure) {
-          for (const attribute of ['color', 'highlight']) {
-            if (edit[attribute] === undefined) continue
+          const wanted = Object.fromEntries(DOCS_FORMAT_ATTRIBUTES
+            .filter(attribute => edit[attribute] !== undefined)
+            .map(attribute => [attribute, docsFormatValue(edit, attribute)]))
+          if (Object.keys(wanted).length > 0) {
             invalidateDocsExportCache(context.initialUrl)
-            let verifiedBy
+            context.toggleEvidence = docsFormatToggleEvidence(baseline, plan)
+            let applied
             try {
-              verifiedBy = await docsApplyWriteColor(context, attribute, edit[attribute], { prefix: 'format', cache: false })
-            } catch (error) {
-              throw docsFormatError(error, attribute, attributeResults)
+              applied = await docsApplyFormatStates(context, wanted, edit.text)
+            } finally {
+              delete context.toggleEvidence
             }
-            attributeResults.push(docsFormatResult(attribute, edit[attribute], 'applied', verifiedBy))
+            attributeResults = applied.results
+            fontAdded = fontAdded || applied.fontAdded
+            if (applied.fontMissing) {
+              failedAttribute = 'font'
+              editFailure = {
+                index,
+                text: edit.text,
+                code: 'DOCS_FONT_MISSING',
+                attribute: 'font',
+                message: `Font ${JSON.stringify(wanted.font)} is unavailable; no text was deleted`,
+                priorResults: attributeResults.map(result => ({ ...result })),
+              }
+            }
           }
+          if (!editFailure) {
+            for (const attribute of ['color', 'highlight']) {
+              if (edit[attribute] === undefined) continue
+              invalidateDocsExportCache(context.initialUrl)
+              let verifiedBy
+              try {
+                verifiedBy = await docsApplyWriteColor(context, attribute, edit[attribute], { prefix: 'format', cache: false })
+              } catch (error) {
+                throw docsFormatError(error, attribute, attributeResults)
+              }
+              attributeResults.push(docsFormatResult(attribute, edit[attribute], 'applied', verifiedBy))
+            }
+          }
+        } catch (error) {
+          fontAdded = fontAdded || context.fontAdded === true
+          failedAttribute = error?.failedAttribute
+          if (failedAttribute) {
+            attributeResults = error.priorResults ?? attributeResults
+            mutationPossible = true
+            context.mutationPossible = true
+          }
+          if (DOCS_FORMAT_MANY_INFRASTRUCTURE_ERRORS.has(error?.code)) throw error
+          editFailure = docsFormatManyFailure(index, edit, error, failedAttribute)
         }
-      } catch (error) {
-        fontAdded = fontAdded || context.fontAdded === true
-        failedAttribute = error?.failedAttribute
-        if (failedAttribute) {
-          attributeResults = error.priorResults ?? attributeResults
-          mutationPossible = true
-          context.mutationPossible = true
+        mutationPossible = mutationPossible || attributeResults.some(result => result.status === 'applied')
+        context.mutationPossible = mutationPossible
+        editResult.results = docsFormatManyAttributeResults(edit, attributeResults, failedAttribute)
+        editResult.status = docsFormatManyEditStatus(editResult.results, Boolean(editFailure))
+        if (editFailure) {
+          failure = editFailure
+          break
         }
-        if (DOCS_FORMAT_MANY_INFRASTRUCTURE_ERRORS.has(error?.code)) throw error
-        editFailure = docsFormatManyFailure(index, edit, error, failedAttribute)
       }
-      mutationPossible = mutationPossible || attributeResults.some(result => result.status === 'applied')
-      context.mutationPossible = mutationPossible
-      editResult.results = docsFormatManyAttributeResults(edit, attributeResults, failedAttribute)
-      editResult.status = docsFormatManyEditStatus(editResult.results, Boolean(editFailure))
-      if (editFailure) {
-        failure = editFailure
-        break
-      }
-    }
+    })
 
     let verification
     let verifiedHtml
     if (mutationPossible) {
-      const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
-      await docsVerifyInitialSettle(context, verificationEnd)
-      let retryDelay = 500
-      while (true) {
-        const actualHtml = await docsExport(context, 'format-many-verify', 'html')
-        verifiedHtml = actualHtml
-        const actual = parseDocStructure(actualHtml)
-        verification = verifyDocsFormatEdits(baseline, actual, plans, edits, attemptedCount, {
-          baseline: baselineInherited,
-          final: parseInheritedTextMarks(actualHtml),
-        }, { maxEdits: options.maxEdits })
-        if (verification.ok || failure || verification.failure?.code !== 'DOCS_FORMAT_VERIFY_FAILED'
-          || context.driver.now() + retryDelay > verificationEnd) break
-        await context.driver.sleep(retryDelay)
-        retryDelay = Math.min(2_000, retryDelay * 2)
-      }
+      await timeDocsStage(context, 'verifyExportMs', async () => {
+        const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
+        await docsVerifyInitialSettle(context, verificationEnd)
+        let retryDelay = 500
+        while (true) {
+          const actualHtml = await docsExport(context, 'format-many-verify', 'html')
+          verifiedHtml = actualHtml
+          const actual = parseDocStructure(actualHtml)
+          verification = verifyDocsFormatEdits(baseline, actual, plans, edits, attemptedCount, {
+            baseline: baselineInherited,
+            final: parseInheritedTextMarks(actualHtml),
+          }, { maxEdits: options.maxEdits })
+          if (verification.ok || failure || verification.failure?.code !== 'DOCS_FORMAT_VERIFY_FAILED'
+            || context.driver.now() + retryDelay > verificationEnd) break
+          await context.driver.sleep(retryDelay)
+          retryDelay = Math.min(2_000, retryDelay * 2)
+        }
+      })
     }
 
     let finalFailure = failure
@@ -10890,7 +10940,7 @@ async function docsFormatManyFlow(context, edits, options = {}) {
     if (mutationPossible && verification?.ok === true && !finalFailure && typeof verifiedHtml === 'string') {
       seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
     }
-    return await docsFinish(context, {
+    const details = {
       status,
       editCount: edits.length,
       attemptedCount,
@@ -10902,7 +10952,9 @@ async function docsFormatManyFlow(context, edits, options = {}) {
       verifiedBy: mutationPossible ? 'export' : baselineEvidence ? 'baseline-export' : 'toolbar',
       results,
       ...finalFailure ? { failure: finalFailure } : {},
-    })
+    }
+    if (options.skipFinish === true) return { docs: details, verifiedHtml }
+    return await docsFinish(context, details)
   } catch (error) {
     if (error instanceof Error && !error.formatMany) {
       error.formatMany = {
@@ -11744,7 +11796,7 @@ async function docsWriteFlow(context, args) {
   context.attemptedCount = 0
   const liveChecklistOwners = new Set()
   try {
-    const baselineHtml = await docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
+    const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
     const baseline = parseDocStructure(baselineHtml)
     const styles = parseNamedStyleDefaults(baselineHtml)
     const lastRun = baseline.findLast(block => block.runs?.length)?.runs.at(-1)
@@ -11761,156 +11813,164 @@ async function docsWriteFlow(context, args) {
         context.writeColors.color = styles.get(paragraphStyle)?.color ?? '#000000'
       }
     }
-    await docsFocusDocument(context)
-    invalidateDocsExportCache(context.initialUrl)
-    const { prefix, reused, mutated } = await docsWriteStart(context, baseline)
-    const lastBaseline = baseline.at(-1)
-    if (mutated && lastBaseline?.kind === 'para' && !['P', 'LI'].includes(lastBaseline.style)) {
-      // Pressing Enter at the end of a Title, Subtitle, or Heading resets the
-      // new paragraph's style and caret color to Normal text in Google Docs.
-      context.writeColors.color = styles.get('Normal text')?.color ?? '#000000'
-    }
-    if (mutated) {
-      // Google Docs flushes Ctrl+End + Enter asynchronously to Drive's export
-      // endpoint. Settle briefly and poll while the export still equals the
-      // unchanged baseline, but fail closed immediately on any unexpected diff.
-      const baselineJson = JSON.stringify(baseline)
-      const positionEnd = Math.min(context.deadline, context.driver.now() + 6_500)
-      await docsVerifyInitialSettle(context, positionEnd)
-      let retryDelay = 400
-      let positionedOk = false
-      while (true) {
-        const positioned = parseDocStructure(await docsExport(context, 'write-position', 'html'))
-        if (docsWritePositionMatches(baseline, positioned, reused)) {
-          positionedOk = true
-          break
-        }
-        if (JSON.stringify(positioned) !== baselineJson) break
-        if (context.driver.now() + retryDelay > positionEnd) break
-        await context.driver.sleep(retryDelay)
-        retryDelay = Math.min(2_000, retryDelay * 2)
+    const { prefix } = await timeDocsStage(context, 'positionMs', async () => {
+      await docsFocusDocument(context)
+      invalidateDocsExportCache(context.initialUrl)
+      const startedPos = await docsWriteStart(context, baseline)
+      const lastBaseline = baseline.at(-1)
+      if (startedPos.mutated && lastBaseline?.kind === 'para' && !['P', 'LI'].includes(lastBaseline.style)) {
+        // Pressing Enter at the end of a Title, Subtitle, or Heading resets the
+        // new paragraph's style and caret color to Normal text in Google Docs.
+        context.writeColors.color = styles.get('Normal text')?.color ?? '#000000'
       }
-      if (!positionedOk) {
-        throw docsFailure('write-position', 'DOCS_WRITE_POSITION', 'Document end was not established before formatting; no blocks were typed')
-      }
-    }
-    const normalStyle = await docsApplyFormatStates(context, { paragraph_style: 'Normal text' }, '')
-    restartColorAfterStyle(normalStyle.results, 'Normal text')
-    const normal = await docsProbe(context, 'write-normal-defaults', 'format', { attributes: DOCS_FORMAT_ATTRIBUTES })
-    const expected = docsWriteExpectedBlocks(args.blocks, normal, styles)
-    const apply = async (wanted, index, runIndex) => {
-      const { results, fontMissing } = await docsApplyFormatStates(context, wanted, '')
-      if (fontMissing) throw docsFailure('write-font', 'DOCS_FONT_MISSING', `Font ${JSON.stringify(wanted.font)} is unavailable; block ${index}${runIndex === undefined ? '' : ` run ${runIndex}`} was not typed`)
-      restartColorAfterStyle(results, wanted.paragraph_style)
-      await docsWriteApplyColors(context, wanted)
-    }
-    for (const [index, block] of args.blocks.entries()) {
-      context.attemptedCount = index + 1
-      const wanted = docsWriteBlockFormat(block, normal, styles)
-      if (block.page_break === true) {
-        await docsKey(context, 'write-page-break', KEY_SPECS.Enter, MODIFIER_BITS.ctrl)
-        continue
-      }
-      if (block.list) {
-        await apply(wanted, index)
-        // Verify list start and exit via live toolbar aria-pressed controls to
-        // avoid 3 intermediate HTML exports per list block (which trigger
-        // Google's 429 export rate limit); final write-verify still proves
-        // server persistence end to end. Fall back to export-based checks only
-        // for numbered/bulleted lists when the toolbar controls are missing;
-        // checklists always require live semantic control evidence.
-        let useToolbarListChecks = true
-        try {
-          await docsWaitFormat(context, 'write-list-precheck', DOCS_LIST_ATTRIBUTES, DOCS_LIST_EXITED)
-        } catch (error) {
-          if (block.list === 'checklist' || error?.code !== 'DOCS_CONTROL_NOT_FOUND') throw error
-          useToolbarListChecks = false
-        }
-        const beforeList = useToolbarListChecks
-          ? undefined
-          : parseDocStructure(await docsExport(context, 'write-list-start-baseline', 'html'))
-        const key = { numbered: '7', bulleted: '8', checklist: '9' }[block.list]
-        await docsKey(context, 'write-list-start', {
-          key,
-          code: `Digit${key}`,
-          keyCode: Number(key) + 48,
-        }, MODIFIER_BITS.ctrl | MODIFIER_BITS.shift)
-        let started
-        if (useToolbarListChecks) {
-          await docsWaitFormat(
-            context,
-            block.list === 'checklist' ? 'write-checklist-start-verify' : 'write-list-start-verify',
-            DOCS_LIST_ATTRIBUTES,
-            docsListWantedState(block.list),
-          )
-        } else {
-          started = await docsWriteWaitStructure(
-            context,
-            'write-list-start-verify',
-            current => docsWriteListStartMatches(beforeList, current, block.list),
-            `The exported document did not contain one new empty ${block.list} item at the append position`,
-          )
-        }
-        if (block.list === 'checklist') {
-          for (const [itemIndex, item] of block.items.entries()) {
-            await docsInsertText(context, 'write-checklist-item', item.text)
-            if (item.checked) await docsKey(context, 'write-checklist-checked', KEY_SPECS.Enter, MODIFIER_BITS.ctrl | MODIFIER_BITS.alt)
-            if (itemIndex < block.items.length - 1) await docsKey(context, 'write-checklist-next', KEY_SPECS.Enter)
+      if (startedPos.mutated) {
+        // Google Docs flushes Ctrl+End + Enter asynchronously to Drive's export
+        // endpoint. Settle briefly and poll while the export still equals the
+        // unchanged baseline, but fail closed immediately on any unexpected diff.
+        const baselineJson = JSON.stringify(baseline)
+        const positionEnd = Math.min(context.deadline, context.driver.now() + 6_500)
+        await docsVerifyInitialSettle(context, positionEnd)
+        let retryDelay = 400
+        let positionedOk = false
+        while (true) {
+          const positioned = parseDocStructure(await docsExport(context, 'write-position', 'html'))
+          if (docsWritePositionMatches(baseline, positioned, startedPos.reused)) {
+            positionedOk = true
+            break
           }
-          await docsWaitFormat(context, 'write-checklist-finish-verify', DOCS_LIST_ATTRIBUTES, docsListWantedState('checklist'))
-          liveChecklistOwners.add(index)
-        } else {
-          await docsInsertText(context, 'write-list-items', block.items.join('\n'))
+          if (JSON.stringify(positioned) !== baselineJson) break
+          if (context.driver.now() + retryDelay > positionEnd) break
+          await context.driver.sleep(retryDelay)
+          retryDelay = Math.min(2_000, retryDelay * 2)
         }
-        await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
-        await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
-        if (useToolbarListChecks) {
-          await docsWaitFormat(context, 'write-list-exit-verify', DOCS_LIST_ATTRIBUTES, DOCS_LIST_EXITED)
-        } else {
-          await docsWriteWaitStructure(
-            context,
-            'write-list-exit-verify',
-            current => docsWriteListCompletionMatches(started, current, block, false),
-            'The exported document did not contain the exact requested list items followed by one empty Normal paragraph',
-          )
+        if (!positionedOk) {
+          throw docsFailure('write-position', 'DOCS_WRITE_POSITION', 'Document end was not established before formatting; no blocks were typed')
         }
-      } else {
-        if (block.runs) {
-          for (const [runIndex, run] of block.runs.entries()) {
-            await apply(docsWriteRunFormat(run, wanted), index, runIndex)
-            await docsInsertText(context, 'write-inline-run', run.text)
-          }
-        } else {
+      }
+      return startedPos
+    })
+    const { normal, expected } = await timeDocsStage(context, 'mutateMs', async () => {
+      const normalStyle = await docsApplyFormatStates(context, { paragraph_style: 'Normal text' }, '')
+      restartColorAfterStyle(normalStyle.results, 'Normal text')
+      const normalProbe = await docsProbe(context, 'write-normal-defaults', 'format', { attributes: DOCS_FORMAT_ATTRIBUTES })
+      const expectedBlocks = docsWriteExpectedBlocks(args.blocks, normalProbe, styles)
+      const apply = async (wanted, index, runIndex) => {
+        const { results, fontMissing } = await docsApplyFormatStates(context, wanted, '')
+        if (fontMissing) throw docsFailure('write-font', 'DOCS_FONT_MISSING', `Font ${JSON.stringify(wanted.font)} is unavailable; block ${index}${runIndex === undefined ? '' : ` run ${runIndex}`} was not typed`)
+        restartColorAfterStyle(results, wanted.paragraph_style)
+        await docsWriteApplyColors(context, wanted)
+      }
+      for (const [index, block] of args.blocks.entries()) {
+        context.attemptedCount = index + 1
+        const wanted = docsWriteBlockFormat(block, normalProbe, styles)
+        if (block.page_break === true) {
+          await docsKey(context, 'write-page-break', KEY_SPECS.Enter, MODIFIER_BITS.ctrl)
+          continue
+        }
+        if (block.list) {
           await apply(wanted, index)
-          if (!block.blank) await docsInsertText(context, 'write-paragraph', block.text)
-        }
-        if (index < args.blocks.length - 1 && args.blocks[index + 1].page_break !== true) {
-          await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter)
-          if (wanted.paragraph_style !== 'Normal text') {
-            // Enter exits Title, Subtitle, and headings back to Normal text
-            // automatically, resetting the caret color even when the next
-            // block sees Normal text as already_applied.
-            context.writeColors.color = styles.get('Normal text')?.color ?? '#000000'
+          // Verify list start and exit via live toolbar aria-pressed controls to
+          // avoid 3 intermediate HTML exports per list block (which trigger
+          // Google's 429 export rate limit); final write-verify still proves
+          // server persistence end to end. Fall back to export-based checks only
+          // for numbered/bulleted lists when the toolbar controls are missing;
+          // checklists always require live semantic control evidence.
+          let useToolbarListChecks = true
+          try {
+            await docsWaitFormat(context, 'write-list-precheck', DOCS_LIST_ATTRIBUTES, DOCS_LIST_EXITED)
+          } catch (error) {
+            if (block.list === 'checklist' || error?.code !== 'DOCS_CONTROL_NOT_FOUND') throw error
+            useToolbarListChecks = false
+          }
+          const beforeList = useToolbarListChecks
+            ? undefined
+            : parseDocStructure(await docsExport(context, 'write-list-start-baseline', 'html'))
+          const key = { numbered: '7', bulleted: '8', checklist: '9' }[block.list]
+          await docsKey(context, 'write-list-start', {
+            key,
+            code: `Digit${key}`,
+            keyCode: Number(key) + 48,
+          }, MODIFIER_BITS.ctrl | MODIFIER_BITS.shift)
+          let started
+          if (useToolbarListChecks) {
+            await docsWaitFormat(
+              context,
+              block.list === 'checklist' ? 'write-checklist-start-verify' : 'write-list-start-verify',
+              DOCS_LIST_ATTRIBUTES,
+              docsListWantedState(block.list),
+            )
+          } else {
+            started = await docsWriteWaitStructure(
+              context,
+              'write-list-start-verify',
+              current => docsWriteListStartMatches(beforeList, current, block.list),
+              `The exported document did not contain one new empty ${block.list} item at the append position`,
+            )
+          }
+          if (block.list === 'checklist') {
+            for (const [itemIndex, item] of block.items.entries()) {
+              await docsInsertText(context, 'write-checklist-item', item.text)
+              if (item.checked) await docsKey(context, 'write-checklist-checked', KEY_SPECS.Enter, MODIFIER_BITS.ctrl | MODIFIER_BITS.alt)
+              if (itemIndex < block.items.length - 1) await docsKey(context, 'write-checklist-next', KEY_SPECS.Enter)
+            }
+            await docsWaitFormat(context, 'write-checklist-finish-verify', DOCS_LIST_ATTRIBUTES, docsListWantedState('checklist'))
+            liveChecklistOwners.add(index)
+          } else {
+            await docsInsertText(context, 'write-list-items', block.items.join('\n'))
+          }
+          await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
+          await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
+          if (useToolbarListChecks) {
+            await docsWaitFormat(context, 'write-list-exit-verify', DOCS_LIST_ATTRIBUTES, DOCS_LIST_EXITED)
+          } else {
+            await docsWriteWaitStructure(
+              context,
+              'write-list-exit-verify',
+              current => docsWriteListCompletionMatches(started, current, block, false),
+              'The exported document did not contain the exact requested list items followed by one empty Normal paragraph',
+            )
+          }
+        } else {
+          if (block.runs) {
+            for (const [runIndex, run] of block.runs.entries()) {
+              await apply(docsWriteRunFormat(run, wanted), index, runIndex)
+              await docsInsertText(context, 'write-inline-run', run.text)
+            }
+          } else {
+            await apply(wanted, index)
+            if (!block.blank) await docsInsertText(context, 'write-paragraph', block.text)
+          }
+          if (index < args.blocks.length - 1 && args.blocks[index + 1].page_break !== true) {
+            await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter)
+            if (wanted.paragraph_style !== 'Normal text') {
+              // Enter exits Title, Subtitle, and headings back to Normal text
+              // automatically, resetting the caret color even when the next
+              // block sees Normal text as already_applied.
+              context.writeColors.color = styles.get('Normal text')?.color ?? '#000000'
+            }
           }
         }
       }
-    }
+      return { normal: normalProbe, expected: expectedBlocks }
+    })
     const baselineInherited = parseInheritedTextMarks(baselineHtml)
-    const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
-    await docsVerifyInitialSettle(context, verificationEnd)
     let actual
     let verification
     let verifiedHtml
-    let retryDelay = 500
-    while (true) {
-      const html = await docsExport(context, 'write-verify', 'html')
-      verifiedHtml = html
-      actual = parseDocStructure(html)
-      verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited)
-      if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || context.driver.now() + retryDelay > verificationEnd) break
-      await context.driver.sleep(retryDelay)
-      retryDelay = Math.min(2_000, retryDelay * 2)
-    }
+    await timeDocsStage(context, 'verifyExportMs', async () => {
+      const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
+      await docsVerifyInitialSettle(context, verificationEnd)
+      let retryDelay = 500
+      while (true) {
+        const html = await docsExport(context, 'write-verify', 'html')
+        verifiedHtml = html
+        actual = parseDocStructure(html)
+        verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited)
+        if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || context.driver.now() + retryDelay > verificationEnd) break
+        await context.driver.sleep(retryDelay)
+        retryDelay = Math.min(2_000, retryDelay * 2)
+      }
+    })
     const outline = formatOutline(actual.slice(prefix.length))
     if (!verification.ok) {
       return await docsFinish(context, {
@@ -12011,7 +12071,7 @@ function docsTableResult(context, details, tables) {
 }
 
 async function docsTableReadFlow(context, args) {
-  const blocks = parseDocStructure(await docsExport(context, 'table-read', 'html', { allowCache: 'read', cacheSource: 'read' }))
+  const blocks = parseDocStructure(await timeDocsStage(context, 'readExportMs', () => docsExport(context, 'table-read', 'html', { allowCache: 'read', cacheSource: 'read' })))
   const available = args.table === undefined ? docsTables(blocks) : [selectDocsTable(blocks, args.table)]
   const tables = available.slice(0, 10).map(publicDocsTable)
   return docsTableResult(context, {
@@ -12204,7 +12264,7 @@ async function docsTableCreateFlow(context, args) {
       tableText: content.text,
     }
   }
-  const baselineHtml = await docsExport(context, 'table-create-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
+  const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'table-create-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
   const baseline = parseDocStructure(baselineHtml)
   const baselineInherited = parseInheritedTextMarks(baselineHtml)
   let native = false
@@ -12212,19 +12272,23 @@ async function docsTableCreateFlow(context, args) {
   let prefix
   let restoreError
   if (args.osStaged === true) {
-    invalidateDocsExportCache(context.initialUrl)
-    const staged = await docsTableCreateOsStaged(context, baseline)
-    prefix = staged.prefix
+    await timeDocsStage(context, 'mutateMs', async () => {
+      invalidateDocsExportCache(context.initialUrl)
+      const staged = await docsTableCreateOsStaged(context, baseline)
+      prefix = staged.prefix
+    })
   } else if (hasCustomLayout) {
-    invalidateDocsExportCache(context.initialUrl)
-    const direct = await docsTableCreateInPagePaste(context, args, baseline)
-    prefix = direct.prefix
-    if (direct.handled) {
-      directPaste = true
-    } else {
-      const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
-      restoreError = copied.restoreError
-    }
+    await timeDocsStage(context, 'mutateMs', async () => {
+      invalidateDocsExportCache(context.initialUrl)
+      const direct = await docsTableCreateInPagePaste(context, args, baseline)
+      prefix = direct.prefix
+      if (direct.handled) {
+        directPaste = true
+      } else {
+        const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+        restoreError = copied.restoreError
+      }
+    })
   } else if (args.osStage === true) {
     const grid = await docsTableCreateGridOpen(context, args)
     native = grid.within
@@ -12238,45 +12302,51 @@ async function docsTableCreateFlow(context, args) {
         tableText: content.text,
       }
     }
-    invalidateDocsExportCache(context.initialUrl)
-    await docsFocusDocument(context)
-    prefix = (await docsWriteStart(context, baseline)).prefix
-    const reopened = await docsTableCreateGridOpen(context, args)
-    await docsTableCreateNative(context, args, reopened)
+    await timeDocsStage(context, 'mutateMs', async () => {
+      invalidateDocsExportCache(context.initialUrl)
+      await docsFocusDocument(context)
+      prefix = (await docsWriteStart(context, baseline)).prefix
+      const reopened = await docsTableCreateGridOpen(context, args)
+      await docsTableCreateNative(context, args, reopened)
+    })
   } else {
-    invalidateDocsExportCache(context.initialUrl)
-    await docsFocusDocument(context)
-    prefix = (await docsWriteStart(context, baseline)).prefix
-    const grid = await docsTableCreateGridOpen(context, args)
-    native = grid.within
-    if (native) {
-      await docsTableCreateNative(context, args, grid)
-    } else {
-      await docsTableCreateGridDismiss(context)
-      const direct = await docsTableCreateInPagePaste(context, args, baseline, prefix)
-      if (direct.handled) {
-        directPaste = true
+    await timeDocsStage(context, 'mutateMs', async () => {
+      invalidateDocsExportCache(context.initialUrl)
+      await docsFocusDocument(context)
+      prefix = (await docsWriteStart(context, baseline)).prefix
+      const grid = await docsTableCreateGridOpen(context, args)
+      native = grid.within
+      if (native) {
+        await docsTableCreateNative(context, args, grid)
       } else {
-        const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
-        restoreError = copied.restoreError
+        await docsTableCreateGridDismiss(context)
+        const direct = await docsTableCreateInPagePaste(context, args, baseline, prefix)
+        if (direct.handled) {
+          directPaste = true
+        } else {
+          const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+          restoreError = copied.restoreError
+        }
       }
-    }
+    })
   }
-  const verificationEnd = Math.min(context.deadline, context.driver.now() + 15_000)
-  await docsVerifyInitialSettle(context, verificationEnd)
-  let retryDelay = 500
   let actual
   let verification
   let verifiedHtml
-  while (true) {
-    const actualHtml = await docsExport(context, 'table-create-verify', 'html')
-    verifiedHtml = actualHtml
-    actual = parseDocStructure(actualHtml)
-    verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml))
-    if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) break
-    await context.driver.sleep(retryDelay)
-    retryDelay = Math.min(2_000, retryDelay * 2)
-  }
+  await timeDocsStage(context, 'verifyExportMs', async () => {
+    const verificationEnd = Math.min(context.deadline, context.driver.now() + 15_000)
+    await docsVerifyInitialSettle(context, verificationEnd)
+    let retryDelay = 500
+    while (true) {
+      const actualHtml = await docsExport(context, 'table-create-verify', 'html')
+      verifiedHtml = actualHtml
+      actual = parseDocStructure(actualHtml)
+      verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml))
+      if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) break
+      await context.driver.sleep(retryDelay)
+      retryDelay = Math.min(2_000, retryDelay * 2)
+    }
+  })
   if (verification?.ok && typeof verifiedHtml === 'string') {
     seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
   }
@@ -12379,7 +12449,7 @@ async function docsTableWriteFlow(context, args) {
   // Multi-edit cadence: the collapse/navigate keys after each selection must
   // run on the proven cell, not on a selection still being restored.
   context.requireSelectionProof = true
-  const baseline = parseDocStructure(await docsExport(context, 'table-write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
+  const baseline = parseDocStructure(await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'table-write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })))
   const initialTable = selectDocsTable(baseline, args.table)
   let predicted = structuredClone(baseline)
   let latest = baseline
@@ -12401,107 +12471,109 @@ async function docsTableWriteFlow(context, args) {
     ? new Map(docsTableCellOrder(initialTable).map(item => [`${item.row}:${item.column}`, item.index]))
     : undefined
   let caretCellIndex
-  for (const [index, edit] of args.edits.entries()) {
-    attemptedCount = index + 1
-    context.attemptedCount = attemptedCount
-    const result = results[index]
-    try {
-      const table = selectDocsTable(predicted, args.table)
-      const planned = planDocsTableWrite(table, [edit])[0]
-      if (planned.before === edit.value) {
-        Object.assign(result, { status: 'already_applied', before: planned.before, after: planned.before, verifiedBy: 'export' })
-        continue
-      }
-      const targetIndex = orderByKey?.get(`${edit.row}:${edit.column}`)
-      if (tabSteppable && caretCellIndex !== undefined && targetIndex !== undefined && targetIndex !== caretCellIndex) {
-        const steps = targetIndex - caretCellIndex
-        await docsStepTableCells(context, steps, 'table-cell-navigate')
-        let selectedByTab = true
-        if (planned.before) {
-          try {
-            await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
-          } catch (error) {
-            if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
-            selectedByTab = false
-          }
+  await timeDocsStage(context, 'mutateMs', async () => {
+    for (const [index, edit] of args.edits.entries()) {
+      attemptedCount = index + 1
+      context.attemptedCount = attemptedCount
+      const result = results[index]
+      try {
+        const table = selectDocsTable(predicted, args.table)
+        const planned = planDocsTableWrite(table, [edit])[0]
+        if (planned.before === edit.value) {
+          Object.assign(result, { status: 'already_applied', before: planned.before, after: planned.before, verifiedBy: 'export' })
+          continue
         }
-        if (!selectedByTab) {
-          caretCellIndex = undefined
-          await docsTableSelectPlan(context, docsTableCellPlan(predicted, table, edit.row, edit.column))
-        }
-      } else if (planned.before) {
-        const plan = docsTableCellPlan(predicted, table, edit.row, edit.column)
-        if (plan.occurrence <= 2) {
-          await docsTableSelectPlan(context, plan)
-        } else {
-          let navCandidates
-          if (tabSteppable) {
-            try { navCandidates = docsTableNavigationCandidates(predicted, table, edit.row, edit.column) } catch {}
-          }
-          if (!navCandidates?.length) {
-            await docsTableSelectPlan(context, plan)
-          } else {
-            const chosen = await docsTableSelectAnchor(context, navCandidates)
-            if (chosen.candidate.steps !== 0) {
-              let moved = false
-              try {
-                await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
-                await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
-                await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
-                moved = true
-              } catch (error) {
-                if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
-              }
-              if (!moved) await docsTableSelectPlan(context, plan)
-            } else if (chosen.selected.text !== plan.text || chosen.selected.occurrence !== plan.occurrence) {
-              await docsTableSelectPlan(context, plan)
+        const targetIndex = orderByKey?.get(`${edit.row}:${edit.column}`)
+        if (tabSteppable && caretCellIndex !== undefined && targetIndex !== undefined && targetIndex !== caretCellIndex) {
+          const steps = targetIndex - caretCellIndex
+          await docsStepTableCells(context, steps, 'table-cell-navigate')
+          let selectedByTab = true
+          if (planned.before) {
+            try {
+              await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
+            } catch (error) {
+              if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
+              selectedByTab = false
             }
           }
+          if (!selectedByTab) {
+            caretCellIndex = undefined
+            await docsTableSelectPlan(context, docsTableCellPlan(predicted, table, edit.row, edit.column))
+          }
+        } else if (planned.before) {
+          const plan = docsTableCellPlan(predicted, table, edit.row, edit.column)
+          if (plan.occurrence <= 2) {
+            await docsTableSelectPlan(context, plan)
+          } else {
+            let navCandidates
+            if (tabSteppable) {
+              try { navCandidates = docsTableNavigationCandidates(predicted, table, edit.row, edit.column) } catch {}
+            }
+            if (!navCandidates?.length) {
+              await docsTableSelectPlan(context, plan)
+            } else {
+              const chosen = await docsTableSelectAnchor(context, navCandidates)
+              if (chosen.candidate.steps !== 0) {
+                let moved = false
+                try {
+                  await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
+                  await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
+                  await docsWaitDocumentSelection(context, 'table-write-tab-select', planned.before, 800)
+                  moved = true
+                } catch (error) {
+                  if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
+                }
+                if (!moved) await docsTableSelectPlan(context, plan)
+              } else if (chosen.selected.text !== plan.text || chosen.selected.occurrence !== plan.occurrence) {
+                await docsTableSelectPlan(context, plan)
+              }
+            }
+          }
+        } else {
+          const chosen = await docsTableSelectAnchor(context, docsTableNavigationCandidates(predicted, table, edit.row, edit.column))
+          await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
+          if (chosen.candidate.steps !== 0) await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
         }
-      } else {
-        const chosen = await docsTableSelectAnchor(context, docsTableNavigationCandidates(predicted, table, edit.row, edit.column))
-        await docsKey(context, 'table-cell-collapse', KEY_SPECS.ArrowRight)
-        if (chosen.candidate.steps !== 0) await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
+        result.attempted = true
+        result.mutationPossible = true
+        invalidateDocsExportCache(context.initialUrl)
+        if (planned.before) {
+          // The proven selection covers the cell's existing text. Input.insertText
+          // inserts at the caret WITHOUT replacing the document selection
+          // (measured live: 'X' into a proven 'alpha' selection gave 'Xalpha'),
+          // so delete the proven selection first, then insert into the empty cell.
+          // Delete is a document-selection operation, like the format toggles.
+          await docsKey(context, 'table-cell-clear', KEY_SPECS.Delete)
+        }
+        if (edit.value) await docsInsertText(context, 'table-cell-write', edit.value)
+        caretCellIndex = tabSteppable ? targetIndex : undefined
+        const predictedCell = table.rows[edit.row - 1][edit.column - 1]
+        const prevRun = predictedCell.paragraphs[0]?.runs?.[0]
+        const baseRun = prevRun ? { ...prevRun } : { bold: false, italic: false, underline: false, strike: false, color: '#000000', highlight: 'none' }
+        predictedCell.text = edit.value
+        predictedCell.paragraphs[0] = {
+          ...predictedCell.paragraphs[0],
+          text: edit.value,
+          marked: edit.value,
+          runs: edit.value ? [{ ...baseRun, text: edit.value }] : [],
+        }
+        appliedEdits.push({ index, edit, before: planned.before, result })
+      } catch (error) {
+        caretCellIndex = undefined
+        result.status = 'failed'
+        result.error = { code: error?.code ?? 'DOCS_TABLE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
+        failure = { index, ...result.error, mutationPossible: result.mutationPossible }
+        break
       }
-      result.attempted = true
-      result.mutationPossible = true
-      invalidateDocsExportCache(context.initialUrl)
-      if (planned.before) {
-        // The proven selection covers the cell's existing text. Input.insertText
-        // inserts at the caret WITHOUT replacing the document selection
-        // (measured live: 'X' into a proven 'alpha' selection gave 'Xalpha'),
-        // so delete the proven selection first, then insert into the empty cell.
-        // Delete is a document-selection operation, like the format toggles.
-        await docsKey(context, 'table-cell-clear', KEY_SPECS.Delete)
-      }
-      if (edit.value) await docsInsertText(context, 'table-cell-write', edit.value)
-      caretCellIndex = tabSteppable ? targetIndex : undefined
-      const predictedCell = table.rows[edit.row - 1][edit.column - 1]
-      const prevRun = predictedCell.paragraphs[0]?.runs?.[0]
-      const baseRun = prevRun ? { ...prevRun } : { bold: false, italic: false, underline: false, strike: false, color: '#000000', highlight: 'none' }
-      predictedCell.text = edit.value
-      predictedCell.paragraphs[0] = {
-        ...predictedCell.paragraphs[0],
-        text: edit.value,
-        marked: edit.value,
-        runs: edit.value ? [{ ...baseRun, text: edit.value }] : [],
-      }
-      appliedEdits.push({ index, edit, before: planned.before, result })
-    } catch (error) {
-      caretCellIndex = undefined
-      result.status = 'failed'
-      result.error = { code: error?.code ?? 'DOCS_TABLE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
-      failure = { index, ...result.error, mutationPossible: result.mutationPossible }
-      break
     }
-  }
+  })
   if (appliedEdits.length > 0 && (!failure || !DOCS_TABLE_ABORT_VERIFICATION_CODES.has(failure.code))) {
     try {
-      const { html: verifiedHtml, blocks: actual, verification } = await docsTableVerifiedExport(
+      const { html: verifiedHtml, blocks: actual, verification } = await timeDocsStage(context, 'verifyExportMs', () => docsTableVerifiedExport(
         context,
         'table-cell-verify',
         candidate => verifyDocsTableWriteBatch(baseline, candidate, initialTable.index, appliedEdits.map(item => item.edit)),
-      )
+      ))
       latest = actual
       if (verification.ok) {
         if (typeof verifiedHtml === 'string') {
@@ -12686,11 +12758,13 @@ async function docsCloseCellBackgroundPanel(context, suppressErrors = false) {
   }
 }
 
-async function docsTableCellBackgroundFlow(context, args) {
+async function docsTableCellBackgroundFlow(context, args, options = {}) {
   // Multi-edit cadence: "Table options" only exists while the caret is inside
   // a table cell, so the collapse key must run on the proven selection.
   context.requireSelectionProof = true
-  const baseline = parseDocStructure(await docsExport(context, 'table-cell-background-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
+  const baseline = parseDocStructure(
+    options.baselineHtml ?? await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'table-cell-background-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })),
+  )
   const table = selectDocsTable(baseline, args.table)
   const { edits, targets } = docsTableCellBackgroundEdits(baseline, table, args.edits)
   const results = edits.map((edit, index) => ({ index, row: edit.row, column: edit.column, value: edit.value, status: 'unattempted' }))
@@ -12703,61 +12777,63 @@ async function docsTableCellBackgroundFlow(context, args) {
   let cursor = 0
   let caretCellIndex
   const appliedGroups = []
-  try {
-    while (cursor < edits.length) {
-      const edit = edits[cursor]
-      const result = results[cursor]
-      attemptedCount = cursor + 1
-      context.attemptedCount = attemptedCount
-      const before = table.rows[edit.row - 1]?.[edit.column - 1]
-      if (before?.background === edit.value) {
-        Object.assign(result, { status: 'already_applied', verifiedBy: 'export' })
-        verifiedCount += 1
-        alreadyAppliedCount += 1
-        cursor += 1
-        continue
+  await timeDocsStage(context, 'mutateMs', async () => {
+    try {
+      while (cursor < edits.length) {
+        const edit = edits[cursor]
+        const result = results[cursor]
+        attemptedCount = cursor + 1
+        context.attemptedCount = attemptedCount
+        const before = table.rows[edit.row - 1]?.[edit.column - 1]
+        if (before?.background === edit.value) {
+          Object.assign(result, { status: 'already_applied', verifiedBy: 'export' })
+          verifiedCount += 1
+          alreadyAppliedCount += 1
+          cursor += 1
+          continue
+        }
+        const group = [{ edit, index: cursor }]
+        let next = cursor + 1
+        while (next < edits.length) {
+          const candidate = edits[next]
+          const previous = edits[next - 1]
+          const candidateBefore = table.rows[candidate.row - 1]?.[candidate.column - 1]
+          if (candidate.row !== edit.row || candidate.column !== previous.column + 1 || candidate.value !== edit.value || candidateBefore?.background === candidate.value) break
+          group.push({ edit: candidate, index: next })
+          next += 1
+        }
+        attemptedCount = next
+        context.attemptedCount = attemptedCount
+        context.menuMutationPossible = false
+        try {
+          await docsPositionCellBackgroundTarget(context, table, edit, group.length, caretCellIndex)
+          const panelState = await docsEnsureCellBackgroundPanelOpen(context)
+          invalidateDocsExportCache(context.initialUrl)
+          await docsApplyCellBackgroundFromPanel(context, panelState, edit)
+          appliedGroups.push(group)
+          context.mutationPossible = true
+          if (edit.cellIndex !== undefined) caretCellIndex = group.length > 1 ? undefined : edit.cellIndex
+        } catch (error) {
+          const detail = { code: error?.code ?? 'DOCS_TABLE_CELL_BACKGROUND_FAILED', message: error instanceof Error ? error.message : String(error) }
+          for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail })
+          failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible: context.menuMutationPossible === true }
+          break
+        }
+        cursor = next
       }
-      const group = [{ edit, index: cursor }]
-      let next = cursor + 1
-      while (next < edits.length) {
-        const candidate = edits[next]
-        const previous = edits[next - 1]
-        const candidateBefore = table.rows[candidate.row - 1]?.[candidate.column - 1]
-        if (candidate.row !== edit.row || candidate.column !== previous.column + 1 || candidate.value !== edit.value || candidateBefore?.background === candidate.value) break
-        group.push({ edit: candidate, index: next })
-        next += 1
-      }
-      attemptedCount = next
-      context.attemptedCount = attemptedCount
-      context.menuMutationPossible = false
-      try {
-        await docsPositionCellBackgroundTarget(context, table, edit, group.length, caretCellIndex)
-        const panelState = await docsEnsureCellBackgroundPanelOpen(context)
-        invalidateDocsExportCache(context.initialUrl)
-        await docsApplyCellBackgroundFromPanel(context, panelState, edit)
-        appliedGroups.push(group)
-        context.mutationPossible = true
-        if (edit.cellIndex !== undefined) caretCellIndex = group.length > 1 ? undefined : edit.cellIndex
-      } catch (error) {
-        const detail = { code: error?.code ?? 'DOCS_TABLE_CELL_BACKGROUND_FAILED', message: error instanceof Error ? error.message : String(error) }
-        for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail })
-        failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible: context.menuMutationPossible === true }
-        break
-      }
-      cursor = next
+    } finally {
+      await docsCloseCellBackgroundPanel(context, Boolean(failure))
     }
-  } finally {
-    await docsCloseCellBackgroundPanel(context, Boolean(failure))
-  }
+  })
   if (appliedGroups.length > 0 && (!failure || !DOCS_TABLE_ABORT_VERIFICATION_CODES.has(failure.code))) {
     const appliedItems = appliedGroups.flat()
     const appliedEdits = appliedItems.map(item => item.edit)
     try {
-      const { html: verifiedHtml, blocks: actual, verification } = await docsTableVerifiedExport(
+      const { html: verifiedHtml, blocks: actual, verification } = await timeDocsStage(context, 'verifyExportMs', () => docsTableVerifiedExport(
         context,
         'table-cell-background-verify',
         candidate => verifyDocsTableCellBackgroundBatch(baseline, candidate, table.index, appliedEdits),
-      )
+      ))
       latest = actual
       if (verification.ok) {
         if (typeof verifiedHtml === 'string') {
@@ -12805,7 +12881,7 @@ async function docsTableCellBackgroundFlow(context, args) {
   const status = !failure ? 'completed' : verifiedCount > 0 ? 'partial' : 'failed'
   let tables
   try { tables = [publicDocsTable(selectDocsTable(latest, args.table))] } catch {}
-  return docsTableResult(context, {
+  const details = {
     tableAction: 'format',
     tableIndex: table.index,
     targets,
@@ -12819,15 +12895,22 @@ async function docsTableCellBackgroundFlow(context, args) {
     results,
     verifiedBy: 'export',
     ...failure ? { failure } : {},
-  }, tables)
+  }
+  if (options.skipFinish === true) return { docs: details, tables }
+  return docsTableResult(context, details, tables)
 }
 
 async function docsTableFormatFlow(context, args) {
-  if (args.edits.some(edit => edit.cell_background !== undefined)) return docsTableCellBackgroundFlow(context, args)
-  const baselineHtml = await docsExport(context, 'table-format-baseline', 'html', { allowCache: 'any', cacheSource: 'read' })
+  const { textEdits, backgroundEdits } = splitDocsTableFormatEdits(args.edits)
+  if (textEdits.length === 0) {
+    return timeDocsStage(context, 'cellBackgroundMs', () => docsTableCellBackgroundFlow(context, { ...args, edits: backgroundEdits }))
+  }
+  const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'table-format-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
   const baseline = parseDocStructure(baselineHtml)
   const table = selectDocsTable(baseline, args.table)
-  const { edits, targets } = docsTableFormatEdits(baseline, table, args.edits)
+  const { edits, targets } = docsTableFormatEdits(baseline, table, textEdits)
+  // Fail-closed pre-validation of cell_background edits before any text mutation runs.
+  const plannedBg = backgroundEdits.length > 0 ? docsTableCellBackgroundEdits(baseline, table, backgroundEdits) : undefined
   const tabSteppable = !docsTableHasVerticalMerge(table) && targets.every(target => {
     const cell = table.rows[target.row - 1]?.[target.column - 1]
     return cell?.paragraphs.length === 1 && !cell.paragraphs[0].text.includes('\n')
@@ -12868,9 +12951,74 @@ async function docsTableFormatFlow(context, args) {
       }
     }
   }
-  const result = await docsFormatManyFlow(context, edits, { baselineHtml, selectEdit, maxEdits: 200 })
-  Object.assign(result.docs, { tableAction: 'format', tableIndex: table.index, targets })
-  return result
+  if (!plannedBg) {
+    const result = await timeDocsStage(context, 'textFormatMs', () => docsFormatManyFlow(context, edits, { baselineHtml, selectEdit, maxEdits: 200 }))
+    Object.assign(result.docs, { tableAction: 'format', tableIndex: table.index, targets })
+    return result
+  }
+  const textPass = await timeDocsStage(context, 'textFormatMs', () => docsFormatManyFlow(context, edits, { baselineHtml, selectEdit, maxEdits: 200, skipFinish: true }))
+  const textDocs = textPass.docs
+  const textResults = textDocs.results.map(item => ({ ...item, phase: 'text' }))
+  if ((textDocs.status !== 'completed' && textDocs.status !== 'already_applied') || textDocs.failure) {
+    const bgUnattempted = plannedBg.edits.map((edit, index) => ({
+      index,
+      row: edit.row,
+      column: edit.column,
+      value: edit.value,
+      phase: 'cell_background',
+      status: 'unattempted',
+    }))
+    const totalEdits = textDocs.editCount + plannedBg.edits.length
+    let tables
+    try {
+      const latestBlocks = textPass.verifiedHtml ? parseDocStructure(textPass.verifiedHtml) : baseline
+      tables = [publicDocsTable(selectDocsTable(latestBlocks, args.table))]
+    } catch {}
+    return docsTableResult(context, {
+      tableAction: 'format',
+      tableIndex: table.index,
+      targets: [...targets, ...plannedBg.targets],
+      status: textDocs.status,
+      editCount: totalEdits,
+      attemptedCount: textDocs.attemptedCount,
+      verifiedCount: textDocs.verifiedCount,
+      appliedCount: textDocs.appliedCount,
+      alreadyAppliedCount: textDocs.alreadyAppliedCount,
+      remainingCount: totalEdits - textDocs.verifiedCount,
+      fontAdded: textDocs.fontAdded,
+      results: [...textResults, ...bgUnattempted],
+      verifiedBy: textDocs.verifiedBy,
+      ...textDocs.failure ? { failure: textDocs.failure } : {},
+    }, tables)
+  }
+  const bgPass = await timeDocsStage(
+    context,
+    'cellBackgroundMs',
+    () => docsTableCellBackgroundFlow(context, { ...args, edits: backgroundEdits }, {
+      skipFinish: true,
+      baselineHtml: textPass.verifiedHtml ?? baselineHtml,
+    }),
+  )
+  const bgDocs = bgPass.docs
+  const totalEdits = textDocs.editCount + bgDocs.editCount
+  const verifiedCount = textDocs.verifiedCount + bgDocs.verifiedCount
+  const status = !bgDocs.failure ? 'completed' : verifiedCount > 0 ? 'partial' : 'failed'
+  return docsTableResult(context, {
+    tableAction: 'format',
+    tableIndex: table.index,
+    targets: [...targets, ...(bgDocs.targets ?? [])],
+    status,
+    editCount: totalEdits,
+    attemptedCount: textDocs.attemptedCount + bgDocs.attemptedCount,
+    verifiedCount,
+    appliedCount: textDocs.appliedCount + bgDocs.appliedCount,
+    alreadyAppliedCount: textDocs.alreadyAppliedCount + bgDocs.alreadyAppliedCount,
+    remainingCount: totalEdits - verifiedCount,
+    fontAdded: textDocs.fontAdded,
+    results: [...textResults, ...bgDocs.results.map(item => ({ ...item, phase: 'cell_background' }))],
+    verifiedBy: bgDocs.verifiedBy === 'export' || textDocs.verifiedBy === 'export' ? 'export' : textDocs.verifiedBy,
+    ...bgDocs.failure ? { failure: bgDocs.failure } : {},
+  }, bgPass.tables)
 }
 
 function docsTableCommand(request) {

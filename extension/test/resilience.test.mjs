@@ -506,12 +506,16 @@ test('parseWaitForArgs validates URL, idle, and exact safe-integer delays', () =
   for (const ms of [1.2, '100', Number.NaN, Number.MAX_SAFE_INTEGER + 1, -1, 30_001]) {
     assert.throws(() => parseWaitForArgs({ ms }), error => error.code === 'BAD_WAIT', `ms=${String(ms)}`)
   }
-  assert.equal(parseWaitForArgs({ ms: 30_000 }).conditions.ms, 30_000)
+  assert.equal(parseWaitForArgs({ ms: 5_000 }).conditions.ms, 5_000)
+  assert.equal(parseWaitForArgs({ ms: 30_000, reason: 'countdown timer' }).conditions.ms, 30_000)
+  assert.throws(() => parseWaitForArgs({ ms: 5_001 }), error => error.code === 'BAD_WAIT')
+  assert.throws(() => parseWaitForArgs({ ms: 6_000, reason: '   ' }), error => error.code === 'BAD_WAIT')
+  assert.throws(() => parseWaitForArgs({ ms: 6_000, reason: 'r'.repeat(201) }), error => error.code === 'BAD_WAIT')
 })
 
 test('parseWaitForArgs expands only omitted timeouts and rejects explicit timeout before ms', () => {
-  assert.equal(parseWaitForArgs({ ms: 20_000 }).timeoutMs, 20_000)
-  assert.equal(parseWaitForArgs({ ms: 20_000, timeout_ms: 20_000 }).timeoutMs, 20_000)
+  assert.equal(parseWaitForArgs({ ms: 20_000, reason: 'timer' }).timeoutMs, 20_000)
+  assert.equal(parseWaitForArgs({ ms: 20_000, timeout_ms: 20_000, reason: 'timer' }).timeoutMs, 20_000)
   assert.throws(
     () => parseWaitForArgs({ ms: 20_000, timeout_ms: 19_999 }),
     error => error.code === 'BAD_WAIT',

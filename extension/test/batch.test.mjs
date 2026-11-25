@@ -221,9 +221,15 @@ test('batch accepts valid nested guards and DSML-looking user text values', asyn
   assert.equal(fake.captures, 0)
 })
 
-test('standalone wait_for supports default, auto, compact, and none views', async t => {
+test('standalone wait_for defaults omitted view to compact (or full after navigation) and supports explicit views', async t => {
   const fake = fakeBrowser(t)
-  const full = await execute('wait_for', { url: '/ready' }, {})
+  const omitted = await execute('wait_for', { url: '/ready' }, {})
+  assert.equal(omitted.view, 'compact')
+  assert.equal(omitted.screenshotSkipped, true)
+  assert.equal(omitted.waited.found, true)
+  assert.equal(fake.captures, 0)
+
+  const full = await execute('wait_for', { url: '/ready', view: 'full' }, {})
   assert.equal(full.view, 'full')
   assert.equal(full.waited.found, true)
   assert.equal(fake.captures, 1)
@@ -242,6 +248,17 @@ test('standalone wait_for supports default, auto, compact, and none views', asyn
   const auto = await execute('wait_for', { url: '/ready', view: 'auto' }, {})
   assert.equal(auto.view, 'compact')
   assert.equal(fake.captures, 1)
+
+  const navFake = fakeBrowser(t, { conditionResults: [false, true] })
+  const origGet = globalThis.chrome.tabs.get
+  globalThis.chrome.tabs.get = async id => {
+    navFake.tab.url = 'https://example.test/next'
+    return origGet(id)
+  }
+  const navigated = await execute('wait_for', { url: '/next' }, {})
+  assert.equal(navigated.view, 'full')
+  assert.equal(navigated.waited.navigatedDuringWait?.to, 'https://example.test/next')
+  assert.equal(navFake.captures, 1)
 })
 
 test('standalone wait_for rejects unknown fields and invalid views before page access', async t => {
