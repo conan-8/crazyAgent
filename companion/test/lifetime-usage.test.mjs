@@ -77,6 +77,7 @@ test('lifetime totals survive reconstruction, accumulate once per turn, and stay
     reasoningTokens: 12,
     totalTokens: 192,
     totalCostUsd: 0,
+    costedTokens: 0,
     startedAt: '2026-11-18T10:00:00.000Z',
     updatedAt: '2026-11-19T11:00:00.000Z',
   })
@@ -126,10 +127,16 @@ test('estimateUsageCostUsd and LifetimeUsageStore compute and persist totalCostU
     reasoningTokens: 50_000,
   }, pricing)
   assert.equal(cost, 5.475)
+  // Without explicit cacheRead pricing, falls back to 10% of prompt rate rather than 100%.
+  assert.equal(estimateUsageCostUsd({
+    inputTokens: 1_000_000,
+    outputTokens: 0,
+    cacheReadTokens: 1_000_000,
+  }, { prompt: 0.000001, completion: 0.000002 }), 1.1)
   assert.equal(estimateUsageCostUsd({ inputTokens: 500, outputTokens: 200 }, null), 0)
 
   const file = join(tempDir(t), 'usage.json')
-  // Legacy v1 file without totalCostUsd loads cleanly with totalCostUsd: 0.
+  // Legacy v1 file without totalCostUsd loads cleanly with totalCostUsd: 0 and costedTokens: 0.
   writeFileSync(file, JSON.stringify({
     version: 1,
     turns: 1,
@@ -145,6 +152,7 @@ test('estimateUsageCostUsd and LifetimeUsageStore compute and persist totalCostU
   }))
   const store = new LifetimeUsageStore({ file, now: () => new Date('2026-11-20T12:00:00.000Z') })
   assert.equal(store.snapshot().totalCostUsd, 0)
+  assert.equal(store.snapshot().costedTokens, 0)
   const recorded = store.record('cost-turn-1', {
     inputTokens: 1_000_000,
     outputTokens: 100_000,
@@ -153,5 +161,8 @@ test('estimateUsageCostUsd and LifetimeUsageStore compute and persist totalCostU
     reasoningTokens: 50_000,
   }, { pricing })
   assert.equal(recorded.usage.totalCostUsd, 5.475)
-  assert.equal(new LifetimeUsageStore({ file }).snapshot().totalCostUsd, 5.475)
+  assert.equal(recorded.usage.costedTokens, 3_200_000)
+  const reloaded = new LifetimeUsageStore({ file }).snapshot()
+  assert.equal(reloaded.totalCostUsd, 5.475)
+  assert.equal(reloaded.costedTokens, 3_200_000)
 })

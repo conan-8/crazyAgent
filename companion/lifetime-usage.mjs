@@ -28,6 +28,11 @@ function roundUsd(value) {
   return Math.round(value * 1e8) / 1e8
 }
 
+function validRate(value) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : null
+}
+
 function validCost(value) {
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 ? roundUsd(number) : null
@@ -44,11 +49,11 @@ function costAmount(value) {
 export function estimateUsageCostUsd(usage, pricing) {
   if (!isRecord(pricing)) return 0
   const normalized = normalizeTokenUsage(usage)
-  const promptRate = validCost(pricing.prompt)
-  const completionRate = validCost(pricing.completion)
+  const promptRate = validRate(pricing.prompt)
+  const completionRate = validRate(pricing.completion)
   if (promptRate === null && completionRate === null) return 0
-  const cacheReadRate = validCost(pricing.cacheRead) ?? validCost(pricing.input_cache_read) ?? promptRate ?? 0
-  const cacheWriteRate = validCost(pricing.cacheWrite) ?? validCost(pricing.input_cache_write) ?? promptRate ?? 0
+  const cacheReadRate = validRate(pricing.cacheRead) ?? validRate(pricing.input_cache_read) ?? (promptRate !== null ? promptRate * 0.1 : 0)
+  const cacheWriteRate = validRate(pricing.cacheWrite) ?? validRate(pricing.input_cache_write) ?? promptRate ?? 0
   const total = normalized.inputTokens * (promptRate ?? 0)
     + normalized.outputTokens * (completionRate ?? 0)
     + normalized.cacheReadTokens * cacheReadRate
@@ -77,6 +82,7 @@ function emptyState(now) {
     turns: 0,
     ...normalizeTokenUsage(),
     totalCostUsd: 0,
+    costedTokens: 0,
     startedAt: now().toISOString(),
     updatedAt: null,
     processedTurnIds: [],
@@ -92,13 +98,18 @@ function readState(file, now) {
   }
   if (!isRecord(parsed) || parsed.version !== 1) return emptyState(now)
   const usage = normalizeTokenUsage(parsed)
+  const totalCostUsd = costAmount(parsed.totalCostUsd)
+  const costedTokens = parsed.costedTokens !== undefined
+    ? Math.min(usage.totalTokens, count(parsed.costedTokens))
+    : totalCostUsd > 0 ? usage.totalTokens : 0
   const processedTurnIds = Array.isArray(parsed.processedTurnIds)
     ? [...new Set(parsed.processedTurnIds.filter(value => typeof value === 'string' && value.length > 0 && value.length <= 160))].slice(-MAX_TRACKED_TURN_IDS)
     : []
   return {
     turns: count(parsed.turns),
     ...usage,
-    totalCostUsd: costAmount(parsed.totalCostUsd),
+    totalCostUsd,
+    costedTokens,
     startedAt: timestamp(parsed.startedAt, now().toISOString()),
     updatedAt: timestamp(parsed.updatedAt),
     processedTurnIds,
@@ -123,6 +134,7 @@ export class LifetimeUsageStore {
       reasoningTokens: this.state.reasoningTokens,
       totalTokens: this.state.totalTokens,
       totalCostUsd: this.state.totalCostUsd,
+      costedTokens: this.state.costedTokens,
       startedAt: this.state.startedAt,
       updatedAt: this.state.updatedAt,
     }
@@ -134,6 +146,10 @@ export class LifetimeUsageStore {
       || usage.totalTokens === 0 || this.state.processedTurnIds.includes(turnId)) {
       return { changed: false, usage: this.snapshot() }
     }
+    const hasExplicitCost = validCost(options?.costUsd) !== null || validCost(value?.costUsd) !== null
+    const hasRates = isRecord(options?.pricing)
+      && (validRate(options.pricing.prompt) !== null || validRate(options.pricing.completion) !== null)
+    const hasPricing = hasExplicitCost || hasRates
     const turnCost = validCost(options?.costUsd) ?? validCost(value?.costUsd) ?? estimateUsageCostUsd(usage, options?.pricing)
     const next = {
       turns: add(this.state.turns, 1),
@@ -144,6 +160,7 @@ export class LifetimeUsageStore {
       reasoningTokens: add(this.state.reasoningTokens, usage.reasoningTokens),
       totalTokens: add(this.state.totalTokens, usage.totalTokens),
       totalCostUsd: roundUsd(this.state.totalCostUsd + (turnCost ?? 0)),
+      costedTokens: hasPricing ? add(this.state.costedTokens, usage.totalTokens) : this.state.costedTokens,
       startedAt: this.state.startedAt,
       updatedAt: this.now().toISOString(),
       processedTurnIds: [...this.state.processedTurnIds, turnId].slice(-MAX_TRACKED_TURN_IDS),

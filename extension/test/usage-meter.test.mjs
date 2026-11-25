@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage } from '../sidepanel/usage-meter.js'
+import { estimateLifetimeCostUsd, formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage, resolveLifetimeCost } from '../sidepanel/usage-meter.js'
 
 test('sidebar lifetime usage is normalized and reasoning stays inside output', () => {
   assert.deepEqual(normalizeLifetimeUsage({
@@ -23,16 +23,64 @@ test('sidebar lifetime usage is normalized and reasoning stays inside output', (
     reasoningTokens: 30,
     totalTokens: 175,
     totalCostUsd: 1.255,
+    costedTokens: 175,
     startedAt: '2026-11-18T10:00:00.000Z',
     updatedAt: null,
   })
   assert.equal(normalizeLifetimeUsage(null).totalTokens, 0)
   assert.equal(normalizeLifetimeUsage(null).totalCostUsd, 0)
+  assert.equal(normalizeLifetimeUsage(null).costedTokens, 0)
   assert.equal(normalizeLifetimeUsage({ totalCostUsd: -3 }).totalCostUsd, 0)
+  assert.equal(normalizeLifetimeUsage({ inputTokens: 1000, totalCostUsd: 0 }).costedTokens, 0)
   assert.equal(normalizeLifetimeUsage([]).turns, 0)
   assert.equal(normalizeLifetimeUsage({ totalTokens: -5 }).totalTokens, 0)
   assert.equal(normalizeLifetimeUsage({ inputTokens: 10, outputTokens: 5 }).totalTokens, 15)
   assert.equal(normalizeLifetimeUsage({ inputTokens: 10, outputTokens: 5, totalTokens: 2 }).totalTokens, 15)
+})
+
+test('estimateLifetimeCostUsd and resolveLifetimeCost compute token-based estimates for legacy and hybrid histories', () => {
+  const deepseekPricing = { prompt: 0.00000015, completion: 0.0000006, cacheRead: 0.000000003 }
+  const legacyUsage = {
+    turns: 116,
+    inputTokens: 9_026_930,
+    outputTokens: 532_817,
+    cacheReadTokens: 173_489_424,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 183_049_171,
+  }
+  const est = estimateLifetimeCostUsd(legacyUsage, deepseekPricing)
+  assert.equal(formatUsdCost(est), '$2.19')
+  assert.deepEqual(resolveLifetimeCost(legacyUsage, deepseekPricing), {
+    costUsd: est,
+    estimated: true,
+    hasRates: true,
+  })
+
+  // Missing cacheRead falls back to 10% of prompt rate.
+  assert.equal(
+    estimateLifetimeCostUsd({ inputTokens: 1_000_000, cacheReadTokens: 1_000_000 }, { prompt: 0.000001, completion: 0.000002 }),
+    1.1,
+  )
+
+  // Hybrid history (historical uncosted tokens + 1 newly recorded priced turn) retains uncosted estimate.
+  const hybrid = resolveLifetimeCost({
+    turns: 10,
+    inputTokens: 1_000_000,
+    outputTokens: 500_000,
+    totalTokens: 1_500_000,
+    totalCostUsd: 0.25,
+    costedTokens: 500_000,
+  }, { prompt: 0.000001, completion: 0.000002 })
+  assert.equal(hybrid.estimated, true)
+  assert.ok(Math.abs(hybrid.costUsd - (0.25 + 2 * (1_000_000 / 1_500_000))) < 1e-6)
+
+  // Fully costed snapshot reports exact recorded USD without estimated flag.
+  assert.deepEqual(resolveLifetimeCost({ totalTokens: 35_900_800, totalCostUsd: 18.42 }, deepseekPricing), {
+    costUsd: 18.42,
+    estimated: false,
+    hasRates: true,
+  })
 })
 
 test('formatUsdCost renders readable lifetime totals across scales', () => {

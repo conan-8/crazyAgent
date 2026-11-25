@@ -114,19 +114,19 @@ export async function checkEligibility({ root, version, run = runCommand }) {
   }
   if (!sameRoot) return { ok: false, reason: 'the installation is not the root of its Git checkout' }
 
-  const remote = await git(['remote', 'get-url', 'origin'])
+  const [remote, branch, head, tag, status] = await Promise.all([
+    git(['remote', 'get-url', 'origin']),
+    git(['symbolic-ref', '-q', 'HEAD']),
+    git(['rev-parse', 'HEAD']),
+    git(['rev-parse', '--verify', '--quiet', `refs/tags/v${version}^{commit}`]),
+    git(['status', '--porcelain', '--untracked-files=no']),
+  ])
+
   if (remote.code !== 0 || !isReleaseRemote(remote.stdout)) return { ok: false, reason: `origin is not the ${RELEASE_REPO} repository` }
-
-  const branch = await git(['symbolic-ref', '-q', 'HEAD'])
   if (branch.code === 0) return { ok: false, reason: 'the checkout is on a branch (development checkout), not a release tag' }
-
-  const head = await git(['rev-parse', 'HEAD'])
-  const tag = await git(['rev-parse', '--verify', '--quiet', `refs/tags/v${version}^{commit}`])
   if (head.code !== 0 || tag.code !== 0 || head.stdout.trim() !== tag.stdout.trim()) {
     return { ok: false, reason: `the checkout is not exactly at release tag v${version}` }
   }
-
-  const status = await git(['status', '--porcelain', '--untracked-files=no'])
   if (status.code !== 0) return { ok: false, reason: 'git status failed' }
   if (status.stdout.trim().length > 0) return { ok: false, reason: 'the checkout has local changes to tracked files' }
   return { ok: true }
@@ -153,17 +153,18 @@ export async function fetchLatestRelease({ fetchImpl = fetch, timeoutMs = 15_000
 /**
  * Fetch exactly one release tag and confirm it carries the announced version.
  * Changes no working-tree file.
- * @param {{root: string, version: string, run?: typeof runCommand}} input
+ * @param {{root: string, version: string, run?: typeof runCommand, timeoutMs?: number}} input
  * @returns {Promise<{ok: true} | {ok: false, reason: string}>}
  */
-export async function fetchReleaseTag({ root, version, run = runCommand }) {
+export async function fetchReleaseTag({ root, version, run = runCommand, timeoutMs }) {
   const ref = `refs/tags/v${version}`
-  const shallow = await run('git', ['rev-parse', '--is-shallow-repository'], { cwd: root })
+  const runOpts = { cwd: root, ...(timeoutMs ? { timeoutMs } : {}) }
+  const shallow = await run('git', ['rev-parse', '--is-shallow-repository'], runOpts)
   const depth = shallow.code === 0 && shallow.stdout.trim() === 'true' ? ['--depth', '1'] : []
   // No leading "+": an existing local tag that differs is an error, not overwritten.
-  const fetched = await run('git', ['fetch', '--no-tags', ...depth, 'origin', `${ref}:${ref}`], { cwd: root })
+  const fetched = await run('git', ['fetch', '--no-tags', ...depth, 'origin', `${ref}:${ref}`], runOpts)
   if (fetched.code !== 0) return { ok: false, reason: `git fetch failed: ${lastLine(fetched)}` }
-  const manifest = await run('git', ['show', `${ref}:package.json`], { cwd: root })
+  const manifest = await run('git', ['show', `${ref}:package.json`], runOpts)
   let tagged
   try {
     tagged = JSON.parse(manifest.stdout).version
@@ -381,7 +382,7 @@ export class Updater {
     this.busy = true
     this.#set('checking')
     try {
-      await this.#check({ ignoreFailedCooldown: true })
+      await this.#check({ ignoreFailedCooldown: true, fetchTimeoutMs: 6_000, gitTimeoutMs: 30_000 })
     } catch (error) {
       this.#set('error', error instanceof Error ? error.message : String(error))
     } finally {
@@ -422,8 +423,8 @@ export class Updater {
     return { ok: true, update: this.status() }
   }
 
-  /** @param {{ignoreFailedCooldown?: boolean}} [options] */
-  async #check({ ignoreFailedCooldown = false } = {}) {
+  /** @param {{ignoreFailedCooldown?: boolean, fetchTimeoutMs?: number, gitTimeoutMs?: number}} [options] */
+  async #check({ ignoreFailedCooldown = false, fetchTimeoutMs, gitTimeoutMs } = {}) {
     this.lastCheckAt = this.now()
     this.nextCheckAt = this.lastCheckAt + CHECK_INTERVAL_MS
     const eligible = await checkEligibility({ root: this.root, version: this.version, run: this.run })
@@ -434,7 +435,7 @@ export class Updater {
     }
     let latest
     try {
-      latest = await fetchLatestRelease({ fetchImpl: this.fetchImpl })
+      latest = await fetchLatestRelease({ fetchImpl: this.fetchImpl, ...(fetchTimeoutMs ? { timeoutMs: fetchTimeoutMs } : {}) })
     } catch (error) {
       this.#set('error', `release check failed: ${error instanceof Error ? error.message : String(error)}`)
       return
@@ -459,7 +460,7 @@ export class Updater {
       this.#set('pending')
       return
     }
-    const fetched = await fetchReleaseTag({ root: this.root, version: latest, run: this.run })
+    const fetched = await fetchReleaseTag({ root: this.root, version: latest, run: this.run, ...(gitTimeoutMs ? { timeoutMs: gitTimeoutMs } : {}) })
     if (!fetched.ok) {
       this.#set('error', fetched.reason)
       return

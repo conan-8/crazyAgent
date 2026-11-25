@@ -9,6 +9,11 @@ function timestamp(value) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null
 }
 
+function validRate(value) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : null
+}
+
 function costUsd(value) {
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 ? Math.round(number * 1e8) / 1e8 : 0
@@ -16,6 +21,7 @@ function costUsd(value) {
 
 export function normalizeLifetimeUsage(value) {
   const usage = value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const totalCostUsd = costUsd(usage.totalCostUsd)
   const normalized = {
     turns: count(usage.turns),
     inputTokens: count(usage.inputTokens),
@@ -24,13 +30,50 @@ export function normalizeLifetimeUsage(value) {
     cacheWriteTokens: count(usage.cacheWriteTokens),
     reasoningTokens: Math.min(count(usage.reasoningTokens), count(usage.outputTokens)),
     totalTokens: 0,
-    totalCostUsd: costUsd(usage.totalCostUsd),
+    totalCostUsd,
+    costedTokens: 0,
     startedAt: timestamp(usage.startedAt),
     updatedAt: timestamp(usage.updatedAt),
   }
   const componentTotal = Math.min(MAX_COUNT, normalized.inputTokens + normalized.outputTokens + normalized.cacheReadTokens + normalized.cacheWriteTokens)
   normalized.totalTokens = Math.max(count(usage.totalTokens), componentTotal)
+  normalized.costedTokens = usage.costedTokens !== undefined
+    ? Math.min(normalized.totalTokens, count(usage.costedTokens))
+    : totalCostUsd > 0 ? normalized.totalTokens : 0
   return normalized
+}
+
+export function estimateLifetimeCostUsd(value, pricing) {
+  if (pricing === null || typeof pricing !== 'object' || Array.isArray(pricing)) return 0
+  const usage = normalizeLifetimeUsage(value)
+  const promptRate = validRate(pricing.prompt)
+  const completionRate = validRate(pricing.completion)
+  if (promptRate === null && completionRate === null) return 0
+  const cacheReadRate = validRate(pricing.cacheRead) ?? validRate(pricing.input_cache_read) ?? (promptRate !== null ? promptRate * 0.1 : 0)
+  const cacheWriteRate = validRate(pricing.cacheWrite) ?? validRate(pricing.input_cache_write) ?? promptRate ?? 0
+  const total = usage.inputTokens * (promptRate ?? 0)
+    + usage.outputTokens * (completionRate ?? 0)
+    + usage.cacheReadTokens * cacheReadRate
+    + usage.cacheWriteTokens * cacheWriteRate
+  return costUsd(total)
+}
+
+export function resolveLifetimeCost(value, pricing) {
+  const usage = normalizeLifetimeUsage(value)
+  if (usage.totalTokens === 0) return { costUsd: 0, estimated: false, hasRates: false }
+  const uncostedTokens = Math.max(0, usage.totalTokens - usage.costedTokens)
+  const hasRates = Boolean(pricing && typeof pricing === 'object' && !Array.isArray(pricing)
+    && (validRate(pricing.prompt) !== null || validRate(pricing.completion) !== null))
+  if (uncostedTokens === 0) {
+    return { costUsd: usage.totalCostUsd, estimated: false, hasRates: true }
+  }
+  const fullEstimate = estimateLifetimeCostUsd(usage, pricing)
+  const uncostedShare = fullEstimate * (uncostedTokens / usage.totalTokens)
+  return {
+    costUsd: costUsd(usage.totalCostUsd + uncostedShare),
+    estimated: hasRates && fullEstimate > 0,
+    hasRates,
+  }
 }
 
 export function formatUsdCost(value) {
