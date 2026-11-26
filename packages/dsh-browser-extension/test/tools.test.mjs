@@ -2853,6 +2853,18 @@ test('browser_docs_write forwards validated blocks and formats complete and part
   const partial = await tool.execute({ blocks: [{ text: 'fail' }] }, exec)
   assert.match(partial.content[0].text, /docs.status=partial docs.verifiedCount=0\/1/)
   assert.match(partial.content[0].text, /write incomplete; only blocks marked verified are confirmed/)
+
+  // Single-line whitespace runs like {"text":" "} between styled runs are forwarded.
+  await tool.execute({
+    blocks: [{ runs: [{ text: 'quick', bold: true }, { text: ' ' }, { text: 'brown', italic: true }] }],
+  }, exec)
+  assert.deepEqual(commands.at(-1), {
+    op: 'docs',
+    args: {
+      action: 'write',
+      blocks: [{ runs: [{ text: 'quick', bold: true }, { text: ' ' }, { text: 'brown', italic: true }] }],
+    },
+  })
   assert.match(partial.content[0].text, /never retype the request blindly/)
 })
 
@@ -3053,11 +3065,12 @@ test('Docs tools reject invalid actions and unbounded inputs before the bridge',
     ['browser_docs_page_setup', { margins: { top: -1 } }, /numbers from 0 to 10 inches/],
     ['browser_docs_write', {}, /blocks must be an array/],
     ['browser_docs_write', { blocks: [] }, /blocks must be an array/],
-    ['browser_docs_write', { blocks: [{ text: 'x', items: ['y'], list: 'bulleted' }] }, /exactly one of text, runs, items, blank:true, or page_break:true/],
+    ['browser_docs_write', { blocks: [{ text: 'x', items: ['y'], list: 'bulleted' }] }, /blocks\[0\] has both "text" and "items"; it must contain exactly one of text, runs, items, blank:true, or page_break:true/],
+    ['browser_docs_write', { blocks: [{ text: 'x', runs: [{ text: 'y' }], items: ['z'], list: 'bulleted' }] }, /blocks\[0\] has "text", "runs", "items"; it must contain exactly one/],
     ['browser_docs_write', { blocks: [{ paragraph_style: 'Subtitle' }] }, /Put paragraph_style and other defaults in the SAME block as runs/],
     ['browser_docs_write', { blocks: [{ text: 'two\nlines' }] }, /one non-empty single-line paragraph/],
     ['browser_docs_write', { blocks: [{ blank: true, bold: true }] }, /blank cannot have text, list, or formatting attributes/],
-    ['browser_docs_write', { blocks: [{ page_break: true, text: 'x' }] }, /exactly one of text, runs, items, blank:true, or page_break:true/],
+    ['browser_docs_write', { blocks: [{ page_break: true, text: 'x' }] }, /blocks\[0\] has both "text" and "page_break:true"; it must contain exactly one/],
     ['browser_docs_write', { blocks: [{ page_break: false }] }, /page_break must be true/],
     ['browser_docs_write', { blocks: [{ items: [{ text: 'x', checked: 'yes' }], list: 'checklist' }] }, /optional boolean checked state/],
     ['browser_docs_write', { blocks: [{ items: [{ text: 'x', checked: true }], list: 'numbered' }] }, /single-line string/],
@@ -3065,11 +3078,13 @@ test('Docs tools reject invalid actions and unbounded inputs before the bridge',
     ['browser_docs_write', { blocks: [{ items: ['x'], list: 'numbered', paragraph_style: 'Title' }] }, /list groups cannot set paragraph_style/],
     ['browser_docs_write', { blocks: [{ text: 'x', font_size: 0 }] }, /font_size must be an integer from 1 to 400/],
     ['browser_docs_write', { blocks: [{ runs: [] }] }, /runs must contain 1 to 100 runs/],
+    ['browser_docs_write', { blocks: [{ runs: [{ text: '' }] }] }, /non-empty single-line string/],
+    ['browser_docs_write', { blocks: [{ runs: [{ text: ' ' }, { text: '  ' }] }] }, /runs must contain non-whitespace text/],
     ['browser_docs_write', { blocks: [{ runs: [{ text: 'x', paragraph_style: 'Title' }] }] }, /unknown argument/],
     ['browser_docs_write', { blocks: [{ runs: [{ text: 'x', color: 'blue' }] }] }, /six-digit hex color/],
     ['browser_docs_write', { blocks: [{ runs: [{ text: 'x', highlight: '#fff' }] }] }, /six-digit hex color/],
     ['browser_docs_write', { blocks: [{ runs: [{ text: 'x\ny' }] }] }, /single-line/],
-    ['browser_docs_write', { blocks: [{ runs: [{ text: 'x' }], items: ['y'], list: 'bulleted' }] }, /exactly one of text, runs, items, blank:true, or page_break:true/],
+    ['browser_docs_write', { blocks: [{ runs: [{ text: 'x' }], items: ['y'], list: 'bulleted' }] }, /blocks\[0\] has both "runs" and "items"; it must contain exactly one/],
     ['browser_docs_write', { blocks: [{ text: 'x' }], surprise: true }, /unknown argument/],
     ['browser_docs_replace', {}, /edits must be an array/],
     ['browser_docs_replace', { edits: [] }, /edits must be an array/],
@@ -3088,6 +3103,15 @@ test('Docs tools reject invalid actions and unbounded inputs before the bridge',
     fake.listeners.get('agent/inbox/claimed')({ message: { content: [{ type: 'text', text: `validation ${turn}` }] }, turn: ++turn })
     await assert.rejects(() => fake.tools.get(toolName).execute(args, exec), pattern)
   }
+  fake.listeners.get('agent/inbox/claimed')({ message: { content: [{ type: 'text', text: `validation ${turn}` }] }, turn: ++turn })
+  await assert.rejects(
+    () => fake.tools.get('browser_docs_write').execute({ blocks: [{ text: 'x', items: ['y'], list: 'bulleted' }] }, exec),
+    err => {
+      assert.match(err.message, /blocks\[0\] has both "text" and "items"/)
+      assert.doesNotMatch(err.message, /formatting-only block/)
+      return true
+    },
+  )
   assert.equal(commands.length, 0)
 })
 
@@ -6884,6 +6908,16 @@ test('browser_docs_table validates create merges/styles, builds styled HTML for 
     { action: 'create', rows: 2, columns: 2, styles: [{ row: 1, font: 'x'.repeat(81) }] },
   ]
   for (const args of invalid) await assert.rejects(() => tool.execute(args, exec))
+  await assert.rejects(
+    () => tool.execute({
+      action: 'create',
+      rows: 3,
+      columns: 4,
+      values: [['Name', 'Value', 'Notes', 'Status'], ['Alpha', '10', 'First', 'Open'], ['Beta', '20', '', 'Closed']],
+      merges: [{ row: 3, column: 3, colspan: 2 }],
+    }, exec),
+    /covers non-empty cell values\[2\]\[3\]; put merged text in the top-left cell values\[2\]\[2\] and leave covered cells ""/,
+  )
 
   // buildDocsTableCreateHtml preserves double & leading/trailing spaces without altering single internal spaces.
   const spaced = buildDocsTableCreateHtml({

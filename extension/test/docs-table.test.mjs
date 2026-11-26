@@ -1285,7 +1285,17 @@ test('Docs table create supports one-shot merges and layered styles and verifies
 
   assert.throws(() => parseDocsTableArgs({
     action: 'create', rows: 2, columns: 2, values: [['A', 'NonEmpty'], ['B', 'C']], merges: [{ row: 1, column: 1, colspan: 2 }],
-  }), error => error.code === 'DOCS_TABLE_BAD_VALUES')
+  }), error => error.code === 'DOCS_TABLE_BAD_VALUES'
+    && /covers non-empty cell values\[0\]\[1\]; put merged text in the top-left cell values\[0\]\[0\] and leave covered cells ""/.test(error.message))
+
+  assert.throws(() => parseDocsTableArgs({
+    action: 'create',
+    rows: 3,
+    columns: 4,
+    values: [['Name', 'Value', 'Notes', 'Status'], ['Alpha', '10', 'First', 'Open'], ['Beta', '20', '', 'Closed']],
+    merges: [{ row: 3, column: 3, colspan: 2 }],
+  }), error => error.code === 'DOCS_TABLE_BAD_VALUES'
+    && /covers non-empty cell values\[2\]\[3\]; put merged text in the top-left cell values\[2\]\[2\] and leave covered cells ""/.test(error.message))
 
   const baseHtml = '<html><body><p>Intro</p></body></html>'
   const prefix = parseDocStructure(baseHtml)

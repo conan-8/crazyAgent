@@ -123,7 +123,7 @@ function validateCreateMerges(merges, rows, columns, values) {
         if (occupied.has(key)) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${label} overlaps an earlier merge region at row ${r}, column ${c}`)
         occupied.add(key)
         if ((r !== row || c !== column) && values?.[r - 1]?.[c - 1]) {
-          throw tableFailure('DOCS_TABLE_BAD_VALUES', `${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+          throw tableFailure('DOCS_TABLE_BAD_VALUES', `${label} covers non-empty cell values[${r - 1}][${c - 1}]; put merged text in the top-left cell values[${row - 1}][${column - 1}] and leave covered cells ""`)
         }
       }
     }

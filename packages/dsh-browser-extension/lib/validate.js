@@ -513,7 +513,7 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
               if (occupied.has(key)) errors.push(`${label} overlaps an earlier merge region at row ${r}, column ${c}`)
               occupied.add(key)
               if ((r !== row || c !== column) && forward.values?.[r - 1]?.[c - 1]) {
-                errors.push(`${label} covers non-empty cell values[${r - 1}][${c - 1}]`)
+                errors.push(`${label} covers non-empty cell values[${r - 1}][${c - 1}]; put merged text in the top-left cell values[${row - 1}][${column - 1}] and leave covered cells ""`)
               }
             }
           }
@@ -724,8 +724,21 @@ function validateDocsWriteBlocks(blocks) {
     collectUnknown(`browser_docs_write blocks[${index}]`, block, allowed)
     if (block.blank !== undefined && block.blank !== true) errors.push(`browser_docs_write blocks[${index}].blank must be true when present`)
     if (block.page_break !== undefined && block.page_break !== true) errors.push(`browser_docs_write blocks[${index}].page_break must be true when present`)
-    const kinds = [block.text !== undefined, block.runs !== undefined, block.items !== undefined, block.blank === true, block.page_break === true].filter(Boolean).length
-    if (kinds !== 1) {
+    const presentKinds = [
+      block.text !== undefined ? 'text' : undefined,
+      block.runs !== undefined ? 'runs' : undefined,
+      block.items !== undefined ? 'items' : undefined,
+      block.blank === true ? 'blank:true' : undefined,
+      block.page_break === true ? 'page_break:true' : undefined,
+    ].filter(Boolean)
+    if (presentKinds.length > 1) {
+      const listed = presentKinds.length === 2
+        ? `both "${presentKinds[0]}" and "${presentKinds[1]}"`
+        : presentKinds.map(kind => `"${kind}"`).join(', ')
+      errors.push(`browser_docs_write blocks[${index}] has ${listed}; it must contain exactly one of text, runs, items, blank:true, or page_break:true — remove the extra key(s)`)
+      continue
+    }
+    if (presentKinds.length === 0) {
       errors.push(`browser_docs_write blocks[${index}] must contain exactly one of text, runs, items, blank:true, or page_break:true. Put paragraph_style and other defaults in the SAME block as runs: {"paragraph_style":"Subtitle","runs":[{"text":"date"}]}; a formatting-only block is invalid. Other examples: {"text":"Section One","paragraph_style":"Heading 1"} or {"blank":true}`)
       continue
     }
@@ -747,20 +760,26 @@ function validateDocsWriteBlocks(blocks) {
       if (!Array.isArray(block.runs) || block.runs.length === 0 || block.runs.length > 100) {
         errors.push(`browser_docs_write blocks[${index}].runs must contain 1 to 100 runs`)
       } else {
+        let allRunTextsValid = true
         for (const [runIndex, run] of block.runs.entries()) {
           const path = `browser_docs_write blocks[${index}].runs[${runIndex}]`
           if (!isRecord(run)) {
             errors.push(`${path} must be an object`)
+            allRunTextsValid = false
             continue
           }
           const runAllowed = new Set(['text', 'font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight'])
           collectUnknown(path, run, runAllowed)
-          if (typeof run.text !== 'string' || run.text.trim().length === 0 || /[\r\n]/u.test(run.text)) {
+          if (typeof run.text !== 'string' || run.text.length === 0 || /[\r\n]/u.test(run.text)) {
             errors.push(`${path}.text must be one non-empty single-line string`)
+            allRunTextsValid = false
           } else {
             totalChars += run.text.length
           }
           validateFormat(run, path, false)
+        }
+        if (allRunTextsValid && block.runs.map(run => run.text).join('').trim().length === 0) {
+          errors.push(`browser_docs_write blocks[${index}].runs must contain non-whitespace text; use {"blank":true} for an empty paragraph`)
         }
       }
     } else {
