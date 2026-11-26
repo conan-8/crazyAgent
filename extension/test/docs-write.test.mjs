@@ -1042,3 +1042,67 @@ test('Docs write skips post-save settle sleep when saveStatus already reads save
   assert.equal(savePolls, 1)
   assert.equal(alreadySaved.io.now() - startMs, 250)
 })
+
+test('Docs write reports smart-punctuation mismatch as DOCS_WRITE_VERIFY_FAILED without retrying export verification', async () => {
+  const curly = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => ({ ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }),
+    transformVerifyBlocks: blocks => blocks.map(block => (
+      block.text === 'Reference command: git commit -m "daily reading"'
+        ? { ...block, text: 'Reference command: git commit -m "daily reading\u201D', runsData: [{ text: 'Reference command: git commit -m "daily reading\u201D', format: block.format }] }
+        : block
+    )),
+  })
+  const startMs = curly.io.now()
+  const result = await runWrite(curly, [
+    { text: 'Section Three', paragraph_style: 'Heading 1' },
+    { text: 'Intro paragraph' },
+    { text: 'Reference command: git commit -m "daily reading"' },
+    { text: 'Trailing paragraph' },
+  ])
+  assert.equal(result.docs.status, 'partial')
+  assert.equal(result.docs.verifiedCount, 2)
+  assert.equal(result.docs.failure.code, 'DOCS_WRITE_VERIFY_FAILED')
+  assert.equal(result.docs.failure.index, 2)
+  assert.equal('retryable' in result.docs.failure, false)
+  assert.equal(curly.exports.length, 2, '1 baseline + 1 verify export without retry sleeps')
+  assert.equal(curly.io.now() - startMs, 250)
+
+  // Non-smart-punctuation mismatch still retries within the verification window
+  const typo = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => ({ ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }),
+    transformVerifyBlocks: blocks => blocks.map(block => (
+      block.text === 'Reference command: git commit -m "daily reading"'
+        ? { ...block, text: 'Reference command: git commit -m "daily readin"', runsData: [{ text: 'Reference command: git commit -m "daily readin"', format: block.format }] }
+        : block
+    )),
+  })
+  const typoStartMs = typo.io.now()
+  const typoResult = await runWrite(typo, [
+    { text: 'Section Three', paragraph_style: 'Heading 1' },
+    { text: 'Intro paragraph' },
+    { text: 'Reference command: git commit -m "daily reading"' },
+    { text: 'Trailing paragraph' },
+  ])
+  assert.equal(typoResult.docs.status, 'partial')
+  assert.equal(typoResult.docs.failure.code, 'DOCS_WRITE_VERIFY_FAILED')
+  assert.ok(typo.exports.length > 2, 'ordinary text divergence keeps retrying')
+  assert.ok(typo.io.now() - typoStartMs > 250)
+})
+
+test('Docs write allows single-line whitespace inline runs between styled runs while rejecting all-whitespace runs', async () => {
+  const spaced = fakeWrite()
+  const result = await runWrite(spaced, [
+    { runs: [{ text: 'quick', bold: true }, { text: ' ' }, { text: 'brown', italic: true }] },
+  ])
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(result.docs.verifiedCount, 1)
+  assert.equal(spaced.state.blocks[1].text, 'quick brown')
+
+  const blankOnly = fakeWrite()
+  await assert.rejects(
+    () => runWrite(blankOnly, [{ runs: [{ text: ' ' }, { text: '  ' }] }]),
+    error => error.code === 'DOCS_BAD_DOCS_BLOCKS' && /runs must contain non-whitespace text/.test(error.message),
+  )
+})

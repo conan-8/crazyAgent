@@ -285,6 +285,52 @@ test('compareLayoutFingerprints treats changed text as structural, not as drift'
   const shift = compareLayoutFingerprints(before, after)
   assert.equal(shift.layoutChanged, false)
   assert.equal(shift.structural, true)
+  assert.equal(shift.geometryChanged, false)
+})
+
+test('compareLayoutFingerprints distinguishes in-place status updates from real geometry changes', () => {
+  const statusPill = (text, w) => ({ tag: 'div', text, x: 326, y: 9, w, h: 28 })
+  const lastEdit = text => ({ tag: 'div', text, x: 753, y: 9, w: 41, h: 41 })
+
+  // In-place text change + width collapse at identical (tag, x, y, h)
+  const pillCollapse = compareLayoutFingerprints(
+    [statusPill('Document status: Saving….', 83), lastEdit('Last edit was seconds ago')],
+    [statusPill('Document status: Saved to Drive.', 28), lastEdit('Last edit was made seconds ago by Conan Yi')],
+  )
+  assert.equal(pillCollapse.layoutChanged, false)
+  assert.equal(pillCollapse.structural, true)
+  assert.equal(pillCollapse.geometryChanged, false)
+
+  // Added control
+  assert.equal(
+    compareLayoutFingerprints([control('Alpha', 20, 100)], [control('Alpha', 20, 100), control('Menu', 20, 140)]).geometryChanged,
+    true,
+  )
+  // Removed control
+  assert.equal(
+    compareLayoutFingerprints([control('Alpha', 20, 100), control('Menu', 20, 140)], [control('Alpha', 20, 100)]).geometryChanged,
+    true,
+  )
+  // Same total count but swapped at a different position
+  assert.equal(
+    compareLayoutFingerprints([control('Alpha', 20, 100)], [control('Beta', 20, 180)]).geometryChanged,
+    true,
+  )
+  // Moved-and-renamed control
+  assert.equal(
+    compareLayoutFingerprints([control('Alpha', 20, 100)], [control('Alpha 2', 20, 120)]).geometryChanged,
+    true,
+  )
+  // Tag changed at same position
+  assert.equal(
+    compareLayoutFingerprints([{ tag: 'button', text: 'OK', x: 20, y: 100, w: 60, h: 24 }], [{ tag: 'div', text: 'Done', x: 20, y: 100, w: 60, h: 24 }]).geometryChanged,
+    true,
+  )
+  // Vertical height expansion at same position
+  assert.equal(
+    compareLayoutFingerprints([{ tag: 'div', text: 'Menu', x: 20, y: 100, w: 120, h: 28 }], [{ tag: 'div', text: 'Menu expanded', x: 20, y: 100, w: 120, h: 160 }]).geometryChanged,
+    true,
+  )
 })
 
 test('compareLayoutFingerprints pairs duplicate labels in document order', () => {
@@ -432,6 +478,96 @@ test('canvasBasisError rejects scroll, viewport, URL, and structural drift', () 
   assert.equal(canvasBasisError(basis, { ...metrics, url: `${url}#other` }, { x: 0, y: 0 }).code, 'STALE_VIEW')
   const structural = { ...metrics, fingerprint: { layout: [control('Font list', 100, 70), control('New menu', 100, 100)] } }
   assert.match(canvasBasisError(basis, structural, { x: 0, y: 0 }).message, /layout changed/u)
+
+  // Docs top-bar status pill and Last edit text/width changes do not invalidate coordinates
+  const docsBasis = {
+    ...basis,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Document status: Saving….', x: 326, y: 9, w: 83, h: 28 },
+        { tag: 'div', text: 'Last edit was seconds ago', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  const pillSavedMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 118, h: 28 },
+        { tag: 'div', text: 'Last edit was made seconds ago by Conan Yi', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  const pillCollapsedMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 28, h: 28 },
+        { tag: 'div', text: 'Last edit was made 2 minutes ago by Conan Yi', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  assert.equal(canvasBasisError(docsBasis, pillSavedMetrics, { x: 0, y: 0 }), undefined)
+  assert.equal(canvasBasisError(docsBasis, pillCollapsedMetrics, { x: 0, y: 0 }), undefined)
+
+  // Real geometry changes still refuse STALE_VIEW
+  const removedMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 28, h: 28 },
+      ],
+    },
+  }
+  const movedMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 95),
+        { tag: 'div', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 28, h: 28 },
+        { tag: 'div', text: 'Last edit was seconds ago', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  const swappedPositionMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Popup item', x: 400, y: 300, w: 120, h: 28 },
+        { tag: 'div', text: 'Last edit was seconds ago', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  const changedTagMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'button', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 28, h: 28 },
+        { tag: 'div', text: 'Last edit was seconds ago', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  const expandedHeightMetrics = {
+    ...metrics,
+    fingerprint: {
+      layout: [
+        control('Font list', 100, 70),
+        { tag: 'div', text: 'Document status: Saved to Drive.', x: 326, y: 9, w: 118, h: 160 },
+        { tag: 'div', text: 'Last edit was seconds ago', x: 753, y: 9, w: 41, h: 41 },
+      ],
+    },
+  }
+  assert.equal(canvasBasisError(docsBasis, removedMetrics, { x: 0, y: 0 }).code, 'STALE_VIEW')
+  assert.equal(canvasBasisError(docsBasis, movedMetrics, { x: 0, y: 0 }).code, 'STALE_VIEW')
+  assert.equal(canvasBasisError(docsBasis, swappedPositionMetrics, { x: 0, y: 0 }).code, 'STALE_VIEW')
+  assert.equal(canvasBasisError(docsBasis, changedTagMetrics, { x: 0, y: 0 }).code, 'STALE_VIEW')
+  assert.equal(canvasBasisError(docsBasis, expandedHeightMetrics, { x: 0, y: 0 }).code, 'STALE_VIEW')
 })
 
 /* ---------------------------------------------------------------- */

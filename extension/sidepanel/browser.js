@@ -229,7 +229,7 @@ const KEY_CHAR_TABLE = (() => {
     add(lower, `Key${upper}`, 65 + index, { shifted: upper })
     add(upper, `Key${upper}`, 65 + index, { needsShift: true })
   }
-  const digitShifted = ['!', '@', '#', '$', '%', '^', '&', '*', '(', ')']
+  const digitShifted = [')', '!', '@', '#', '$', '%', '^', '&', '*', '(']
   for (let digit = 0; digit <= 9; digit += 1) {
     add(String(digit), `Digit${digit}`, 48 + digit, { shifted: digitShifted[digit] })
     add(digitShifted[digit], `Digit${digit}`, 48 + digit, { needsShift: true })
@@ -10186,6 +10186,20 @@ async function docsNavigateFind(context, text, found, target) {
  * bounded and fails closed — no toolbar read or toggle may run on an
  * unproven selection.
  */
+export function docsSelectionMatches(observed, expected) {
+  if (typeof observed !== 'string' || typeof expected !== 'string') return false
+  if (observed === expected) return true
+  if (/[\r\n]/u.test(expected)) return false
+  if (!/[\r\n]/u.test(observed)) return false
+  // Google Docs mirrors visual soft line-wraps inside narrow cells as
+  // internal line breaks ("Read \nnext", "self-\nseeds"). Only normalize
+  // internal single breaks; reject leading, trailing, or empty-line breaks.
+  if (/^[\r\n]|[\r\n]$|\r?\n\r?\n/u.test(observed)) return false
+  if (observed.replace(/\r?\n/gu, '') === expected) return true
+  if (observed.replace(/[ \t]*\r?\n[ \t]*/gu, ' ') === expected) return true
+  return false
+}
+
 function docsProbeCandidate(context, stage, frameId) {
   return frameId === 0
     ? command => docsProbe(context, stage, command)
@@ -10223,7 +10237,7 @@ async function docsWaitDocumentSelection(context, stage, text, timeoutMs = 3_000
   let latest
   while (context.driver.now() < end) {
     latest = await probe('documentSelection')
-    if (latest.present && latest.collapsed === false && latest.text === text) return latest
+    if (latest.present && latest.collapsed === false && docsSelectionMatches(latest.text, text)) return latest
     await context.driver.sleep(60)
   }
   throw docsFailure(stage, 'DOCS_SELECTION_NOT_RESTORED', `The document selection did not become the exact Find match ${JSON.stringify(text.slice(0, 80))}; observed ${JSON.stringify(latest?.text ?? null)} collapsed=${latest?.collapsed ?? 'unknown'}; no formatting was applied to an unproven selection`)
@@ -11261,11 +11275,14 @@ function docsWriteValidateBlocks(blocks) {
         const runAllowed = new Set(['text', ...DOCS_WRITE_INLINE_FIELDS])
         const unknownRun = unknownArgumentMessage(path, run, runAllowed)
         if (unknownRun) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', unknownRun)
-        if (typeof run.text !== 'string' || run.text.trim().length === 0 || /[\r\n]/u.test(run.text)) {
+        if (typeof run.text !== 'string' || run.text.length === 0 || /[\r\n]/u.test(run.text)) {
           throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `${path}.text must be one non-empty single-line string`)
         }
         validateFormat(run, path, false)
         totalChars += run.text.length
+      }
+      if (block.runs.map(run => run.text).join('').trim().length === 0) {
+        throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}].runs must contain non-whitespace text; use {"blank":true} for an empty paragraph`)
       }
     } else {
       if (!['numbered', 'bulleted', 'checklist'].includes(block.list)) throw docsFailure('validate', 'BAD_DOCS_LIST', `blocks[${index}].list must be numbered, bulleted, or checklist`)
@@ -11594,6 +11611,15 @@ export function docsPrefixDifference(prefix, actual, baselineInherited, actualIn
   return undefined
 }
 
+function normalizeDocsSmartTypography(text) {
+  return String(text ?? '')
+    .replace(/[\u201C\u201D]/gu, '"')
+    .replace(/[\u2018\u2019]/gu, "'")
+    .replace(/\u2014/gu, '--')
+    .replace(/\u2013/gu, '-')
+    .replace(/\u2026/gu, '...')
+}
+
 function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklistOwners = new Set(), inheritedMarks = new Map(), baselineInherited = new Map()) {
   const prefixDiff = docsPrefixDifference(prefix, actual, baselineInherited, inheritedMarks)
   if (prefixDiff !== undefined) {
@@ -11617,6 +11643,12 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
       inheritedMarks.get(DOCS_BLOCK_ELEMENTS[actualBlock?.style]),
     )
     if (difference !== undefined) {
+      const permanentSmartTypography = appended.length >= expected.length
+        && block.kind === 'para'
+        && actualBlock?.kind === 'para'
+        && actualBlock.style === block.style
+        && actualBlock.text !== block.text
+        && normalizeDocsSmartTypography(actualBlock.text) === normalizeDocsSmartTypography(block.text)
       return {
         ok: false,
         code: 'DOCS_WRITE_VERIFY_FAILED',
@@ -11625,6 +11657,7 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
         message: `Appended content diverged at user block ${block.owner}: ${difference}`,
         expected: { style: block.style, text: block.text },
         actual: actualBlock ? { style: actualBlock.style, text: actualBlock.text } : undefined,
+        ...(permanentSmartTypography ? { retryable: false } : {}),
       }
     }
     aIdx += 1
@@ -11966,7 +11999,7 @@ async function docsWriteFlow(context, args) {
         verifiedHtml = html
         actual = parseDocStructure(html)
         verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited)
-        if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || context.driver.now() + retryDelay > verificationEnd) break
+        if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || verification.retryable === false || context.driver.now() + retryDelay > verificationEnd) break
         await context.driver.sleep(retryDelay)
         retryDelay = Math.min(2_000, retryDelay * 2)
       }

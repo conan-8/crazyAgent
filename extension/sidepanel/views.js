@@ -22,10 +22,10 @@ const LAYOUT_SHIFT_THRESHOLD_PX = 8
  * @param {Array<{tag?: string, text?: string, x?: number, y?: number, w?: number, h?: number}>} [before]
  * @param {Array<{tag?: string, text?: string, x?: number, y?: number, w?: number, h?: number}>} [after]
  * @param {number} [threshold] px of movement that counts as a shift
- * @returns {{layoutChanged: boolean, movedCount: number, maxDx: number, maxDy: number, structural: boolean, moved: Array<{tag: string, text: string, dx: number, dy: number}>}}
+ * @returns {{layoutChanged: boolean, movedCount: number, maxDx: number, maxDy: number, structural: boolean, geometryChanged: boolean, moved: Array<{tag: string, text: string, dx: number, dy: number}>}}
  */
 export function compareLayoutFingerprints(before, after, threshold = LAYOUT_SHIFT_THRESHOLD_PX) {
-  const unchanged = { layoutChanged: false, movedCount: 0, maxDx: 0, maxDy: 0, structural: false, moved: [] }
+  const unchanged = { layoutChanged: false, movedCount: 0, maxDx: 0, maxDy: 0, structural: false, geometryChanged: false, moved: [] }
   if (!Array.isArray(before) || !Array.isArray(after)) return unchanged
   const limit = Math.max(1, Number(threshold) || LAYOUT_SHIFT_THRESHOLD_PX)
   const keyOf = item => `${String(item?.tag ?? '')}\u0000${String(item?.text ?? '')}`
@@ -73,7 +73,88 @@ export function compareLayoutFingerprints(before, after, threshold = LAYOUT_SHIF
   const structural = before.length !== after.length
     || beforeGroups.size !== afterGroups.size
     || [...beforeGroups].some(([key, fromItems]) => (afterGroups.get(key)?.length ?? 0) !== fromItems.length)
-  return { layoutChanged: movedCount > 0, movedCount, maxDx, maxDy, structural, moved }
+  const geometryChanged = structural ? hasControlGeometryChange(before, after, beforeGroups, afterGroups, limit) : false
+  return { layoutChanged: movedCount > 0, movedCount, maxDx, maxDy, structural, geometryChanged, moved }
+}
+
+/**
+ * Determine whether a structural fingerprint difference reflects controls added,
+ * removed, moved, tag-changed, or vertically resized rather than an in-place
+ * label text/width update (e.g. Google Docs' top-bar status pill).
+ * @param {Array<Record<string, any>>} before
+ * @param {Array<Record<string, any>>} after
+ * @param {Map<string, Array<Record<string, any>>>} beforeGroups
+ * @param {Map<string, Array<Record<string, any>>>} afterGroups
+ * @param {number} limit
+ * @returns {boolean}
+ */
+function hasControlGeometryChange(before, after, beforeGroups, afterGroups, limit) {
+  const validBefore = before.filter(item => item && typeof item === 'object')
+  const validAfter = after.filter(item => item && typeof item === 'object')
+  if (validBefore.length !== validAfter.length) return true
+
+  const unmatchedBefore = []
+  const unmatchedAfter = []
+  for (const [key, fromItems] of beforeGroups) {
+    const toItems = afterGroups.get(key)
+    if (!toItems) {
+      unmatchedBefore.push(...fromItems)
+      continue
+    }
+    if (toItems.length === fromItems.length) continue
+    const used = new Set()
+    for (const from of fromItems) {
+      let bestIdx = -1
+      let bestDist = Infinity
+      for (let i = 0; i < toItems.length; i += 1) {
+        if (used.has(i)) continue
+        const dx = Math.abs(Math.round((Number(toItems[i]?.x) || 0) - (Number(from?.x) || 0)))
+        const dy = Math.abs(Math.round((Number(toItems[i]?.y) || 0) - (Number(from?.y) || 0)))
+        if (dx >= limit || dy >= limit) continue
+        const dist = dx + dy
+        if (dist < bestDist) {
+          bestDist = dist
+          bestIdx = i
+        }
+      }
+      if (bestIdx !== -1) used.add(bestIdx)
+      else unmatchedBefore.push(from)
+    }
+    for (let i = 0; i < toItems.length; i += 1) {
+      if (!used.has(i)) unmatchedAfter.push(toItems[i])
+    }
+  }
+  for (const [key, toItems] of afterGroups) {
+    if (!beforeGroups.has(key)) unmatchedAfter.push(...toItems)
+  }
+
+  if (unmatchedBefore.length !== unmatchedAfter.length) return true
+  const pairedAfter = new Set()
+  for (const u of unmatchedBefore) {
+    const uTag = String(u?.tag ?? '')
+    const ux = Number(u?.x) || 0
+    const uy = Number(u?.y) || 0
+    const uh = u?.h
+    let bestIdx = -1
+    let bestDist = Infinity
+    for (let i = 0; i < unmatchedAfter.length; i += 1) {
+      if (pairedAfter.has(i)) continue
+      const v = unmatchedAfter[i]
+      if (String(v?.tag ?? '') !== uTag) continue
+      const dx = Math.abs((Number(v?.x) || 0) - ux)
+      const dy = Math.abs((Number(v?.y) || 0) - uy)
+      if (dx > 2 || dy > 2) continue
+      if (Number.isFinite(uh) && Number.isFinite(v?.h) && Math.abs(v.h - uh) > 2) continue
+      const dist = dx + dy
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIdx = i
+      }
+    }
+    if (bestIdx === -1) return true
+    pairedAfter.add(bestIdx)
+  }
+  return false
 }
 
 /**
@@ -118,7 +199,7 @@ export function canvasBasisError(basis, metrics, scroll) {
     return stale('The page scrolled since the canvas view was captured.')
   }
   const layout = compareLayoutFingerprints(basis.fingerprint?.layout, metrics.fingerprint?.layout)
-  if (layout.layoutChanged || layout.structural) return stale('The page controls or layout changed since the canvas view was captured.')
+  if (layout.layoutChanged || layout.geometryChanged) return stale('The page controls or layout changed since the canvas view was captured.')
   return undefined
 }
 

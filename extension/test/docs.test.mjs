@@ -9,6 +9,7 @@ import {
   docsReplaceMany,
   docsReplaceText,
   docsSameDocumentUrl,
+  docsSelectionMatches,
   docsSelectText,
   docsSetFont,
   docsToolbarFont,
@@ -2181,7 +2182,10 @@ function fakeFormatManyDocs(options = {}) {
       if (command === 'documentSelection') {
         const block = state.blocks[state.selection?.blockIndex]
         const visible = Boolean(state.selection) && now >= state.selectionVisibleAt
-        const text = visible && block ? block.text.slice(state.selection.start, state.selection.end) : ''
+        const rawText = visible && block ? block.text.slice(state.selection.start, state.selection.end) : ''
+        const text = typeof options.transformDocumentSelection === 'function' && visible
+          ? options.transformDocumentSelection(rawText)
+          : rawText
         return { ok: true, present: true, collapsed: !visible, text }
       }
       if (command === 'format') {
@@ -2531,6 +2535,40 @@ test('Docs format_many recovers a lost selection restore with exactly one scoped
   assert.equal(fake.events.filter(event => event === 'key:b:2').length, 1)
   assert.equal(fake.events.filter(event => event.startsWith('mutate:')).length, 1)
   assert.equal(fake.exports.length, 2)
+})
+
+test('docsSelectionMatches tolerates internal soft line-wraps and fails closed on extra breaks', () => {
+  assert.equal(docsSelectionMatches('Read next', 'Read next'), true)
+  assert.equal(docsSelectionMatches('5 Aug – 30 \nSep', '5 Aug – 30 Sep'), true)
+  assert.equal(docsSelectionMatches('Read \nnext', 'Read next'), true)
+  assert.equal(docsSelectionMatches('Pollinator strip; self-\nseeds freely', 'Pollinator strip; self-seeds freely'), true)
+  assert.equal(
+    docsSelectionMatches(
+      'Forty-two plots, four shared water taps, a tool shed and a \npollinator strip along the north fence. Standard plots are 10 \n× 20 ft; raised beds are 5 × 20 ft.',
+      'Forty-two plots, four shared water taps, a tool shed and a pollinator strip along the north fence. Standard plots are 10 × 20 ft; raised beds are 5 × 20 ft.',
+    ),
+    true,
+  )
+  assert.equal(docsSelectionMatches('Read\nnext', 'Read next'), true)
+
+  assert.equal(docsSelectionMatches('\nRead next', 'Read next'), false)
+  assert.equal(docsSelectionMatches('Read next\n', 'Read next'), false)
+  assert.equal(docsSelectionMatches('Read\n\nnext', 'Read next'), false)
+  assert.equal(docsSelectionMatches('Read\nnext', 'Read\nnext'), true)
+  assert.equal(docsSelectionMatches('Read \nnow', 'Read next'), false)
+  assert.equal(docsSelectionMatches(null, 'Read next'), false)
+})
+
+test('Docs format_many accepts a wrapped cell selection mirror on the first proof without retrying', async () => {
+  const fake = fakeFormatManyDocs({
+    blocks: [formatManyPara('Read next'), formatManyPara('sentinel')],
+    transformDocumentSelection: text => (text === 'Read next' ? 'Read \nnext' : text),
+  })
+  const result = await runFormatManyDocs(fake, [{ text: 'Read next', bold: true }])
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(result.docs.verifiedBy, 'export')
+  assert.equal(fake.events.filter(event => event === 'setFind:Read next').length, 1)
+  assert.equal(fake.events.filter(event => event === 'key:b:2').length, 1)
 })
 
 test('Docs single-edit format keeps its existing path without the selection-proof probe', async () => {

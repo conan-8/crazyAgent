@@ -166,6 +166,47 @@ test('parsePressKeyArgs keeps the legacy single-key and modifier-array paths', (
   assert.equal(plus.key, '+', 'a lone + is the plus character, not a composite separator')
 })
 
+test('parsePressKeyArgs maps all ten US-layout shifted digits accurately', () => {
+  const pairs = [
+    ['0', ')'],
+    ['1', '!'],
+    ['2', '@'],
+    ['3', '#'],
+    ['4', '$'],
+    ['5', '%'],
+    ['6', '^'],
+    ['7', '&'],
+    ['8', '*'],
+    ['9', '('],
+  ]
+  for (const [digit, symbol] of pairs) {
+    const code = `Digit${digit}`
+    const keyCode = 48 + Number(digit)
+
+    const combo = parsePressKeyArgs({ key: `shift+${digit}` })
+    assert.equal(combo.spec.key, symbol, `shift+${digit} key`)
+    assert.equal(combo.spec.text, symbol, `shift+${digit} text`)
+    assert.equal(combo.spec.code, code, `shift+${digit} code`)
+    assert.equal(combo.spec.keyCode, keyCode, `shift+${digit} keyCode`)
+    assert.equal(combo.mask, 8, `shift+${digit} mask`)
+
+    const directSymbol = parsePressKeyArgs({ key: symbol })
+    assert.equal(directSymbol.spec.key, symbol, `${symbol} key`)
+    assert.equal(directSymbol.spec.text, symbol, `${symbol} text`)
+    assert.equal(directSymbol.spec.code, code, `${symbol} code`)
+    assert.equal(directSymbol.spec.keyCode, keyCode, `${symbol} keyCode`)
+    assert.equal(directSymbol.mask, 8, `${symbol} mask`)
+    assert.deepEqual(directSymbol.modifiers, [], `${symbol} modifiers`)
+
+    const plainDigit = parsePressKeyArgs({ key: digit })
+    assert.equal(plainDigit.spec.key, digit, `${digit} key`)
+    assert.equal(plainDigit.spec.text, digit, `${digit} text`)
+    assert.equal(plainDigit.spec.code, code, `${digit} code`)
+    assert.equal(plainDigit.spec.keyCode, keyCode, `${digit} keyCode`)
+    assert.equal(plainDigit.mask, 0, `${digit} mask`)
+  }
+})
+
 test('parsePressKeyArgs rejects malformed composite strings with BAD_KEY', () => {
   assert.throws(
     () => parsePressKeyArgs({ key: 'hyper+Tab' }),
