@@ -545,3 +545,33 @@ test('SUBGOAL_DWELL resets on novel SPA screen controls on the same URL, not whe
   call(l, 'a2', 'browser_click', { label: 7 }); result(l, 'a2', { ok: true, text: screenA })
   assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'), 'returning to an already-seen SPA screen must not reset SUBGOAL_DWELL')
 })
+
+test('SUBGOAL_DWELL tracks SPA screen signatures accurately across delta-labelled full views', () => {
+  const t = clock()
+  const l = ledger(t)
+  const url = 'https://app.example.test/gauntlet?seed=2'
+  const screenAAnchor = `clicked label 1: button "Start"\nresult: changed (dom)\ntab 1 "Gauntlet" ${url}\nlabels (click by number): 3\n[4] button "End run"\n[5] button "Skip"\n[6] button "Submit"`
+  const screenBDelta = `clicked label 6: button "Submit"\nresult: changed (dom)\ntab 1 "Gauntlet" ${url}\nlabels delta (4 total): +3 new, ~0 updated, -2 gone\n+[7] button "Dashboard"\n+[8] button "Projects"\n+[9] button "Billing"\nremoved: [5,6]`
+  const backToADelta = `clicked label 7: button "Dashboard"\nresult: changed (dom)\ntab 1 "Gauntlet" ${url}\nlabels delta (3 total): +0 new, ~0 updated, -3 gone\nrestored unchanged: [5,6]\nremoved: [7-9]`
+
+  call(l, 'a1', 'browser_click', { label: 1 }); result(l, 'a1', { ok: true, text: screenAAnchor })
+  for (let i = 0; i < 5; i += 1) {
+    call(l, `e${i}`, 'browser_click', { label: 90 + i })
+    result(l, `e${i}`, { ok: false, text: 'ERR_MISS: nope' })
+    t.advance(35_000)
+  }
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+
+  call(l, 'b1', 'browser_click', { label: 6 }); result(l, 'b1', { ok: true, text: screenBDelta })
+  assert.ok(!kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+
+  for (let i = 0; i < 5; i += 1) {
+    call(l, `eb${i}`, 'browser_click', { label: 80 + i })
+    result(l, `eb${i}`, { ok: false, text: 'ERR_MISS: nope' })
+    t.advance(35_000)
+  }
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+
+  call(l, 'a2', 'browser_click', { label: 7 }); result(l, 'a2', { ok: true, text: backToADelta })
+  assert.ok(kinds(assess(l.snapshot(), t.now())).includes('SUBGOAL_DWELL:suspect'))
+})

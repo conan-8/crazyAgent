@@ -11,12 +11,14 @@
  * @module dsh-browser-extension
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import WebSocket from 'ws'
 import { BrowserUseProviderName } from '@deepseek-ai/dsh-browser-use/brand'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
+import { ViewDeltaTracker } from './view-delta.js'
 import { planImageOffload, planMidTurnOffload } from './image-budget.js'
 import { classifyPrompt, effortFor, escalateEffort, shouldEscalate } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
@@ -67,6 +69,10 @@ import { NAVIGATION_KEYS, createCallGuard, toolResultText, noProgressResultText 
 export { noProgressResultText } from './repeat-guards.js'
 import { formatViewLabels } from './view-labels.js'
 export { formatViewLabels, selectListedLabels } from './view-labels.js'
+export { ViewDeltaTracker, expandIdRanges, formatIdRanges, parsePromptCurrentView } from './view-delta.js'
+
+/** @type {AsyncLocalStorage<{sessionId: unknown, viewDelta: ViewDeltaTracker}>} */
+const viewFormatContext = new AsyncLocalStorage()
 
 export const name = 'browser-use-extension'
 export const inject = ['browserUse', 'tools', 'systemPrompt']
@@ -891,7 +897,7 @@ function collectImageEntries(session) {
  * @param {Record<string, any>} result
  * @returns {string}
  */
-function formatView(result) {
+function formatView(result, options = {}) {
   const tab = result?.tab ?? {}
   const viewport = result?.viewport ?? {}
   const scroll = result?.scroll ?? {}
@@ -950,8 +956,12 @@ function formatView(result) {
     lines.push('[image unavailable in this result]')
   }
   const labels = Array.isArray(result?.labels) ? result.labels : []
-  if (labels.length > 0) {
-    lines.push(...formatViewLabels(labels))
+  const activeView = viewFormatContext.getStore()
+  const labelLines = activeView?.viewDelta
+    ? activeView.viewDelta.formatLabels(activeView.sessionId, result, options)
+    : (labels.length > 0 ? formatViewLabels(labels) : [])
+  if (labelLines.length > 0) {
+    lines.push(...labelLines)
   }
   return lines.join('\n')
 }
@@ -978,11 +988,12 @@ function refusedWithViewContent(result) {
   return viewContent(result, [
     `refused ${refused.code}: ${String(refused.message ?? 'the coordinates no longer match the page')}`,
     `no input was dispatched (attempted=false, mutationPossible=false). ${viewNote} Coordinates from any earlier view are invalid.`,
-  ].join('\n'))
+  ].join('\n'), { forceAnchor: true })
 }
 
-function viewContent(result, prefix) {
-  const header = typeof prefix === 'string' && prefix.length > 0 ? `${prefix}\n${formatView(result)}` : formatView(result)
+function viewContent(result, prefix, options = {}) {
+  const body = formatView(result, options)
+  const header = typeof prefix === 'string' && prefix.length > 0 ? `${prefix}\n${body}` : body
   /** @type {Array<Record<string, unknown>>} */
   const content = [{ type: 'text', text: header }]
   const image = result?.image
@@ -2410,7 +2421,7 @@ const NO_OP_VIEW_TOOLS = new Set(['browser_switch_tab', 'browser_screenshot', 'b
  * @param {ImageDedupe} [imageDedupe]
  * @param {ReturnType<typeof createDownloadsFolder>} downloadsFolder
  */
-function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map()) {
+function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker()) {
   const names = []
   let virtualClipboardIsImage = false
   /**
@@ -2453,7 +2464,8 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             delete toolArgs.view
           }
           if (topLevelKeys !== undefined && isRecord(toolArgs)) rejectUnknownArguments(definition.name, toolArgs, topLevelKeys)
-          const result = await call(toolArgs, exec)
+          const sessionId = exec?.agent?.session?.id
+          const result = await viewFormatContext.run({ sessionId, viewDelta }, () => call(toolArgs, exec))
           bridge.lastRejection = undefined
           let deduped = result
           if (Array.isArray(result?.content)) {
@@ -4480,6 +4492,7 @@ export function apply(ctx, config = {}) {
       logEvent: (type, data, severity) => bridge.logEvent(type, data, severity),
     })
     const imageDedupe = new ImageDedupe()
+    const viewDelta = new ViewDeltaTracker()
     // Configuration must never take the whole provider down: an empty (e.g.
     // exported but unset) or relative CRAZYAGENT_DOWNLOADS_DIR used to throw
     // during effect setup, so none of the 33 tools registered. Empty/whitespace
@@ -4502,7 +4515,7 @@ export function apply(ctx, config = {}) {
     const helpRuntime = createHelpRuntime({ bridge })
     const osClipboard = config.osClipboard ?? createOsClipboard()
     const singleTableEditBySession = new Map()
-    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession)
+    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta)
     /** @type {Map<string, number>} consecutive no-progress tool results per session:turn */
     const noProgressByTurn = new Map()
     /** @type {Map<string, any>} live agent handle by session id for pre-step model selection */
@@ -4606,6 +4619,7 @@ export function apply(ctx, config = {}) {
         if (sessionId !== undefined) {
           docsBlockBySession.set(sessionId, text.includes('<docs_mode>'))
           if (docsBlockBySession.size > 50) docsBlockBySession.delete(docsBlockBySession.keys().next().value)
+          viewDelta.seedFromPrompt(sessionId, text, typeof message.id === 'string' ? message.id : undefined)
         }
         const effort = resolveTurnEffort(agent, turn)
         const current = agent?.model?.current?.()
@@ -4702,6 +4716,10 @@ export function apply(ctx, config = {}) {
     ctx.on('session/event', (session, event) => {
       try {
         const type = event?.type
+        if (type === 'compaction/summary') {
+          viewDelta.clear(session?.id)
+          return
+        }
         if (type === 'user/message') {
           // Track the latest real user prompt per session. Runtime-context
           // snapshots and internal steer notices are harness metadata, not
@@ -4714,6 +4732,9 @@ export function apply(ctx, config = {}) {
             .map(block => block.text)
             .join('\n')
           if (text.trim().length === 0) return
+          if (session?.id !== undefined && session?.id !== null) {
+            viewDelta.seedFromPrompt(String(session.id), text, typeof data.id === 'string' ? data.id : undefined)
+          }
           lastPromptBySession.set(String(session.id), text)
           sessionsWithToolCalls.delete(String(session.id))
           if (lastPromptBySession.size > 50) {

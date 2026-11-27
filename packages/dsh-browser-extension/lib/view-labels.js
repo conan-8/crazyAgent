@@ -87,6 +87,30 @@ export function selectListedLabels(labels, maxCount = MAX_LISTED_LABELS) {
 }
 
 /**
+ * Format the role/flags/quoted-text body of one label entry (everything after `[id] `).
+ * @param {Record<string, any>} label
+ * @returns {string}
+ */
+export function formatLabelDescriptor(label) {
+  const role = label?.role || label?.tag || 'element'
+  const text = String(label?.text ?? '')
+  return `${role}${label?.disabled ? ' (disabled)' : ''}${label?.frame ? ' (iframe)' : ''} ${JSON.stringify(text)}`
+}
+
+/**
+ * Format the trailing omitted-labels summary line when a view exceeds the cap.
+ * @param {{omitted: number, prioritized: boolean, prioritizedCount: number}} selection
+ * @returns {string | undefined}
+ */
+export function formatOmittedLabelsLine({ omitted, prioritized, prioritizedCount }) {
+  if (!(omitted > 0)) return undefined
+  const note = prioritized
+    ? ` (${prioritizedCount} popup/menu/dialog labels prioritized)`
+    : ''
+  return `... ${omitted} more labels not listed${note}; take a fresh view for the rest`
+}
+
+/**
  * Format the model-facing label list lines for a full view.
  * @param {Array<Record<string, any>> | undefined} labels
  * @param {number} [maxCount]
@@ -95,18 +119,12 @@ export function selectListedLabels(labels, maxCount = MAX_LISTED_LABELS) {
 export function formatViewLabels(labels, maxCount = MAX_LISTED_LABELS) {
   const list = Array.isArray(labels) ? labels : []
   if (list.length === 0) return []
-  const { listed, omitted, prioritized, prioritizedCount } = selectListedLabels(list, maxCount)
+  const selection = selectListedLabels(list, maxCount)
   const lines = [`labels (click by number): ${list.length}`]
-  for (const label of listed) {
-    const role = label?.role || label?.tag || 'element'
-    const text = String(label?.text ?? '')
-    lines.push(`[${label?.id}] ${role}${label?.disabled ? ' (disabled)' : ''}${label?.frame ? ' (iframe)' : ''} ${JSON.stringify(text)}`)
+  for (const label of selection.listed) {
+    lines.push(`[${label?.id}] ${formatLabelDescriptor(label)}`)
   }
-  if (omitted > 0) {
-    const note = prioritized
-      ? ` (${prioritizedCount} popup/menu/dialog labels prioritized)`
-      : ''
-    lines.push(`... ${omitted} more labels not listed${note}; take a fresh view for the rest`)
-  }
+  const omittedLine = formatOmittedLabelsLine(selection)
+  if (omittedLine !== undefined) lines.push(omittedLine)
   return lines
 }

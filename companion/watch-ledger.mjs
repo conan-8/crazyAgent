@@ -13,6 +13,7 @@
  */
 
 import { noProgressResultText } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
+import { expandIdRanges } from '../packages/dsh-browser-extension/lib/view-delta.js'
 
 /** Observation tools that mutate nothing (the OBSERVE_ONLY list, §3.3.2). */
 export const READ_ONLY_TOOLS = Object.freeze(new Set([
@@ -172,19 +173,73 @@ function parseTabTitle(text) {
   return match ? match[1] : null
 }
 
-function parseScreenSignature(text) {
-  const match = /labels \(click by number\):[^\n]*\n([\s\S]*)/u.exec(String(text ?? ''))
-  if (!match) return null
-  const items = []
-  for (const line of match[1].split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed === '[image]') break
-    const stripped = /^\[\d+\]\s*(.+)$/u.exec(trimmed)
-    if (!stripped) break
-    items.push(stripped[1])
-    if (items.length >= 6) break
+function signatureFromLabelMap(labelMap) {
+  const ordered = [...labelMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 6)
+    .map(([, desc]) => desc)
+  return ordered.length >= 2 ? ordered.join('|') : null
+}
+
+function updateScreenSignature(state, text) {
+  const source = String(text ?? '')
+  const full = /labels \(click by number\):[^\n]*\n([\s\S]*)/u.exec(source)
+  if (full) {
+    const live = new Map()
+    for (const line of full[1].split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed === '[image]') break
+      const parsed = /^\[(\d+)\]\s*(.+)$/u.exec(trimmed)
+      if (!parsed) break
+      const id = Number(parsed[1])
+      if (Number.isSafeInteger(id) && id > 0) {
+        live.set(id, parsed[2])
+        state.knownScreenLabels.set(id, parsed[2])
+      }
+    }
+    state.liveScreenLabels = live
+    return signatureFromLabelMap(live)
   }
-  return items.length >= 2 ? items.join('|') : null
+  const delta = /labels delta \([^\n]*\n([\s\S]*)/u.exec(source)
+  if (delta) {
+    for (const line of delta[1].split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed === '[image]' || trimmed.startsWith('... ')) break
+      const addedOrUpdated = /^[+~]\[(\d+)\]\s*(.+)$/u.exec(trimmed)
+      if (addedOrUpdated) {
+        const id = Number(addedOrUpdated[1])
+        if (Number.isSafeInteger(id) && id > 0) {
+          state.knownScreenLabels.set(id, addedOrUpdated[2])
+          state.liveScreenLabels.set(id, addedOrUpdated[2])
+        }
+        continue
+      }
+      const restored = /^restored unchanged:\s*\[([^\]]*)\]$/u.exec(trimmed)
+      if (restored) {
+        for (const id of expandIdRanges(restored[1])) {
+          const desc = state.knownScreenLabels.get(id)
+          if (desc !== undefined) state.liveScreenLabels.set(id, desc)
+        }
+        continue
+      }
+      const gone = /^(?:removed|unlisted):\s*\[([^\]]*)\]$/u.exec(trimmed)
+      if (gone) {
+        for (const id of expandIdRanges(gone[1])) state.liveScreenLabels.delete(id)
+        continue
+      }
+      break
+    }
+    while (state.knownScreenLabels.size > 600) {
+      const oldest = state.knownScreenLabels.keys().next().value
+      if (oldest === undefined) break
+      state.knownScreenLabels.delete(oldest)
+    }
+    return signatureFromLabelMap(state.liveScreenLabels)
+  }
+  if (/labels:\s*all\s+\d+\s+listed\s+unchanged/u.test(source)) {
+    return signatureFromLabelMap(state.liveScreenLabels)
+  }
+  return null
 }
 
 function emptyLedgerState() {
@@ -242,6 +297,10 @@ function emptyLedgerState() {
     currentTabTitle: null,
     /** @type {Set<string>} */
     seenSpaScreens: new Set(),
+    /** @type {Map<number, string>} */
+    knownScreenLabels: new Map(),
+    /** @type {Map<number, string>} */
+    liveScreenLabels: new Map(),
     /** @type {Map<string, {count: number, ok: number, headsVary: boolean, firstHead: string, pageKey: string, name: string, argsDigest: string, controlName: string | null}>} */
     pageActStats: new Map(),
     // W2: per-subgoal dwell tracking — resets on page URL change or plan
@@ -398,6 +457,8 @@ export class WatchLedger {
     if (namedPage !== null) {
       if (prevPageKey !== null && namedPage !== prevPageKey) {
         this.#resetSubgoal(at)
+        this.state.knownScreenLabels.clear()
+        this.state.liveScreenLabels.clear()
         subgoalReset = true
       }
       this.state.currentPageKey = namedPage
@@ -431,11 +492,11 @@ export class WatchLedger {
       return
     }
     const controlName = cls === 'act' ? parseControlName(head) : null
+    const screenSig = ok ? updateScreenSignature(this.state, text) : null
     // Novel SPA screen reset: an effectful act that reveals a previously unseen
     // set of controls resets SUBGOAL_DWELL so multi-task single-URL flows do not
     // accumulate dwell across tasks, while revisiting earlier screens never resets.
-    const screenSig = ok && cls === 'act' && !noEffect ? parseScreenSignature(text) : null
-    if (screenSig !== null) {
+    if (ok && cls === 'act' && !noEffect && screenSig !== null) {
       if (!subgoalReset && this.state.seenSpaScreens.size > 0 && !this.state.seenSpaScreens.has(screenSig)) {
         this.#resetSubgoal(at)
         subgoalReset = true
