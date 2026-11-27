@@ -7001,13 +7001,15 @@ test('docsTableContent compacts completed results and unchanged format grids whi
             tableAction: 'format',
             status: 'partial',
             verifiedBy: 'export',
-            editCount: 3,
+            editCount: 5,
             attemptedCount: 3,
             verifiedCount: 2,
             results: [
               { index: 0, row: 1, column: 1, status: 'applied', verifiedBy: 'export' },
               { index: 1, row: 1, column: 2, status: 'completed', verifiedBy: 'export' },
               { index: 2, row: 2, column: 1, status: 'failed', error: { code: 'DOCS_TABLE_VERIFY_FAILED', message: 'mismatch' } },
+              { index: 3, row: 2, column: 2, status: 'unattempted' },
+              { index: 4, row: 2, column: 3, status: 'unattempted' },
             ],
             failure: { index: 2, row: 2, column: 1, code: 'DOCS_TABLE_VERIFY_FAILED', message: 'mismatch', mutationPossible: true },
           },
@@ -7050,11 +7052,12 @@ test('docsTableContent compacts completed results and unchanged format grids whi
   assert.match(fmtText, /TABLE 1: 2 rows × 2 columns \(text\/structure unchanged; use action:"read" to inspect cells\)/)
   assert.doesNotMatch(fmtText, /r1: "H1"/)
 
-  // 2) Partial format: verified entries omitted, failed entries kept as valid JSON, full grid preserved.
+  // 2) Partial format: verified and unattempted entries omitted, failed entries kept as valid JSON, full grid preserved.
   mode = 'partial_format'
   const fmtPartial = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#1f3d33' }] }, exec)
   const partialText = fmtPartial.content[0].text
-  assert.match(partialText, /verified edits omitted: 2 of 3/)
+  assert.match(partialText, /verified edits omitted: 2 of 5/)
+  assert.match(partialText, /unattempted edits omitted: 2 of 5/)
   const resultsMatch = partialText.match(/^docs\.results=(.+)$/m)
   assert.ok(resultsMatch, 'partial format must include failed docs.results')
   const parsedRemaining = JSON.parse(resultsMatch[1])

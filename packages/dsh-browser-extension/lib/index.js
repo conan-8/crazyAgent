@@ -1880,10 +1880,17 @@ function docsTableContent(result, options = {}) {
   if (action === 'create') lines.push(`cells: ${docs.verifiedCount ?? 0}/${docs.cellCount ?? 0} verified · table ${docs.tableIndex ?? '?'}`)
   if (action === 'format') lines.push(`format edits: ${docs.verifiedCount ?? 0}/${docs.editCount ?? 0} verified · ${docs.attemptedCount ?? 0} attempted`)
   if (Array.isArray(docs.results) && !fullyVerified) {
-    const remaining = docs.results.filter(item => !DOCS_TABLE_VERIFIED_RESULT_STATUSES.has(item?.status))
-    const omitted = docs.results.length - remaining.length
-    if (omitted > 0) lines.push(`verified edits omitted: ${omitted} of ${docs.results.length}`)
-    if (remaining.length > 0) lines.push(`docs.results=${JSON.stringify(remaining)}`)
+    let verifiedOmitted = 0
+    let unattemptedOmitted = 0
+    const actionable = []
+    for (const item of docs.results) {
+      if (DOCS_TABLE_VERIFIED_RESULT_STATUSES.has(item?.status)) verifiedOmitted += 1
+      else if (item?.status === 'unattempted') unattemptedOmitted += 1
+      else actionable.push(item)
+    }
+    if (verifiedOmitted > 0) lines.push(`verified edits omitted: ${verifiedOmitted} of ${docs.results.length}`)
+    if (unattemptedOmitted > 0) lines.push(`unattempted edits omitted: ${unattemptedOmitted} of ${docs.results.length}`)
+    if (actionable.length > 0) lines.push(`docs.results=${JSON.stringify(actionable)}`)
   }
   if (isRecord(docs.failure)) {
     lines.push(`docs.failure=${JSON.stringify(docs.failure)}`)

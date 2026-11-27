@@ -2597,10 +2597,13 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
       })
       obs.observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
       obsToken = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      // Heavy main-thread UIs (such as Google Docs' Table options side sheet)
+      // can take 5-7s to finish a trusted CDP click; keep the orphan-cleanup
+      // safety net well above that (normal finish/abort clear it immediately).
       obs.cleanupTimer = setTimeout(() => {
         try { obs.observer.disconnect() } catch {}
         obsMap.delete(obsToken)
-      }, 5_000)
+      }, 20_000)
       obsMap.set(obsToken, obs)
     }
     return {

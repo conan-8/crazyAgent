@@ -356,3 +356,18 @@ test('click falls back to synthetic dispatch when another debugger is attached',
   assert.equal(busy.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent').length, 0)
   assert.ok(busy.dispatchedDomEvents.some(e => e.type === 'click'))
 })
+
+test('clickLabelled observation cleanup timer stays alive well past 5s slow CDP clicks', async t => {
+  const origSetTimeout = globalThis.setTimeout
+  const delays = []
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms)
+    return origSetTimeout(fn, ms, ...args)
+  }
+  t.after(() => { globalThis.setTimeout = origSetTimeout })
+  setupFullClickHoverEnv(t)
+  await execute('snapshot', {}, {})
+  const res = await execute('click', { label: 1, view: 'none' }, {})
+  assert.equal(res.changed, true)
+  assert.ok(delays.some(ms => ms >= 20_000), `expected >=20000ms observation cleanup TTL, saw ${JSON.stringify(delays)}`)
+})
