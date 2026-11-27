@@ -334,6 +334,7 @@ export function roleClickProbe(request) {
         .replace(/\s*[►▸›]+$/u, '')
         .replace(/\s+(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|Meta)\+|(?:[⌘⌥⇧⌃]+))[A-Za-z0-9F/+?.,;'"[\]\\`~=-]+$/u, '')
         .trim()
+      const stripMenuBadges = value => value.replace(/\s+(?:Updated|New|Premium|Beta)$/u, '').trim()
       const nameMatches = wantedName => {
         if (name === wantedName) return true
         if (!menuitemRole) return false
@@ -346,6 +347,8 @@ export function roleClickProbe(request) {
           if (noArrow.length > 0 && noArrow === wantedName) return true
           const stripped = stripMenuSuffixes(candidate)
           if (stripped.length > 0 && stripped === wantedName) return true
+          const noBadge = stripMenuBadges(stripped)
+          if (noBadge.length > 0 && noBadge === wantedName) return true
         }
         return false
       }
@@ -353,11 +356,16 @@ export function roleClickProbe(request) {
       const matchesNext = wantedNext && nameMatches(request.next.name)
       if (!matchesCurrent && !matchesNext) continue
       let inMenubar = false
-      if (role === 'menuitem') {
+      let inMenuOverlay = false
+      if (role === 'menuitem' || menuitemRole || role === 'option') {
         for (let cur = composedParent(element); cur; cur = composedParent(cur)) {
-          if (normalize(cur.getAttribute?.('role')).toLowerCase() === 'menubar') {
+          const curRole = normalize(cur.getAttribute?.('role')).toLowerCase()
+          if (curRole === 'menubar') {
             inMenubar = true
             break
+          }
+          if (curRole === 'menu' || curRole === 'listbox' || safeMatches(cur, '.goog-menu')) {
+            inMenuOverlay = true
           }
         }
       }
@@ -369,10 +377,17 @@ export function roleClickProbe(request) {
         || /[►▸›]\s*$/u.test(name)
         || /[►▸›]\s*$/u.test(visibleText)
       )
-      const rect = element.getBoundingClientRect()
+      let rect = element.getBoundingClientRect()
       if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) continue
-      const x = rect.left + rect.width / 2
-      const y = rect.top + rect.height / 2
+      let x = rect.left + rect.width / 2
+      let y = rect.top + rect.height / 2
+      if (matchesCurrent && inMenuOverlay && (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) && typeof element.scrollIntoView === 'function') {
+        element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        rect = element.getBoundingClientRect()
+        if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) continue
+        x = rect.left + rect.width / 2
+        y = rect.top + rect.height / 2
+      }
       if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) continue
       const hit = deepHit(x, y)
       const owner = hit ? hitOwner(hit) : undefined
@@ -575,7 +590,7 @@ async function roleBounded(promise, timeoutMs, onTimeout, error, input) {
   let settled = await Promise.race([outcome, timeout])
   clearTimeout(timer)
   if (settled === 'timeout') {
-    if (!input?.inputPending) throw error
+    if (!input?.pressPending) throw error
     settled = await Promise.race([
       outcome,
       new Promise(resolve => { setTimeout(() => resolve('unsettled'), ROLE_CLICK_INPUT_SETTLE_MS) }),
@@ -947,13 +962,8 @@ async function roleClickStep(context, path, index, deadlineStep, attempt) {
       await roleAssertStable(context)
       roleRemaining(context, deadlineStep)
       if (!final && before.candidate.submenuTrigger === true && typeof context.driver.trustedHover === 'function') {
-        attempt.inputPending = true
-        try {
-          await context.driver.trustedHover(context.tab.id, before.candidate.point.x, before.candidate.point.y)
-          attempt.dispatchAttempted = true
-        } finally {
-          attempt.inputPending = false
-        }
+        await context.driver.trustedHover(context.tab.id, before.candidate.point.x, before.candidate.point.y)
+        attempt.dispatchAttempted = true
         const hoverStep = {
           ...deadlineStep,
           deadline: Math.min(deadlineStep.deadline, roleNow(context) + ROLE_CLICK_HOVER_OPEN_MS),
@@ -974,14 +984,16 @@ async function roleClickStep(context, path, index, deadlineStep, attempt) {
         await roleAssertStable(context)
         roleRemaining(context, deadlineStep)
       }
-      attempt.inputPending = true
       try {
         await context.driver.trustedClick(context.tab.id, before.candidate.point.x, before.candidate.point.y, {
           beforePress: () => roleRevalidateCandidate(context, before, step, next, deadlineStep),
-          onPress: () => { attempt.dispatchAttempted = true },
+          onPress: () => {
+            attempt.dispatchAttempted = true
+            attempt.pressPending = true
+          },
         })
       } finally {
-        attempt.inputPending = false
+        attempt.pressPending = false
       }
     })
     roleRemaining(context, deadlineStep)
@@ -1070,7 +1082,7 @@ async function roleClickMain(context, path) {
   let failure
   let navigated = false
   for (let index = 0; index < path.length; index += 1) {
-    const attempt = { dispatchAttempted: false, inputPending: false }
+    const attempt = { dispatchAttempted: false, pressPending: false }
     const deadlineStep = {
       index,
       deadline: Math.min(context.deadline, roleNow(context) + ROLE_CLICK_STEP_MS),

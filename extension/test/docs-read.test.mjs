@@ -126,3 +126,12 @@ test('stripHtmlImageDataUris leaves non-attribute text and short data URIs untou
   const mismatched = '<img src="data:image/png;base64,' + 'A'.repeat(100) + '\'>'
   assert.equal(stripHtmlImageDataUris(mismatched).omittedCount, 0)
 })
+
+test('stripHtmlImageDataUris handles multi-megabyte embedded base64 images without stack overflow', () => {
+  const hugePayload = 'ABCD'.repeat(1_750_000) // 7,000,000 chars (blew V8 regex stack previously)
+  const html = `<html><body><img alt="Large" src="data:image/png;base64,${hugePayload}"><p>After image</p></body></html>`
+  const res = stripHtmlImageDataUris(html)
+  assert.equal(res.omittedCount, 1)
+  assert.equal(res.omittedChars, 7_000_000)
+  assert.equal(res.html, '<html><body><img alt="Large" src="data:image/png;base64,[omitted 7000000 chars]"><p>After image</p></body></html>')
+})

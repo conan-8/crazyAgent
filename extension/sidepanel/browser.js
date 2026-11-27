@@ -11189,19 +11189,86 @@ export async function docsFormatMany(settings, args, io = {}) {
 }
 
 const DOCS_READ_DEADLINE_MS = 45_000
-const HTML_IMAGE_DATA_URI_RE = /(["'(])(data:image\/[a-zA-Z0-9.+-]+;base64,)([A-Za-z0-9+/=\s]{64,})(["')])/gu
+const DATA_IMAGE_MARKER = 'data:image/'
+const BASE64_MARKER = ';base64,'
 
+function isBase64OrSpaceCode(code) {
+  return (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || (code >= 48 && code <= 57) // 0-9
+    || code === 43 || code === 47 || code === 61 // + / =
+    || code === 32 || code === 9 || code === 10 || code === 13 || code === 12 // whitespace
+}
+
+function isMimeSubtypeCode(code) {
+  return (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57)
+    || code === 46 || code === 43 || code === 45 // . + -
+}
+
+/**
+ * Linear-time, O(1)-stack replacement of inline `data:image/...;base64,...`
+ * payloads in HTML exports (avoids V8 regex recursion overflow on multi-MB
+ * embedded images).
+ * @param {unknown} html
+ * @returns {{html: string, omittedCount: number, omittedChars: number}}
+ */
 export function stripHtmlImageDataUris(html) {
+  const src = String(html ?? '')
   let omittedCount = 0
   let omittedChars = 0
-  const stripped = String(html ?? '').replace(HTML_IMAGE_DATA_URI_RE, (match, open, prefix, payload, close) => {
+  let pos = 0
+  let cursor = 0
+  /** @type {string[]} */
+  const chunks = []
+  while (pos < src.length) {
+    const idx = src.indexOf(DATA_IMAGE_MARKER, pos)
+    if (idx === -1) break
+    if (idx === 0) { pos = idx + DATA_IMAGE_MARKER.length; continue }
+    const open = src[idx - 1]
+    if (open !== '"' && open !== "'" && open !== '(') {
+      pos = idx + DATA_IMAGE_MARKER.length
+      continue
+    }
     const expectedClose = open === '(' ? ')' : open
-    if (close !== expectedClose) return match
+    let subEnd = idx + DATA_IMAGE_MARKER.length
+    while (subEnd < src.length && isMimeSubtypeCode(src.charCodeAt(subEnd))) subEnd += 1
+    if (subEnd === idx + DATA_IMAGE_MARKER.length || !src.startsWith(BASE64_MARKER, subEnd)) {
+      pos = idx + DATA_IMAGE_MARKER.length
+      continue
+    }
+    const payloadStart = subEnd + BASE64_MARKER.length
+    const closeIdx = src.indexOf(expectedClose, payloadStart)
+    if (closeIdx === -1) {
+      pos = payloadStart
+      continue
+    }
+    const payloadLen = closeIdx - payloadStart
+    if (payloadLen < 64) {
+      pos = closeIdx + 1
+      continue
+    }
+    let validBase64 = true
+    for (let i = payloadStart; i < closeIdx; i += 1) {
+      if (!isBase64OrSpaceCode(src.charCodeAt(i))) {
+        validBase64 = false
+        break
+      }
+    }
+    if (!validBase64) {
+      pos = payloadStart
+      continue
+    }
+    chunks.push(src.slice(cursor, payloadStart), `[omitted ${payloadLen} chars]`)
     omittedCount += 1
-    omittedChars += payload.length
-    return `${open}${prefix}[omitted ${payload.length} chars]${close}`
-  })
-  return { html: stripped, omittedCount, omittedChars }
+    omittedChars += payloadLen
+    cursor = closeIdx
+    pos = closeIdx + 1
+  }
+  if (omittedCount === 0) return { html: src, omittedCount: 0, omittedChars: 0 }
+  chunks.push(src.slice(cursor))
+  return { html: chunks.join(''), omittedCount, omittedChars }
 }
 
 async function docsReadFlow(context, args) {

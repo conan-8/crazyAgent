@@ -1204,3 +1204,115 @@ test('clickRole opens hover-triggered submenus via trustedHover without clicking
   assert.deepEqual(fallbackHovers, ['60:80'])
   assert.deepEqual(fakeFallback.clicks.map(c => c.id), ['more-sub', 'adv-item'])
 })
+
+test('roleClickProbe strips trailing badge words without badge classes and scrolls below-fold menu items into view', t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    Node: globalThis.Node,
+    getComputedStyle: globalThis.getComputedStyle,
+    __crazyagentRoleClickIdentities: globalThis.__crazyagentRoleClickIdentities,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 }
+  globalThis.location = { href: 'https://docs.google.com/document/d/abc/edit' }
+  const win = { innerWidth: 1046, innerHeight: 693 }
+  win.top = win
+  globalThis.window = win
+  globalThis.getComputedStyle = () => ({ display: 'inline-block', visibility: 'visible', contentVisibility: 'visible', opacity: '1' })
+  const textNode = text => ({ nodeType: 3, textContent: text })
+  const makeEl = ({ tag = 'div', role = '', cls = '', childNodes = [], parent = null, rect = { left: 40, top: 40, width: 200, height: 28 } }) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: cls,
+      isConnected: true,
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isContentEditable: false,
+      parentElement: parent,
+      childNodes,
+      get children() { return this.childNodes.filter(c => c.nodeType === 1) },
+      getAttribute: name => (name === 'role' && role ? role : null),
+      hasAttribute: () => false,
+      rect: { ...rect },
+      getBoundingClientRect() { return { ...this.rect, right: this.rect.left + this.rect.width, bottom: this.rect.top + this.rect.height } },
+      getRootNode: () => globalThis.document,
+      matches: sel => sel.split(',').some(raw => {
+        const part = raw.trim()
+        if (part === tag) return true
+        if (part.startsWith('.') && cls.split(/\s+/u).includes(part.slice(1))) return true
+        return false
+      }),
+    }
+    for (const child of childNodes) if (child.nodeType === 1) child.parentElement = el
+    return el
+  }
+
+  const menu = makeEl({ role: 'menu', cls: 'goog-menu', rect: { left: 20, top: 30, width: 240, height: 650 } })
+  // No .docs-menuitem-badge class on the "Updated" span — matches real Google Docs Insert menu!
+  const peItem = makeEl({
+    role: 'menuitem',
+    parent: menu,
+    childNodes: [
+      makeEl({ tag: 'span', childNodes: [textNode('Page elements')] }),
+      makeEl({ tag: 'span', childNodes: [textNode('Updated')] }),
+      makeEl({ tag: 'span', childNodes: [textNode('►')] }),
+    ],
+    rect: { left: 30, top: 320, width: 200, height: 28 },
+  })
+  // Below-fold menu item inside tall menu ("Table properties" at top=740 > innerHeight 693)
+  let scrolledIntoView = 0
+  const belowFoldItem = makeEl({
+    role: 'menuitem',
+    parent: menu,
+    childNodes: [textNode('Table properties')],
+    rect: { left: 30, top: 740, width: 200, height: 28 },
+  })
+  belowFoldItem.scrollIntoView = () => {
+    scrolledIntoView += 1
+    belowFoldItem.rect.top = 640
+  }
+  menu.childNodes = [peItem, belowFoldItem]
+  const all = [menu, peItem, ...peItem.childNodes, belowFoldItem]
+  globalThis.document = {
+    designMode: 'off',
+    querySelectorAll: () => all,
+    elementFromPoint: (x, y) => [peItem, belowFoldItem].find(el => {
+      const r = el.getBoundingClientRect()
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    }) ?? null,
+  }
+
+  const peRes = roleClickProbe({ role: 'menuitem', name: 'Page elements' })
+  assert.equal(peRes.ok, true)
+  assert.equal(peRes.matches.length, 1)
+  assert.equal(peRes.matches[0].name, 'Page elements')
+  assert.equal(peRes.matches[0].submenuTrigger, true)
+
+  const propsRes = roleClickProbe({ role: 'menuitem', name: 'Table properties' })
+  assert.equal(propsRes.ok, true)
+  assert.equal(scrolledIntoView, 1)
+  assert.equal(propsRes.matches.length, 1)
+  assert.equal(propsRes.matches[0].name, 'Table properties')
+})
+
+test('a pre-press hang before onPress reports ROLE_CLICK_STEP_TIMEOUT rather than false ROLE_CLICK_UNSETTLED', { timeout: 5_000 }, async () => {
+  const fake = fakeRoleClick({
+    nodes: { 0: [control('insert', 'menuitem', 'Insert')] },
+    onMouseMove: () => new Promise(() => {}), // hangs BEFORE onPress() ever runs
+  })
+  await assert.rejects(run(fake, [{ role: 'menuitem', name: 'Insert' }]), error => {
+    assert.equal(error.code, 'ROLE_CLICK_STEP_TIMEOUT')
+    assert.notEqual(error.dispatchAttempted, true)
+    assert.notEqual(error.unsettled, true)
+    return true
+  })
+})
