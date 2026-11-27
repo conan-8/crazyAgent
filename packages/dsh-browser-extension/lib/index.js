@@ -1829,8 +1829,16 @@ function docsContent(result) {
   if (isRecord(docs.failure)) lines.push(`docs.failure=${JSON.stringify(docs.failure)}`)
   if (docs.removedText === true) lines.push('docs.removedText=true')
   else if (typeof docs.removedText === 'string') lines.push(`docs.removedText=${JSON.stringify(docs.removedText)}`)
-  if (resultView(result) === 'none' && docs.status === 'completed' && docs.verifiedBy === 'export') {
-    lines.push('view: skipped — no screenshot returned; completed result verified by document export.')
+  if (resultView(result) === 'none' && (
+    (docs.status === 'completed' && (docs.verifiedBy === 'export' || docs.verifiedBy === 'page-setup-dialog'))
+    || (docs.status === 'renamed' && docs.verifiedBy === 'document-title')
+  )) {
+    const verifiedSource = docs.verifiedBy === 'export'
+      ? 'document export'
+      : docs.verifiedBy === 'page-setup-dialog'
+        ? 'the Page setup dialog'
+        : 'the document title'
+    lines.push(`view: skipped — no screenshot returned; completed result verified by ${verifiedSource}.`)
     return { content: [{ type: 'text', text: lines.join('\n') }] }
   }
   return viewContent(result, lines.join('\n'))
@@ -3714,7 +3722,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_rename',
     rawName: 'browser_docs_rename',
     docsGuidance: true,
-    description: 'Rename a Google Docs document in one guarded call. Requires title. Focuses the Rename textbox, verifies its exact value and focus before pressing Enter, then verifies the committed document title and returns one final full view. Use this instead of manually clicking the title and pressing Enter.',
+    description: 'Rename a Google Docs document in one guarded call. Requires title. Focuses the Rename textbox, verifies its exact value and focus before pressing Enter, then verifies the committed document title and returns a text-only verified result. Use this instead of manually clicking the title and pressing Enter.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3789,7 +3797,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_page_setup',
     rawName: 'browser_docs_page_setup',
     docsGuidance: true,
-    description: 'Set Google Docs page setup in one guarded call instead of manually opening File > Page setup. Requires at least one of paper_size (currently Letter), orientation (portrait or landscape), or margins. Margins are inches in a {top,bottom,left,right} object; any subset is allowed. The executor changes only mismatched fields, verifies every requested value in the dialog before OK, and returns one final view.',
+    description: 'Set Google Docs page setup in one guarded call instead of manually opening File > Page setup. Requires at least one of paper_size (currently Letter), orientation (portrait or landscape), or margins. Margins are inches in a {top,bottom,left,right} object; any subset is allowed. The executor changes only mismatched fields, verifies every requested value in the dialog before OK, and returns a text-only verified result.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

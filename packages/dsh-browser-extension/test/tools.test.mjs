@@ -2234,7 +2234,11 @@ test('browser_docs_format preserves the narrow legacy set_font route and statuse
 test('browser_docs_rename forwards a guarded rename and validates the title', async t => {
   const { server, url, commands } = await startFakeBridge({
     respond: (op, args) => op === 'docs' && args.action === 'rename' ? {
-      ...DOCS_SET_FONT,
+      op: 'docs',
+      view: 'none',
+      screenshotSkipped: true,
+      capture: { status: 'skipped', reason: 'DOCS_RENAME_VERIFIED' },
+      tab: DOCS_SET_FONT.tab,
       docs: { action: 'rename', status: 'renamed', verifiedBy: 'document-title', title: args.title },
     } : undefined,
   })
@@ -2253,6 +2257,8 @@ test('browser_docs_rename forwards a guarded rename and validates the title', as
   assert.deepEqual(commands.at(-1), { op: 'docs', args: { action: 'rename', title: 'Release notes' } })
   assert.match(result.content[0].text, /docs.status=renamed docs.title="Release notes" docs.verifiedBy=document-title/)
   assert.match(result.content[0].text, /title-field focus was verified before Enter/)
+  assert.match(result.content[0].text, /view: skipped — no screenshot returned; completed result verified by the document title\./)
+  assert.equal(result.content.filter(b => b.type === 'image').length, 0)
   await assert.rejects(() => tool.execute({ title: '   ' }, exec), /title must be a non-empty string/)
   await assert.rejects(() => tool.execute({ title: 'x'.repeat(201) }, exec), /at most 200 characters/)
   assert.equal(commands.length, 1)
@@ -2739,7 +2745,11 @@ test('D2 fail-safe: a malformed first Docs call teaches the rules with its error
 test('browser_docs_page_setup validates and forwards exact page settings', async t => {
   const { server, url, commands } = await startFakeBridge({
     respond: (op, args) => op === 'docs' && args.action === 'page_setup' ? {
-      ...DOCS_SET_FONT,
+      op: 'docs',
+      view: 'none',
+      screenshotSkipped: true,
+      capture: { status: 'skipped', reason: 'DOCS_PAGE_SETUP_VERIFIED' },
+      tab: DOCS_SET_FONT.tab,
       docs: {
         action: 'page_setup', status: 'completed', paperSize: 'Letter', orientation: 'portrait',
         margins: { Top: 1, Bottom: 1, Left: 1, Right: 1 }, verifiedBy: 'page-setup-dialog',
@@ -2768,6 +2778,8 @@ test('browser_docs_page_setup validates and forwards exact page settings', async
   })
   assert.match(result.content[0].text, /docs.status=completed docs.paperSize="Letter" docs.orientation="portrait" docs.verifiedBy=page-setup-dialog/)
   assert.match(result.content[0].text, /every requested paper-size, orientation, and margin value was verified/)
+  assert.match(result.content[0].text, /view: skipped — no screenshot returned; completed result verified by the Page setup dialog\./)
+  assert.equal(result.content.filter(b => b.type === 'image').length, 0)
 })
 
 test('browser_docs_write forwards validated blocks and formats complete and partial results', async t => {

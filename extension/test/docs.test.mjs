@@ -1347,7 +1347,10 @@ test('Docs rename verifies title focus before Enter and the committed title afte
   })
   assert.equal(fake.state.title, 'Release notes - Google Docs')
   assert.equal(fake.events.filter(event => event === 'key:Enter:0').length, 1)
-  assert.equal(fake.snapshots(), 1)
+  assert.equal(fake.snapshots(), 0)
+  assert.equal(result.view, 'none')
+  assert.equal(result.screenshotSkipped, true)
+  assert.deepEqual(result.capture, { status: 'skipped', reason: 'DOCS_RENAME_VERIFIED' })
 })
 
 test('Docs rename refuses to press Enter when title focus is unverified', async () => {

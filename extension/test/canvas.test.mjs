@@ -18,6 +18,7 @@ import {
   isRealDomEditableFocus,
   mapClickPoints,
   parseClickAtArgs,
+  resolveCanvasActionView,
   resolveCanvasImageBasis,
   resolveImageBasis,
   summarizeContentProbe,
@@ -922,4 +923,30 @@ test('H4: canvasTypeUnsupportedMessage honestly warns that Docs insertText does 
   const otherMsg = canvasTypeUnsupportedMessage('Google Slides')
   assert.match(otherMsg, /may not replace an active canvas selection/u)
   assert.doesNotMatch(otherMsg, /or replaces the current selection/u)
+})
+
+test('resolveCanvasActionView honors explicit compact ONLY on DOM-verified labelled fields and popup/subframe clicks', () => {
+  const docsTab = { id: 7, url: 'https://docs.google.com/document/d/abc123/edit' }
+  const plainTab = { id: 8, url: 'https://example.com/app' }
+
+  assert.equal(resolveCanvasActionView(plainTab, 'auto'), 'auto')
+  assert.equal(resolveCanvasActionView(plainTab, 'none'), 'none')
+  assert.equal(resolveCanvasActionView(plainTab, 'compact'), 'compact')
+
+  // Default auto and explicit none always stay full on canvas editors.
+  assert.equal(resolveCanvasActionView(docsTab, 'auto', { op: 'type', labelled: true, domVerified: true }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'type', labelled: true, domVerified: true }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'auto', { op: 'click', target: { popup: true, frameId: 0 } }), 'full')
+
+  // Explicit compact on type: allowed ONLY when labelled AND domVerified.
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: false, domVerified: false }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: true, domVerified: false }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: true, domVerified: true }), 'compact')
+
+  // Explicit compact on click: allowed ONLY on popup:true or subframe targets without navigation.
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, frameId: 0 } }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 } }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, frameId: 3 } }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 }, navigated: true }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'press_key' }), 'full')
 })

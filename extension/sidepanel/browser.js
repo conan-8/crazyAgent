@@ -1271,7 +1271,7 @@ async function labelAllFrames(tabId, limit) {
   for (const item of outcomes) {
     const data = item.result
     if (!data || data.__labelError) continue
-    for (const label of data.knownLabels ?? data.labels) {
+      for (const label of data.knownLabels ?? data.labels) {
       const globalId = item.frameId === 0 ? label.id : item.frameId * 100_000 + label.id
       registry.labels.set(globalId, {
         frameId: item.frameId,
@@ -1279,6 +1279,8 @@ async function labelAllFrames(tabId, limit) {
         tag: label.tag,
         role: label.role,
         text: label.text,
+        ...(label.popup === true ? { popup: true } : {}),
+        ...(label.dialog === true ? { dialog: true } : {}),
       })
     }
     for (const label of data.labels) {
@@ -1801,17 +1803,31 @@ export async function labelPage(limit) {
     const text = labelText(el)
     const OVERLAY_SELECTOR = '[role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble'
     let popup = false
+    let dialog = false
     let inChromeBar = false
     for (let cur = el, depth = 0; depth < 32 && cur; depth += 1, cur = composedParent(cur)) {
       if (typeof cur.matches === 'function') {
+        if (cur.matches('[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"]')) {
+          popup = true
+          dialog = true
+          break
+        }
         if (cur.matches(OVERLAY_SELECTOR)) { popup = true; break }
         if (cur.matches('[role="menubar"],[role="toolbar"]')) { inChromeBar = true; break }
       }
     }
     if (!popup && !inChromeBar && (role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'option' || role === 'dialog' || role === 'alertdialog' || role === 'listbox' || role === 'menu')) {
       popup = true
+      if (role === 'dialog' || role === 'alertdialog') dialog = true
     }
-    state.infoById.set(id, { tag, role, text, disabled })
+    state.infoById.set(id, {
+      tag,
+      role,
+      text,
+      disabled,
+      ...(popup ? { popup: true } : {}),
+      ...(dialog ? { dialog: true } : {}),
+    })
     if (editableOnly) editableLabelCount += 1
     labels.push({
       id,
@@ -1820,6 +1836,7 @@ export async function labelPage(limit) {
       text,
       disabled,
       ...(popup ? { popup: true } : {}),
+      ...(dialog ? { dialog: true } : {}),
       x: Math.round(rect.left),
       y: Math.round(rect.top),
       w: Math.round(rect.width),
@@ -1941,6 +1958,8 @@ export async function labelPage(limit) {
       role: info.role ?? labelRole(element),
       text: info.text ?? labelText(element),
       disabled: info.disabled === true || element.disabled === true || element.getAttribute('aria-disabled') === 'true',
+      ...(info.popup === true ? { popup: true } : {}),
+      ...(info.dialog === true ? { dialog: true } : {}),
     })
   }
   return {
@@ -4786,8 +4805,10 @@ function storeCompactView(tab, metrics, labels) {
   const scrolled = Math.abs((after?.y ?? 0) - (before?.y ?? 0)) > 40 || Math.abs((after?.x ?? 0) - (before?.x ?? 0)) > 40
   const resized = Math.abs((beforeViewport.width ?? 0) - (metrics.viewport?.width ?? 0)) > 1
     || Math.abs((beforeViewport.height ?? 0) - (metrics.viewport?.height ?? 0)) > 1
-  if (scrolled || resized || layout.layoutChanged || layout.structural) {
-    recordImageInvalidation(tab, layout.layoutChanged || layout.structural ? 'layout' : scrolled ? 'scroll' : 'resize', layout)
+  if (canvasEditorForUrl(tab?.url) || scrolled || resized || layout.layoutChanged || layout.structural) {
+    if (scrolled || resized || layout.layoutChanged || layout.structural) {
+      recordImageInvalidation(tab, layout.layoutChanged || layout.structural ? 'layout' : scrolled ? 'scroll' : 'resize', layout)
+    }
     delete stored.image
     imageBasesByTab.delete(tab.id)
   }
@@ -5086,9 +5107,40 @@ export function canvasEditorForUrl(url, editors = CANVAS_EDITOR_PATTERNS) {
   return undefined
 }
 
+/**
+ * Resolve requested view mode on canvas-editor URLs.
+ *
+ * Default (`auto`), `none`, unlabelled canvas typing, surface coordinate ops,
+ * and main-toolbar clicks always stay `'full'`. An explicit `view: "compact"`
+ * is honored ONLY for DOM-verified labelled fields (`op === 'type'` with
+ * `labelled && domVerified`) or active overlay/subframe targets (`op === 'click'`
+ * with `target.popup === true` or `target.frameId !== 0`, without navigation).
+ * `storeCompactView` and `invalidateCanvasImageBases` still drop any stored
+ * canvas coordinate basis so later `click_at`/`drag` calls fail closed until a
+ * fresh full view is taken.
+ * @param {chrome.tabs.Tab | undefined} tab
+ * @param {'auto'|'full'|'compact'|'none'} requested
+ * @param {{op?: string, labelled?: boolean, domVerified?: boolean, target?: Record<string, any>, navigated?: boolean}} [context]
+ * @returns {'auto'|'full'|'compact'|'none'}
+ */
+export function resolveCanvasActionView(tab, requested, context = {}) {
+  if (!canvasEditorForUrl(tab?.url)) return requested
+  if (requested !== 'compact') return 'full'
+  if (context.op === 'type' && context.labelled === true && context.domVerified === true) {
+    return 'compact'
+  }
+  if (context.op === 'click' && context.navigated !== true) {
+    const target = context.target
+    if (target?.popup === true || (Number(target?.frameId) || 0) !== 0) {
+      return 'compact'
+    }
+  }
+  return 'full'
+}
+
 /** @param {chrome.tabs.Tab | undefined} tab @param {'auto'|'full'|'compact'|'none'} requested */
 function actionViewForTab(tab, requested) {
-  return canvasEditorForUrl(tab?.url) ? 'full' : requested
+  return resolveCanvasActionView(tab, requested)
 }
 
 /** Invalidate future coordinates as soon as canvas input may change the page. */
@@ -6396,17 +6448,18 @@ async function click(settings, args) {
   if (!Number.isSafeInteger(label) || label <= 0) {
     throw new BrowserError('BAD_LABEL', 'label must be a positive integer shown on the current view')
   }
-  let viewMode = parseViewArg(args, 'auto')
+  const requestedViewArg = parseViewArg(args, 'auto')
+  let viewMode = requestedViewArg
   const started = performance.now()
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
   const canvasEditor = canvasEditorForUrl(tab.url)
-  viewMode = actionViewForTab(tab, viewMode)
   const beforeUrl = tab.url ?? ''
   const __afterLookup = performance.now()
   const target = resolveLabelTarget(tab, label)
   if (!target) throw await decorateStaleLabelError(tab, missingLabelError(tab, label))
+  viewMode = resolveCanvasActionView(tab, requestedViewArg, { op: 'click', target })
   const expectSession = await startActionExpect('click', args, tab, settings)
   if (expectSession.expectation?.pixel_changed === true) viewMode = 'full'
   if (expectSession.expectation?.text_landed !== undefined) {
@@ -6581,6 +6634,9 @@ async function click(settings, args) {
     activeTab = await waitForNewTabTransition(activeTab, windowId, 2_500)
   }
   const clickNavigated = navigated || openedNewTab
+  if (expectSession.expectation?.pixel_changed !== true) {
+    viewMode = resolveCanvasActionView(activeTab, requestedViewArg, { op: 'click', target, navigated: clickNavigated })
+  }
   const storedBefore = lastViewByTab.get(activeTab.id)
   const __beforeView = performance.now()
   const { payload, mode } = await buildActionView(activeTab, settings, viewMode, { changed: baseChanged || openedNewTab, signals, layoutBaseline })
@@ -7082,7 +7138,12 @@ async function typeText(settings, args) {
     return inner
   }
   const activeTab = await getActiveTab(windowId).catch(() => tab)
-  const requestedView = actionViewForTab(activeTab, parseViewArg(args, 'auto'))
+  const domVerified = request.label !== undefined && (outcome.method === 'dom' || outcome.verdict?.measured === 'field')
+  const requestedView = resolveCanvasActionView(activeTab, parseViewArg(args, 'auto'), {
+    op: 'type',
+    labelled: request.label !== undefined,
+    domVerified,
+  })
   const viewMode = expectSession.expectation?.pixel_changed === true ? 'full' : requestedView
   const { payload } = await buildActionView(activeTab, settings, viewMode, { changed, signals })
   const finalResult = { ...payload, op: 'type', typed, changed, signals }
@@ -10026,13 +10087,25 @@ async function docsFinish(context, details) {
   const stageTimings = context?.stageTimings && Object.keys(context.stageTimings).length > 0
     ? { stageTimings: { ...context.stageTimings } }
     : {}
-  if (details.status === 'completed' && details.verifiedBy === 'export') {
+  const skipVerifiedView = (details.status === 'completed' && (details.verifiedBy === 'export' || details.verifiedBy === 'page-setup-dialog'))
+    || (details.status === 'renamed' && details.verifiedBy === 'document-title')
+  if (skipVerifiedView) {
+    if (context?.tab?.id !== undefined) {
+      invalidateCanvasImageBases(context.tab.id)
+      const stored = lastViewByTab.get(context.tab.id)
+      if (stored) delete stored.image
+    }
     const current = await docsCurrent(context, 'final-summary')
+    const skipReason = details.verifiedBy === 'export'
+      ? 'DOCS_EXPORT_VERIFIED'
+      : details.verifiedBy === 'page-setup-dialog'
+        ? 'DOCS_PAGE_SETUP_VERIFIED'
+        : 'DOCS_RENAME_VERIFIED'
     return {
       op: 'docs',
       view: 'none',
       screenshotSkipped: true,
-      capture: { status: 'skipped', reason: 'DOCS_EXPORT_VERIFIED' },
+      capture: { status: 'skipped', reason: skipReason },
       tab: tabSummary(current),
       docs: { action: context.action ?? 'set_font', ...details, ...rateLimit, ...stageTimings },
     }

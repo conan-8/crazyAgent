@@ -98,7 +98,10 @@ test('Docs page setup changes and verifies paper, orientation, and every margin 
   ])
   assert.equal(fake.events.filter(event => event === 'click:7').length, 1)
   assert.equal(fake.state.open, false)
-  assert.equal(fake.snapshots(), 1)
+  assert.equal(fake.snapshots(), 0)
+  assert.equal(result.view, 'none')
+  assert.equal(result.screenshotSkipped, true)
+  assert.deepEqual(result.capture, { status: 'skipped', reason: 'DOCS_PAGE_SETUP_VERIFIED' })
 })
 
 test('Docs page setup skips already-correct fields and only closes the verified dialog', async () => {
@@ -107,7 +110,8 @@ test('Docs page setup skips already-correct fields and only closes the verified 
   assert.equal(result.docs.status, 'completed')
   assert.equal(fake.events.some(event => event.startsWith('probe:setPageMargin') || event === 'click:4' || event === 'click:5'), false)
   assert.equal(fake.events.filter(event => event === 'click:7').length, 1)
-  assert.equal(fake.snapshots(), 1)
+  assert.equal(fake.snapshots(), 0)
+  assert.equal(result.screenshotSkipped, true)
 })
 
 test('Docs page setup resumes an already-open dialog instead of reopening File', async () => {
@@ -118,7 +122,7 @@ test('Docs page setup resumes an already-open dialog instead of reopening File',
   assert.equal(fake.events.includes('click:2'), false)
   assert.equal(fake.events.filter(event => event === 'click:7').length, 1)
   assert.equal(fake.state.open, false)
-  assert.equal(fake.snapshots(), 1)
+  assert.equal(fake.snapshots(), 0)
 })
 
 test('Docs page setup re-probes and retries OK once after a close timeout', async () => {
@@ -127,7 +131,7 @@ test('Docs page setup re-probes and retries OK once after a close timeout', asyn
   assert.equal(result.docs.status, 'completed')
   assert.equal(fake.events.filter(event => event === 'click:7').length, 2)
   assert.equal(fake.state.open, false)
-  assert.equal(fake.snapshots(), 1)
+  assert.equal(fake.snapshots(), 0)
 })
 
 test('Docs page setup never clicks OK when a margin does not verify', async () => {
