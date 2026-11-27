@@ -925,7 +925,7 @@ test('H4: canvasTypeUnsupportedMessage honestly warns that Docs insertText does 
   assert.doesNotMatch(otherMsg, /or replaces the current selection/u)
 })
 
-test('resolveCanvasActionView honors explicit compact ONLY on DOM-verified labelled fields and popup/subframe clicks', () => {
+test('resolveCanvasActionView honors explicit compact/none ONLY on DOM-verified labelled fields and popup/subframe clicks', () => {
   const docsTab = { id: 7, url: 'https://docs.google.com/document/d/abc123/edit' }
   const plainTab = { id: 8, url: 'https://example.com/app' }
 
@@ -933,25 +933,29 @@ test('resolveCanvasActionView honors explicit compact ONLY on DOM-verified label
   assert.equal(resolveCanvasActionView(plainTab, 'none'), 'none')
   assert.equal(resolveCanvasActionView(plainTab, 'compact'), 'compact')
 
-  // Default auto and explicit none always stay full on canvas editors.
+  // Default auto always stays full on canvas editors.
   assert.equal(resolveCanvasActionView(docsTab, 'auto', { op: 'type', labelled: true, domVerified: true }), 'full')
-  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'type', labelled: true, domVerified: true }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'auto', { op: 'click', target: { popup: true, frameId: 0 } }), 'full')
 
-  // Explicit compact on type: allowed ONLY when labelled AND domVerified.
+  // Explicit compact/none on type: allowed ONLY when labelled AND domVerified.
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: false, domVerified: false }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'type', labelled: false, domVerified: false }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: true, domVerified: false }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'type', labelled: true, domVerified: true }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'type', labelled: true, domVerified: true }), 'none')
 
-  // Explicit compact on click: allowed ONLY on popup:true or subframe targets without navigation.
+  // Explicit compact/none on click: allowed ONLY on popup:true or subframe targets without navigation.
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, frameId: 0 } }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: false, frameId: 0 } }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 } }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: true, frameId: 0 } }), 'none')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, frameId: 3 } }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: false, frameId: 3 } }), 'none')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 }, navigated: true }), 'full')
-  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'press_key' }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'press_key' }), 'full')
 })
 
-test('canvasBatchError allows labelled controls inside an open dialog/bubble or subframe while rejecting canvas/menu/toolbar batches', () => {
+test('canvasBatchError allows anchored dialog click -> ctrl+a -> type -> wait/click while rejecting canvas/menu/toolbar/formatting batches', () => {
   const url = 'https://docs.google.com/document/d/abc/edit'
   const targets = new Map([
     [10, { role: 'button', popup: false, dialog: false, frameId: 0 }], // main toolbar
@@ -963,15 +967,20 @@ test('canvasBatchError allows labelled controls inside an open dialog/bubble or 
   ])
   const resolve = id => targets.get(id)
 
-  // Open link bubble / modal dialog / Share iframe batch -> allowed!
+  // Open link bubble / modal dialog / Share iframe batch (including click -> ctrl+a -> type -> Enter/wait_for) -> allowed!
   assert.equal(canvasBatchError(url, [
     { op: 'type', args: { label: 81, text: 'https://example.com' } },
     { op: 'click', args: { label: 82 } },
   ], resolve, { stopOnError: true }), undefined)
   assert.equal(canvasBatchError(url, [
-    { op: 'type', args: { label: 91, text: 'v1.0' } },
-    { op: 'wait_for', args: { ms: 100 } },
-    { op: 'click', args: { label: 92 } },
+    { op: 'click', args: { label: 91 } },
+    { op: 'press_key', args: { key: 'ctrl+a' } },
+    { op: 'type', args: { text: 'https://www.gstatic.com/img.png' } },
+    { op: 'wait_for', args: { ms: 2500 } },
+  ], resolve, { stopOnError: true }), undefined)
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { label: 81, text: 'x' } },
+    { op: 'press_key', args: { key: 'Enter' } },
   ], resolve, { stopOnError: true }), undefined)
 
   // Rejects stop_on_error:false even on dialog controls.
@@ -980,7 +989,7 @@ test('canvasBatchError allows labelled controls inside an open dialog/bubble or 
     { op: 'click', args: { label: 82 } },
   ], resolve, { stopOnError: false })?.code, 'CANVAS_BATCH_UNSUPPORTED')
 
-  // Rejects menu items, main toolbar buttons, unlabelled type, press_key, click_at.
+  // Rejects menu items, main toolbar buttons, unanchored type/press_key, and formatting chords like ctrl+b.
   assert.equal(canvasBatchError(url, [
     { op: 'click', args: { label: 20 } },
     { op: 'click', args: { label: 82 } },
@@ -994,7 +1003,7 @@ test('canvasBatchError allows labelled controls inside an open dialog/bubble or 
     { op: 'click', args: { label: 82 } },
   ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
   assert.equal(canvasBatchError(url, [
-    { op: 'type', args: { label: 81, text: 'x' } },
-    { op: 'press_key', args: { key: 'Enter' } },
+    { op: 'click', args: { label: 91 } },
+    { op: 'press_key', args: { key: 'ctrl+b' } },
   ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
 })

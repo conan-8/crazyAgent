@@ -1802,7 +1802,7 @@ export async function labelPage(limit) {
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.matches(':disabled')
     const role = labelRole(el)
     const text = labelText(el)
-    const OVERLAY_SELECTOR = '[role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble'
+    const OVERLAY_SELECTOR = '[role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.docos-anchoreddocoview,.docos-stream-view,.kix-commentoverlayrenderer-normal,.docs-side-sheet,[role="complementary"]'
     let popup = false
     let dialog = false
     let inChromeBar = false
@@ -4837,10 +4837,13 @@ async function buildActionView(tab, settings, requested, options = {}) {
     const metrics = await runInTab(tab.id, pageMetrics, [])
     const shift = deriveLayoutShiftOutcome(stored, metrics)
     const actionShift = options.layoutBaseline === undefined ? shift : deriveLayoutShiftOutcome(options.layoutBaseline, metrics)
-    const basisViewId = stored?.image?.data ? stored.viewId : undefined
-    if (shift.layoutChanged && stored) {
-      recordImageInvalidation(tab, 'layout', shift.layoutShift)
+    const isCanvasTab = Boolean(canvasEditorForUrl(tab?.url))
+    const basisViewId = !isCanvasTab && stored?.image?.data ? stored.viewId : undefined
+    if ((isCanvasTab || shift.layoutChanged) && stored) {
+      if (shift.layoutChanged) recordImageInvalidation(tab, 'layout', shift.layoutShift)
       delete stored.image
+      imageBasesByTab.delete(tab.id)
+    } else if (isCanvasTab) {
       imageBasesByTab.delete(tab.id)
     }
     let changed = baseChanged
@@ -4923,10 +4926,13 @@ async function buildBatchView(tab, settings, requested) {
     const stored = lastViewByTab.get(tab.id)
     const metrics = await runInTab(tab.id, pageMetrics, [])
     const shift = deriveLayoutShiftOutcome(stored, metrics)
-    const basisViewId = stored?.image?.data ? stored.viewId : undefined
-    if (shift.layoutChanged && stored) {
-      recordImageInvalidation(tab, 'layout', shift.layoutShift)
+    const isCanvasTab = Boolean(canvasEditorForUrl(tab?.url))
+    const basisViewId = !isCanvasTab && stored?.image?.data ? stored.viewId : undefined
+    if ((isCanvasTab || shift.layoutChanged) && stored) {
+      if (shift.layoutChanged) recordImageInvalidation(tab, 'layout', shift.layoutShift)
       delete stored.image
+      imageBasesByTab.delete(tab.id)
+    } else if (isCanvasTab) {
       imageBasesByTab.delete(tab.id)
     }
     return {
@@ -5126,14 +5132,14 @@ export function canvasEditorForUrl(url, editors = CANVAS_EDITOR_PATTERNS) {
  */
 export function resolveCanvasActionView(tab, requested, context = {}) {
   if (!canvasEditorForUrl(tab?.url)) return requested
-  if (requested !== 'compact') return 'full'
+  if (requested !== 'compact' && requested !== 'none') return 'full'
   if (context.op === 'type' && context.labelled === true && context.domVerified === true) {
-    return 'compact'
+    return requested
   }
   if (context.op === 'click' && context.navigated !== true) {
     const target = context.target
     if (target?.popup === true || (Number(target?.frameId) || 0) !== 0) {
-      return 'compact'
+      return requested
     }
   }
   return 'full'
@@ -5149,11 +5155,41 @@ function invalidateCanvasImageBases(tabId) {
   imageBasesByTab.delete(tabId)
 }
 
+const DIALOG_BATCH_EDIT_KEYS = new Set([
+  'backspace',
+  'delete',
+  'enter',
+  'tab',
+  'home',
+  'end',
+  'arrowleft',
+  'arrowright',
+  'arrowup',
+  'arrowdown',
+])
+
+function isSafeDialogBatchKey(rawArgs) {
+  const rawKey = typeof rawArgs?.key === 'string' ? rawArgs.key.trim() : ''
+  if (!rawKey) return false
+  const explicitMods = Array.isArray(rawArgs?.modifiers)
+    ? rawArgs.modifiers.map(m => String(m ?? '').trim().toLowerCase()).filter(Boolean)
+    : []
+  const parts = rawKey.split('+').map(part => part.trim()).filter(Boolean)
+  const key = (parts.pop() ?? '').toLowerCase()
+  const mods = [...new Set([...explicitMods, ...parts.map(m => m.toLowerCase())])].sort()
+  if (mods.length === 0) return DIALOG_BATCH_EDIT_KEYS.has(key)
+  if (mods.length === 1 && mods[0] === 'shift' && (key === 'tab' || key === 'home' || key === 'end' || key.startsWith('arrow'))) return true
+  if (mods.length === 1 && (mods[0] === 'ctrl' || mods[0] === 'control' || mods[0] === 'meta' || mods[0] === 'cmd') && key === 'a') return true
+  return false
+}
+
 /**
  * Reject dependent action sequences on canvas editors before their first side effect,
- * except when `stopOnError !== false` and every non-`wait_for` action targets an
- * explicit labelled control inside an open dialog/bubble or dialog subframe
- * (excluding menu cascades, which use `browser_click_role`).
+ * except when `stopOnError !== false` and the batch stays inside an open dialog/bubble
+ * or dialog subframe: anchored by at least one labelled dialog control (`click`/`type`/
+ * `select_option`, excluding menu cascades), optionally followed by safe dialog-field
+ * editing keys (`ctrl+a`, `Backspace`, `Delete`, `Tab`, `Enter`, arrows) or `type`
+ * into the just-focused dialog field, and `wait_for`.
  * @param {string} url
  * @param {Array<{op?: unknown, args?: Record<string, any>}>} actions
  * @param {(label: number) => Record<string, any> | undefined} [resolveTarget]
@@ -5164,23 +5200,36 @@ export function canvasBatchError(url, actions, resolveTarget = undefined, option
   if (!editor || !Array.isArray(actions) || actions.length <= 1) return undefined
   if (actions.every(action => action?.op === 'wait_for')) return undefined
   if (options.stopOnError !== false && typeof resolveTarget === 'function') {
-    const allDialogScoped = actions.every(action => {
+    let dialogAnchored = false
+    let valid = true
+    for (const action of actions) {
       const op = action?.op
-      if (op === 'wait_for') return true
-      if (op !== 'click' && op !== 'type' && op !== 'select_option') return false
+      if (op === 'wait_for') continue
       const rawArgs = action?.args && typeof action.args === 'object' ? action.args : action
-      const label = Number(rawArgs?.label)
-      if (!Number.isSafeInteger(label) || label <= 0) return false
-      const target = resolveTarget(label)
-      if (!target) return false
-      if (target.role === 'menuitem' || target.role === 'menuitemcheckbox' || target.role === 'menuitemradio') return false
-      return target.dialog === true || target.popup === true || (Number(target.frameId) || 0) !== 0
-    })
-    if (allDialogScoped) return undefined
+      if (op === 'click' || op === 'select_option' || (op === 'type' && rawArgs?.label !== undefined)) {
+        const label = Number(rawArgs?.label)
+        if (!Number.isSafeInteger(label) || label <= 0) { valid = false; break }
+        const target = resolveTarget(label)
+        if (!target) { valid = false; break }
+        if (target.role === 'menuitem' || target.role === 'menuitemcheckbox' || target.role === 'menuitemradio') { valid = false; break }
+        if (!(target.dialog === true || target.popup === true || (Number(target.frameId) || 0) !== 0)) { valid = false; break }
+        dialogAnchored = true
+        continue
+      }
+      if (op === 'type' && rawArgs?.label === undefined && dialogAnchored) {
+        continue
+      }
+      if (op === 'press_key' && dialogAnchored && isSafeDialogBatchKey(rawArgs)) {
+        continue
+      }
+      valid = false
+      break
+    }
+    if (valid && dialogAnchored) return undefined
   }
   return {
     code: 'CANVAS_BATCH_UNSUPPORTED',
-    message: `${editor} requires one browser action and a full fresh view at a time (except labelled controls inside an open dialog/bubble). Do not batch document, menu, selection, or formatting actions; continue with the next single action instead.`,
+    message: `${editor} requires one browser action and a full fresh view at a time (except controls inside an open dialog/bubble). Do not batch document, menu, selection, or formatting actions; continue with the next single action instead.`,
   }
 }
 
