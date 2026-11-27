@@ -1,0 +1,173 @@
+import test, { after, before } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  analyzeSessionEvents,
+  analyzeSessions,
+  estimateUsageCost,
+  formatContextLoadReport,
+  parseViewSections,
+} from '../../scripts/analyze-context-load.mjs'
+
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'analyze-context-load.mjs')
+
+let rootDir
+
+before(() => {
+  rootDir = mkdtempSync(join(tmpdir(), 'crazyagent-context-load-'))
+})
+
+after(() => {
+  if (rootDir) rmSync(rootDir, { recursive: true, force: true })
+})
+
+test('parseViewSections separates action body, view header, and labels for full and compact views', () => {
+  const full = [
+    'clicked label 3: button "Save"',
+    'result: changed (dom-mutations:1)',
+    'tab 7 "Doc" https://docs.google.com/document/d/abc/edit',
+    'viewport 1280x720 css; image 1280x720 px; css/imagePx 1.000; view #4',
+    'scroll div.kix-appview-editor y=120/2400; at_top=false at_bottom=false',
+    'labels (click by number): 2',
+    '[3] button "Save"',
+    '[4] textbox "Title"',
+  ].join('\n')
+
+  const parsed = parseViewSections(full)
+  assert.equal(parsed.hasView, true)
+  assert.equal(parsed.headerLines.length, 3)
+  assert.equal(parsed.labelLines.length, 3)
+  assert.deepEqual(parsed.labelEntries.map(e => e.id), [3, 4])
+  assert.ok(parsed.bodyChars > 0)
+
+  const compactHeader = [
+    'clicked label 3: button "Save"',
+    'view #5 · scroll div.kix-appview-editor y=120/2400',
+    'labels delta (2 listed): +0 ~1 -0',
+    '~[3] button "Saved"',
+  ].join('\n')
+  const parsedCompact = parseViewSections(compactHeader)
+  assert.equal(parsedCompact.hasView, true)
+  assert.equal(parsedCompact.headerLines.length, 1)
+  assert.equal(parsedCompact.labelLines.length, 2)
+})
+
+test('analyzeSessionEvents tracks token composition, offloads, redundancy, and TTFT without leaking text', () => {
+  const events = [
+    { type: 'session', id: 'session-synth001', createdAt: 1_800_000_000_000 },
+    { type: 'turn/start', seq: 1, time: 1_800_000_000_100, data: { turn: 1 } },
+    {
+      type: 'user/message',
+      seq: 2,
+      time: 1_800_000_000_200,
+      data: {
+        content: [
+          {
+            type: 'text',
+            text: '<current_view>\ntab 7 "Page" https://example.test/secret\nviewport 1280x720 css; image 1280x720 px\nscroll document y=0/100; at_top=true at_bottom=true\nlabels (click by number): 2\n[1] button "One"\n[2] button "Two"\n</current_view>\n\nDo SECRET_PROMPT_TEXT',
+          },
+          { type: 'image', attachment: { attachmentId: 'img-0' } },
+        ],
+      },
+    },
+    { type: 'step/start', seq: 3, time: 1_800_000_000_300, data: { turn: 1, step: 1 } },
+    {
+      type: 'assistant/message',
+      seq: 4,
+      time: 1_800_000_001_500,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'reasoning', text: 'think one' }, { type: 'tool-call', id: 'c1', name: 'browser_click', arguments: '{"label":1}' }] },
+        usage: { inputTokens: 25000, outputTokens: 120, totalTokens: 25120 },
+      },
+    },
+    { type: 'tool/call', seq: 5, time: 1_800_000_001_500, data: { turn: 1, step: 1, callId: 'c1', name: 'browser_click', arguments: '{"label":1}' } },
+    {
+      type: 'tool/result',
+      seq: 6,
+      time: 1_800_000_001_700,
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'toolResult',
+          content: [
+            {
+              type: 'text',
+              text: 'clicked label 1: button "One"\nresult: changed (dom)\ntab 7 "Page" https://example.test/secret\nviewport 1280x720 css; image 1280x720 px; view #1\nscroll document y=0/100; at_top=true at_bottom=true\nlabels (click by number): 2\n[1] button "One"\n[2] button "Two"',
+            },
+            { type: 'image', attachment: { attachmentId: 'img-1' } },
+          ],
+        },
+      },
+    },
+    { type: 'image/offload', seq: 7, time: 1_800_000_001_750, data: { targets: [{ seq: 2, imageIndexes: [0] }] } },
+    { type: 'step/start', seq: 8, time: 1_800_000_001_800, data: { turn: 1, step: 2 } },
+    {
+      type: 'assistant/message',
+      seq: 9,
+      time: 1_800_000_003_200,
+      data: {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'browser_click', arguments: '{"label":2}' }] },
+        usage: { inputTokens: 3200, cacheReadTokens: 24500, outputTokens: 80, totalTokens: 27780 },
+      },
+    },
+    { type: 'tool/call', seq: 10, time: 1_800_000_003_200, data: { turn: 1, step: 2, callId: 'c2', name: 'browser_click', arguments: '{"label":2}' } },
+    { type: 'turn/end', seq: 11, time: 1_800_000_004_000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const timingsByStep = new Map([['session-synth001:1:1', 1100], ['session-synth001:1:2', 1250]])
+  const analyzed = analyzeSessionEvents(events, { timingsByStep })
+  assert.equal(analyzed.turns.length, 1)
+  const turn = analyzed.turns[0]
+  assert.equal(turn.stepCount, 2)
+  assert.equal(turn.singleCallSteps, 2)
+  assert.equal(turn.offloadSteps, 1)
+  assert.equal(turn.offloadUncachedTokens, 3200)
+  assert.equal(turn.totalImages, 2)
+  assert.equal(turn.offloadedImages, 1)
+  assert.equal(turn.liveImages, 1)
+  assert.equal(turn.labelLinesTotal, 2)
+  assert.equal(turn.labelLinesIdentical, 2)
+  assert.equal(turn.steps[0].ttftMs, 1100)
+  assert.equal(turn.steps[1].ttftMs, 1250)
+
+  const cost = estimateUsageCost({ inputTokens: 1_000_000, cacheReadTokens: 1_000_000, outputTokens: 1_000_000 })
+  assert.ok(Math.abs(cost.totalUsd - 0.753) < 1e-6)
+})
+
+test('analyzeSessions and CLI aggregate across session directories without leaking raw text', async () => {
+  const sessionsDir = join(rootDir, 'sessions', 'ws-1', 'session-abc12345')
+  const logsDir = join(rootDir, 'logs', 'run-2026-11-26T00-00-00-000Z-a')
+  mkdirSync(sessionsDir, { recursive: true })
+  mkdirSync(logsDir, { recursive: true })
+
+  const events = [
+    { type: 'session', id: 'session-abc12345', createdAt: Date.parse('2026-11-25T12:00:00Z') },
+    { type: 'turn/start', seq: 1, time: Date.parse('2026-11-25T12:00:00Z'), data: { turn: 1 } },
+    { type: 'assistant/message', seq: 2, time: Date.parse('2026-11-25T12:00:02Z'), data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'browser_click', arguments: '{"label":1}' }] }, usage: { inputTokens: 25000, cacheReadTokens: 0, outputTokens: 100 } } },
+    { type: 'tool/call', seq: 3, time: Date.parse('2026-11-25T12:00:02Z'), data: { turn: 1, step: 1, callId: 'c1', name: 'browser_click', arguments: '{"label":1}' } },
+    { type: 'tool/result', seq: 4, time: Date.parse('2026-11-25T12:00:03Z'), data: { turn: 1, step: 1, message: { role: 'toolResult', content: [{ type: 'text', text: 'clicked label 1\ntab 1 "PRIVATE_TITLE" https://private.example.com/secret\nviewport 1280x720 css\nscroll document y=0/0\nlabels (click by number): 1\n[1] button "PRIVATE_BTN"' }] } } },
+    { type: 'turn/end', seq: 5, time: Date.parse('2026-11-25T12:00:05Z'), data: { turn: 1 } },
+  ]
+  writeFileSync(join(sessionsDir, 'session.v4.jsonl'), `${events.map(e => JSON.stringify(e)).join('\n')}\n`)
+  writeFileSync(join(logsDir, 'events.jsonl'), `${JSON.stringify({ type: 'model.step.timings', sessionId: 'session-abc12345', data: { turn: 1, step: 1, ttftMs: 1400 } })}\n`)
+
+  const report = await analyzeSessions({ sessionsDir: join(rootDir, 'sessions'), logsDir: join(rootDir, 'logs'), sinceMs: Date.parse('2026-11-18T00:00:00Z') })
+  assert.equal(report.sessionsCount, 1)
+  assert.equal(report.turnsCount, 1)
+  assert.equal(report.stepsCount, 1)
+  assert.equal(report.ttftMs.median, 1400)
+  const text = formatContextLoadReport(report)
+  assert.doesNotMatch(text, /PRIVATE_TITLE|PRIVATE_BTN|private\.example\.com/)
+
+  const stdout = execFileSync(process.execPath, [SCRIPT, '--sessions', join(rootDir, 'sessions'), '--logs', join(rootDir, 'logs'), '--since', '2026-11-18', '--json'], { encoding: 'utf8' })
+  const parsed = JSON.parse(stdout)
+  assert.equal(parsed.stepsCount, 1)
+})
