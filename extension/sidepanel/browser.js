@@ -9230,6 +9230,11 @@ export function docsPageProbe(command, args = {}) {
     return { ok: true, point: point(rows[0]) }
   }
   const mainToolbar = () => one([...exact('toolbar', 'Main'), ...exact('toolbar', 'Main toolbar')], 'Main toolbar')
+  const paragraphStyles = ['Normal text', 'Title', 'Subtitle', 'Heading 1', 'Heading 2', 'Heading 3', 'Heading 4', 'Heading 5', 'Heading 6']
+  const isParagraphStyleOption = element => {
+    const controlName = name(element)
+    return /^Styles list\./u.test(controlName) || paragraphStyles.includes(fontName(controlName))
+  }
   const fontControl = () => {
     const toolbar = mainToolbar()
     if (toolbar.error) return toolbar
@@ -9237,8 +9242,14 @@ export function docsPageProbe(command, args = {}) {
     const controls = [...nodes('button', toolbar.element), ...nodes('combobox', toolbar.element), ...options]
       .filter(element => /^Font list(?:\.\s+.+?\s+selected\.)?$/u.test(name(element)))
     if (controls.length > 0) return one(controls, 'Main toolbar Font list')
-    const styles = options.findIndex(element => /^Styles list\./u.test(name(element)))
-    return one(styles >= 0 ? options.slice(styles + 1, styles + 2) : [], 'Main toolbar Font list')
+    const styleIndexes = options.reduce((matches, element, index) => {
+      if (isParagraphStyleOption(element)) matches.push(index)
+      return matches
+    }, [])
+    if (styleIndexes.length > 1) return { error: failure('AMBIGUOUS_CONTROL', `Main toolbar Styles list: expected one exact control, found ${styleIndexes.length}`) }
+    const next = styleIndexes.length === 1 ? options[styleIndexes[0] + 1] : undefined
+    const candidate = next && !/^Font size list\./u.test(name(next)) ? [next] : []
+    return one(candidate, 'Main toolbar Font list')
   }
   const toolbarState = () => {
     const control = fontControl()
@@ -9247,14 +9258,10 @@ export function docsPageProbe(command, args = {}) {
     const match = /^Font list\.\s+(.+?)\s+selected\.$/u.exec(controlName)
     return { ok: true, controlName, font: match ? fontName(match[1]) : fontName(controlName) }
   }
-  const paragraphStyles = ['Normal text', 'Title', 'Subtitle', 'Heading 1', 'Heading 2', 'Heading 3', 'Heading 4', 'Heading 5', 'Heading 6']
   const paragraphStyleControl = () => {
     const toolbar = mainToolbar()
     if (toolbar.error) return toolbar
-    const controls = nodes('option', toolbar.element).filter(element => {
-      const controlName = name(element)
-      return /^Styles list\./u.test(controlName) || paragraphStyles.includes(fontName(controlName))
-    })
+    const controls = nodes('option', toolbar.element).filter(isParagraphStyleOption)
     return one(controls, 'Main toolbar Styles list')
   }
   const paragraphStyleState = () => {

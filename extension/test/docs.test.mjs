@@ -3400,3 +3400,140 @@ test('docsFormatMany clicks exact preset color swatches directly without opening
   assert.equal(clicked.includes(25), true, 'clicked stabilized presetPoint')
   assert.equal(clicked.includes(12), false, 'never opened custom dialog')
 })
+
+test('docsPageProbe fontControl resolves plain Font option after plain paragraph-style option', () => {
+  const previous = ['document', 'getComputedStyle', 'Element', 'innerWidth', 'innerHeight']
+    .map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  class FakeElement {
+    constructor(opts = {}) {
+      this.role = opts.role ?? ''
+      this.tag = (opts.tag ?? 'div').toLowerCase()
+      this.attrs = { ...(opts.attrs ?? {}) }
+      this.innerText = opts.text ?? ''
+      this.textContent = opts.text ?? ''
+      this.value = opts.value ?? ''
+      this.disabled = opts.disabled === true
+      this.width = opts.width ?? 80
+      this.height = opts.height ?? 28
+      this.left = opts.left ?? 10
+      this.top = opts.top ?? 71
+      this.children = opts.children ?? []
+      this.parentElement = null
+      this.isConnected = true
+      for (const child of this.children) child.parentElement = this
+    }
+    getAttribute(name) {
+      if (name === 'role') return this.role || null
+      return this.attrs[name] ?? null
+    }
+    closest(selector) {
+      if (selector === '[aria-hidden="true"],[inert]') return null
+      return this.parentElement?.closest(selector) ?? null
+    }
+    matches(selector) {
+      return selector.split(',').some(part => part.trim() === this.tag)
+    }
+    contains(other) {
+      let cur = other
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    querySelectorAll(selector) {
+      const results = []
+      const walk = node => {
+        for (const child of node.children) {
+          const match = selector.split(',').some(sel => {
+            const s = sel.trim()
+            if (s === 'input' || s === 'textarea' || s === 'button') return child.tag === s
+            const roleMatch = /^\[role="([^"]+)"\]$/u.exec(s)
+            return roleMatch && child.role === roleMatch[1]
+          })
+          if (match) results.push(child)
+          walk(child)
+        }
+      }
+      walk(this)
+      return results
+    }
+    getBoundingClientRect() {
+      return { left: this.left, top: this.top, width: this.width, height: this.height, right: this.left + this.width, bottom: this.top + this.height }
+    }
+  }
+  const makeToolbar = optionSpecs => {
+    const options = optionSpecs.map((spec, index) => new FakeElement({
+      tag: 'div',
+      role: 'option',
+      text: spec.text,
+      attrs: spec.ariaLabel ? { 'aria-label': spec.ariaLabel } : {},
+      left: 311 + index * 129,
+      top: 71,
+    }))
+    const toolbar = new FakeElement({
+      tag: 'div',
+      role: 'toolbar',
+      attrs: { 'aria-label': 'Main' },
+      children: options,
+      left: 0,
+      top: 64,
+      width: 1100,
+      height: 40,
+    })
+    const body = new FakeElement({ tag: 'body', children: [toolbar] })
+    const root = new FakeElement({ tag: 'html', children: [body] })
+    Object.assign(globalThis, {
+      Element: FakeElement,
+      innerWidth: 1162,
+      innerHeight: 770,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      document: {
+        body,
+        documentElement: root,
+        activeElement: null,
+        getElementById: () => null,
+        querySelectorAll: selector => root.querySelectorAll(selector),
+        elementFromPoint: (x, y) => options
+          .find(el => x >= el.left && x < el.left + el.width && y >= el.top && y < el.top + el.height) ?? null,
+      },
+    })
+  }
+  try {
+    // Plain paragraph style ("Title") + plain font ("Arial") right after applying Title on a blank doc
+    makeToolbar([{ text: 'Title' }, { text: 'Arial' }])
+    assert.deepEqual(docsPageProbe('toolbar'), { ok: true, controlName: 'Arial', font: 'Arial' })
+    assert.deepEqual(docsPageProbe('fontControl'), { ok: true, point: { x: 480, y: 85 }, disabled: false })
+    assert.deepEqual(docsPageProbe('format', { attributes: ['paragraph_style', 'font'] }), {
+      ok: true,
+      paragraphStyle: 'Title',
+      paragraphStylePoint: { x: 351, y: 85 },
+      font: 'Arial',
+    })
+
+    // Prefixed Styles list + plain font
+    makeToolbar([{ ariaLabel: 'Styles list. Normal text selected.' }, { text: 'Roboto' }])
+    assert.deepEqual(docsPageProbe('toolbar'), { ok: true, controlName: 'Roboto', font: 'Roboto' })
+
+    // Explicit prefixed Font list still takes precedence
+    makeToolbar([{ text: 'Subtitle' }, { ariaLabel: 'Font list. Playfair Display selected.' }])
+    assert.deepEqual(docsPageProbe('toolbar'), {
+      ok: true,
+      controlName: 'Font list. Playfair Display selected.',
+      font: 'Playfair Display',
+    })
+
+    // Fail closed if next option is Font size list or missing, or if Styles anchor is duplicated
+    makeToolbar([{ text: 'Title' }, { ariaLabel: 'Font size list. 26 selected.' }])
+    assert.equal(docsPageProbe('toolbar').code, 'CONTROL_NOT_FOUND')
+    makeToolbar([{ text: 'Title' }])
+    assert.equal(docsPageProbe('toolbar').code, 'CONTROL_NOT_FOUND')
+    makeToolbar([{ text: 'Title' }, { text: 'Subtitle' }, { text: 'Arial' }])
+    assert.equal(docsPageProbe('toolbar').code, 'AMBIGUOUS_CONTROL')
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  }
+})
