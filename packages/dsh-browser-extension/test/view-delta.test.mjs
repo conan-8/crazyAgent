@@ -268,33 +268,78 @@ test('provider wires <current_view> prompt seeding, tool delta formatting, and c
     turn: 1,
   })
 
-  // Step 1: identical to <current_view> -> omits repeating the 3 labels!
+  // Step 1: first tool screenshot of the turn prints full 3-line header once, while delta-compressing labels!
   const res1 = await tools.get('browser_screenshot').execute({}, {
     callId: 'call-1',
     agent: { session },
     signal: new AbortController().signal,
   })
+  assert.match(res1.content[0].text, /^tab 7 "Untitled document - Google Docs" https:\/\/docs\.google\.com\/document\/d\/abc\/edit\nviewport 1280x720 css; image 1280x720 px; view #1\nscroll document y=0\/1200; at_top=true at_bottom=false/u)
   assert.match(res1.content[0].text, /labels: all 3 listed unchanged \(same as initial view\)/)
   assert.doesNotMatch(res1.content[0].text, /\[1\] button "File"/)
 
-  // Step 2: [3] updated in place and [4] added -> emits ~[3] and +[4] only!
+  // Step 2: static tab/viewport/image match -> collapses to 1-line compact header + ~[3] and +[4] only!
   const res2 = await tools.get('browser_screenshot').execute({}, {
     callId: 'call-2',
     agent: { session },
     signal: new AbortController().signal,
   })
+  assert.match(res2.content[0].text, /^view #2 · scroll document y=0\/1200; at_top=true\n/u)
+  assert.doesNotMatch(res2.content[0].text, /^tab 7 /mu)
   assert.match(res2.content[0].text, /labels delta \(4 total\): \+1 new, ~1 updated, -0 gone/)
   assert.match(res2.content[0].text, /\+\[4\] menuitem "Image"/)
   assert.match(res2.content[0].text, /~\[3\] textbox "New Title"/)
   assert.doesNotMatch(res2.content[0].text, /\[1\] button "File"/)
 
-  // After compaction/summary, next view emits a fresh full anchor so compacted history is never referenced.
+  // After compaction/summary, next view emits a fresh full header + full anchor so compacted history is never referenced.
   listeners.get('session/event')(session, { type: 'compaction/summary', data: {} })
   const res3 = await tools.get('browser_screenshot').execute({}, {
     callId: 'call-3',
     agent: { session },
     signal: new AbortController().signal,
   })
+  assert.match(res3.content[0].text, /^tab 7 "Untitled document - Google Docs"/u)
   assert.match(res3.content[0].text, /labels \(click by number\): 4/)
   assert.match(res3.content[0].text, /\[1\] button "File"/)
+})
+
+test('formatViewParts collapses static headers, omits false scroll flags, and reprints on title/scale/region changes', () => {
+  const tracker = new ViewDeltaTracker({ anchorInterval: 3 })
+  const labels = [{ id: 1, role: 'button', text: 'File' }]
+
+  const p1 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 1,
+    scroll: { container: 'div.kix-appview-editor', y: 400, maxY: 2000, atTop: false, atBottom: false },
+  }))
+  assert.equal(p1.headerLines.length, 3)
+
+  // Mid-scroll static repeat -> single line without noisy at_top=false at_bottom=false
+  const p2 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 2,
+    scroll: { container: 'div.kix-appview-editor', y: 900, maxY: 2000, atTop: false, atBottom: false },
+  }))
+  assert.deepEqual(p2.headerLines, ['view #2 · scroll div.kix-appview-editor y=900/2000'])
+
+  // Title rename -> reprints full 3-line header so the new title is visible immediately
+  const p3 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 3,
+    tab: { id: 7, title: 'Renamed Doc - Google Docs', url: 'https://docs.google.com/document/d/abc/edit' },
+    scroll: { container: 'div.kix-appview-editor', y: 900, maxY: 2000, atTop: false, atBottom: true },
+  }))
+  assert.equal(p3.headerLines.length, 3)
+  assert.match(p3.headerLines[0], /"Renamed Doc - Google Docs"/)
+
+  // Region loupe capture -> prints full loupe header AND resets static basis so the next viewport shot prints full dims
+  const pRegion = tracker.formatViewParts('s1', makeViewResult([], {
+    viewId: 4,
+    capture: { scope: 'region', unlabelled: true, coordGrid: { zoom: 4, space: 'image', viewId: 3, majorStep: 20 } },
+  }))
+  assert.equal(pRegion.headerLines.length, 3)
+  assert.match(pRegion.headerLines[1], /zoomed region loupe \(4x\); view #4/)
+
+  const pAfterRegion = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 5,
+    tab: { id: 7, title: 'Renamed Doc - Google Docs', url: 'https://docs.google.com/document/d/abc/edit' },
+  }))
+  assert.equal(pAfterRegion.headerLines.length, 3)
 })

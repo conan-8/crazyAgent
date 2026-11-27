@@ -1704,3 +1704,60 @@ test('session-pinned rules inject <session_rules>, handle /pin & /unpin locally 
   await controller.resumeChat('session-other')
   assert.deepEqual(controller.sessionRulesState(), [])
 })
+
+test('Docs guidance is sent once per uncompacted session, skipped on committed retries and follow-ups, and re-armed on compaction/newChat/resumeChat', async () => {
+  const { controller, runner, bridge } = setup({ autoCapture: true })
+  bridge.requestUi = async () => ({
+    tab: { id: 7, title: 'Doc', url: 'https://docs.google.com/document/d/abc123/edit' },
+    viewport: { width: 1280, height: 720 },
+    scroll: { y: 0, maxY: 0 },
+  })
+
+  // Turn 1 sends <docs_mode>; when user/message was committed before a zero-action error,
+  // the same-turn retry notice does NOT duplicate <docs_mode>.
+  const t1 = controller.submit({ text: 'write intro' })
+  await runner.started()
+  assert.ok(runner.runs[0][0].text.includes('<docs_mode>'))
+  assert.equal(controller.ledger.state.currentPageKey, 'https://docs.google.com/document/d/abc123/edit')
+  runner.event('user/message', { id: 'u1', content: [{ type: 'text', text: runner.runs[0][0].text }] })
+  runner.event('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE', message: 'bad JSON' } } })
+  runner.current.resolve('')
+  await new Promise(resolve => setImmediate(resolve))
+  await runner.started()
+  assert.doesNotMatch(runner.runs[1][0].text, /<docs_mode>/u, 'committed prompt already holds <docs_mode>')
+  runner.event('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  runner.current.resolve('DONE')
+  await t1.done
+
+  // Follow-up Turn 2 in the same session omits duplicate <docs_mode>.
+  const t2 = controller.submit({ text: 'add conclusion' })
+  await runner.started()
+  assert.doesNotMatch(runner.runs[2][0].text, /<docs_mode>/u)
+  // Simulate mid-turn compaction/summary: Turn 3 re-sends <docs_mode>.
+  runner.event('compaction/summary', {})
+  runner.event('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  runner.current.resolve('DONE')
+  await t2.done
+
+  const t3 = controller.submit({ text: 'polish headings' })
+  await runner.started()
+  assert.ok(runner.runs[3][0].text.includes('<docs_mode>'), 'compaction re-arms <docs_mode>')
+  runner.event('turn/end', { turn: 4, reason: { kind: 'completed' } })
+  runner.current.resolve('DONE')
+  await t3.done
+
+  // newChat and resumeChat also re-arm <docs_mode> for the new/resumed session.
+  await controller.newChat()
+  const t4 = controller.submit({ text: 'new doc task' })
+  await runner.started()
+  assert.ok(runner.runs[4][0].text.includes('<docs_mode>'), 'newChat re-arms <docs_mode>')
+  runner.current.resolve('DONE')
+  await t4.done
+
+  await controller.resumeChat('session-other')
+  const t5 = controller.submit({ text: 'resumed doc task' })
+  await runner.started()
+  assert.ok(runner.runs[5][0].text.includes('<docs_mode>'), 'resumeChat to another session re-arms <docs_mode>')
+  runner.current.resolve('DONE')
+  await t5.done
+})

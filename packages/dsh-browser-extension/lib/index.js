@@ -18,7 +18,7 @@ import WebSocket from 'ws'
 import { BrowserUseProviderName } from '@deepseek-ai/dsh-browser-use/brand'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
-import { ViewDeltaTracker } from './view-delta.js'
+import { buildFullHeaderLines, ViewDeltaTracker } from './view-delta.js'
 import { planImageOffload, planMidTurnOffload } from './image-budget.js'
 import { classifyPrompt, effortFor, escalateEffort, shouldEscalate } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
@@ -898,25 +898,21 @@ function collectImageEntries(session) {
  * @returns {string}
  */
 function formatView(result, options = {}) {
-  const tab = result?.tab ?? {}
-  const viewport = result?.viewport ?? {}
-  const scroll = result?.scroll ?? {}
   const image = result?.image ?? {}
   const regionGrid = result?.capture?.coordGrid
   const viewportGrid = result?.coordGrid
   // The view number is what `view_id` takes and what stale-coordinate warnings
   // refer to, so it has to be visible on the view itself.
   const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
-  const lines = [
-    `tab ${tab.id ?? '?'} "${tab.title ?? ''}" ${tab.url ?? ''}`,
-    regionGrid
-      ? `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; zoomed region loupe (${regionGrid.zoom ?? 1}x)`
-        + (viewId === undefined ? '' : `; view #${viewId}`)
-      : `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
-        + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : '')
-        + (viewId === undefined ? '' : `; view #${viewId}`),
-    `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
-  ]
+  const labels = Array.isArray(result?.labels) ? result.labels : []
+  const activeView = viewFormatContext.getStore()
+  const { headerLines, labelLines } = activeView?.viewDelta
+    ? activeView.viewDelta.formatViewParts(activeView.sessionId, result, options)
+    : {
+      headerLines: buildFullHeaderLines(result),
+      labelLines: labels.length > 0 ? formatViewLabels(labels) : [],
+    }
+  const lines = [...headerLines]
   if (result?.moved !== undefined) {
     lines.push(`moved dx=${Math.round(Number(result.moved.dx) || 0)} dy=${Math.round(Number(result.moved.dy) || 0)}`)
   }
@@ -955,11 +951,6 @@ function formatView(result, options = {}) {
   if (image.data === undefined) {
     lines.push('[image unavailable in this result]')
   }
-  const labels = Array.isArray(result?.labels) ? result.labels : []
-  const activeView = viewFormatContext.getStore()
-  const labelLines = activeView?.viewDelta
-    ? activeView.viewDelta.formatLabels(activeView.sessionId, result, options)
-    : (labels.length > 0 ? formatViewLabels(labels) : [])
   if (labelLines.length > 0) {
     lines.push(...labelLines)
   }
@@ -4617,8 +4608,11 @@ export function apply(ctx, config = {}) {
         if (text.trim().length === 0) return
         claimedPrompt = { turn, text }
         if (sessionId !== undefined) {
-          docsBlockBySession.set(sessionId, text.includes('<docs_mode>'))
-          if (docsBlockBySession.size > 50) docsBlockBySession.delete(docsBlockBySession.keys().next().value)
+          if (text.includes('<docs_mode>')) {
+            docsBlockBySession.delete(sessionId)
+            docsBlockBySession.set(sessionId, true)
+            if (docsBlockBySession.size > 50) docsBlockBySession.delete(docsBlockBySession.keys().next().value)
+          }
           viewDelta.seedFromPrompt(sessionId, text, typeof message.id === 'string' ? message.id : undefined)
         }
         const effort = resolveTurnEffort(agent, turn)
@@ -4718,6 +4712,9 @@ export function apply(ctx, config = {}) {
         const type = event?.type
         if (type === 'compaction/summary') {
           viewDelta.clear(session?.id)
+          if (session?.id !== undefined && session?.id !== null) {
+            docsBlockBySession.delete(String(session.id))
+          }
           return
         }
         if (type === 'user/message') {

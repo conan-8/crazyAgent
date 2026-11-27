@@ -87,6 +87,8 @@ export class SessionController {
     this.running = false
     this.stopRequested = false
     this.sessionChanging = false
+    /** @type {string | null} */
+    this.docsGuidanceSentSessionId = null
     /**
      * The one companion-owned marathon switch (MARATHON-PLAN.md §3.1). Both
      * transports change it only through setMarathon(); a fresh controller
@@ -1035,6 +1037,7 @@ export class SessionController {
       // A new chat never inherits the previous chat's marathon switch.
       this.#resetMarathon()
       this.#resetSessionRules('new_chat')
+      this.docsGuidanceSentSessionId = null
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId })
       this.sendStatus('idle')
       return { ok: true, sessionId }
@@ -1084,6 +1087,7 @@ export class SessionController {
       // path above never reaches here: the session did not change).
       this.#resetMarathon()
       this.#resetSessionRules('resume_chat')
+      this.docsGuidanceSentSessionId = null
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId: resumed, resumed: true })
       this.sendStatus('idle')
       return { ok: true, sessionId: resumed }
@@ -1162,9 +1166,12 @@ export class SessionController {
       }
 
       // D2: a Docs tab in the turn-start view arms the conditional Docs
-      // guidance block; a mid-turn switch is covered by the provider's
-      // first-Docs-call fail-safe.
+      // guidance block once per uncompacted session; a mid-turn switch is
+      // covered by the provider's first-Docs-call fail-safe.
+      this.ledger.noteInitialTab(view?.tab)
       const docsMode = isDocsDocumentUrl(view?.tab?.url)
+      const activeSessionId = typeof runner.sessionId === 'string' && runner.sessionId.length > 0 ? runner.sessionId : null
+      const sendDocsMode = docsMode && (activeSessionId === null || this.docsGuidanceSentSessionId !== activeSessionId)
       const diaryMatch = this.diaryStore !== null
         ? matchDiaryForTurn(this.diaryStore.snapshot().entries, { url: view?.tab?.url, prompt: shownText })
         : { entries: [], ids: [], globalCount: 0, siteCount: 0, omitted: 0 }
@@ -1209,7 +1216,7 @@ export class SessionController {
           chars: sessionRulesBlock.length,
         }, { turnId, severity: 'info' })
       }
-      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, confirmMode, docsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
+      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, confirmMode, docsMode: sendDocsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
       const stats = promptStats(blocks)
       promptTextBytes = stats.textBytes
       imageBytes = stats.imageBytes
@@ -1219,6 +1226,7 @@ export class SessionController {
         images: stats.images,
         planMode,
         confirmMode,
+        docsMode: sendDocsMode,
         text: blocks[0]?.text,
       }, { turnId, severity: 'debug' })
 
@@ -1229,6 +1237,7 @@ export class SessionController {
         this.forwardNotification(notification, turnId, toolCalls, toolStarts, turnStats)
       })
       turnStats.userMessageSeen = false
+      turnStats.docsModeSentInPrompt = sendDocsMode
       let result = await run(blocks)
       // The runtime ended the turn on an error before any browser action: a
       // reply that could not be parsed (typically a tool call with broken JSON
@@ -1243,6 +1252,7 @@ export class SessionController {
         // prompt never reached the session and is sent again as it was.
         // Otherwise the prompt is in the session and a notice continues it.
         const resend = rerunCode === 'MODEL_SWITCH_COMPACTION_FAILED' && turnStats.userMessageSeen !== true
+        const retryDocsMode = docsMode && (activeSessionId === null || this.docsGuidanceSentSessionId !== activeSessionId) && !turnStats.userMessageSeen
         logStore.record('companion', 'turn.retry', {
           reason: rerunCode === 'MALFORMED_RESPONSE' ? 'malformed-response' : 'request-failed',
           code: rerunCode,
@@ -1251,11 +1261,12 @@ export class SessionController {
         }, { turnId, severity: 'warn' })
         turnStats.endError = undefined
         turnStats.userMessageSeen = false
+        turnStats.docsModeSentInPrompt = resend ? sendDocsMode : retryDocsMode
         // M2: re-arm with the CURRENT plan snapshot, not the turn-start one.
         const currentSeed = this.#currentPlanSeed()
         bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed: currentSeed, userPrompt: prompt, ...(diaryContext ? { diaryContext } : {}) })
         const notice = rerunCode === 'MALFORMED_RESPONSE' ? MALFORMED_RETRY_NOTICE : REQUEST_RETRY_NOTICE
-        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, confirmMode, docsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
+        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, confirmMode, docsMode: retryDocsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
       }
       // A run that still ended in a runtime error is a failed turn, never an
       // empty successful one.
@@ -1265,6 +1276,9 @@ export class SessionController {
           logStore.record('companion', 'turn.runtime_error', { code, message: turnStats.endError.message }, { turnId, severity: 'warn' })
         }
         throw new Error(runtimeErrorText(code, toolCalls.size))
+      }
+      if (turnStats.docsModeSentInPrompt === true && activeSessionId !== null) {
+        this.docsGuidanceSentSessionId = activeSessionId
       }
 
       // The model asked for the user. Its run has finished, so one capture of
@@ -1514,9 +1528,16 @@ export class SessionController {
         : undefined
       return
     }
+    if (event.type === 'compaction/summary') {
+      this.docsGuidanceSentSessionId = null
+      return
+    }
     if (event.type === 'user/message') {
       // The runtime committed this run's prompt (or its context) to the session.
       turnStats.userMessageSeen = true
+      if (turnStats.docsModeSentInPrompt === true && typeof rootSessionId === 'string' && rootSessionId.length > 0) {
+        this.docsGuidanceSentSessionId = rootSessionId
+      }
       return
     }
     if (event.type === 'assistant/message') {
@@ -1574,6 +1595,9 @@ export class SessionController {
           : isRecord(raw[0]) && typeof raw[0].toolCallId === 'string' ? raw[0].toolCallId : undefined
       const text = extractToolResultText(blocks)
       const isError = message.isError === true || (isRecord(raw[0]) && raw[0].isError === true)
+      if (text.includes('<docs_mode>') && typeof rootSessionId === 'string' && rootSessionId.length > 0) {
+        this.docsGuidanceSentSessionId = rootSessionId
+      }
       if (isError || /^refused [A-Z_]+:/u.test(text)) turnStats.failedCalls += 1
       const started = callId ? toolStarts.get(callId) : undefined
       const durationMs = started === undefined ? undefined : Math.round(performance.now() - started)

@@ -377,6 +377,21 @@ export class WatchLedger {
     this.state.inFlight.clear()
   }
 
+  /**
+   * Seed initial page identity from the turn-start auto-capture tab when present,
+   * so compact/text-only early tool results still have a valid `currentPageKey`.
+   * @param {Record<string, any> | null | undefined} tab
+   */
+  noteInitialTab(tab) {
+    if (!this.state.running || !isRecord(tab)) return
+    if (this.state.currentPageKey === null && typeof tab.url === 'string' && /^https?:\/\//u.test(tab.url)) {
+      this.state.currentPageKey = tab.url
+    }
+    if (this.state.currentTabTitle === null && typeof tab.title === 'string' && tab.title.length > 0) {
+      this.state.currentTabTitle = tab.title
+    }
+  }
+
   /** Executor connectivity from the bridge (onConnectionChange). */
   setConnectivity({ uiConnected, toolsConnected }) {
     if (typeof uiConnected === 'boolean') this.state.uiConnected = uiConnected

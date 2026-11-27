@@ -126,6 +126,63 @@ export function parsePromptCurrentView(promptText) {
   return { pageKey, entries }
 }
 
+/**
+ * Render the standard 3-line full view header (`tab`, `viewport/image`, `scroll`).
+ * @param {Record<string, any>} result
+ * @returns {string[]}
+ */
+export function buildFullHeaderLines(result) {
+  const tab = result?.tab ?? {}
+  const viewport = result?.viewport ?? {}
+  const scroll = result?.scroll ?? {}
+  const image = result?.image ?? {}
+  const regionGrid = result?.capture?.coordGrid
+  const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
+  return [
+    `tab ${tab.id ?? '?'} "${tab.title ?? ''}" ${tab.url ?? ''}`,
+    regionGrid
+      ? `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; zoomed region loupe (${regionGrid.zoom ?? 1}x)`
+        + (viewId === undefined ? '' : `; view #${viewId}`)
+      : `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
+        + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : '')
+        + (viewId === undefined ? '' : `; view #${viewId}`),
+    `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
+  ]
+}
+
+/**
+ * Render the 1-line stateful compact header when static tab/viewport/image
+ * geometry matches the previous full header on the same session. Keeps
+ * `view #N` first so `view_id` coordinate binding stays unambiguous.
+ * @param {Record<string, any>} result
+ * @returns {string}
+ */
+export function buildCompactHeaderLine(result) {
+  const scroll = result?.scroll ?? {}
+  const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
+  const flags = []
+  if (scroll.atTop) flags.push('at_top=true')
+  if (scroll.atBottom) flags.push('at_bottom=true')
+  const flagSuffix = flags.length > 0 ? `; ${flags.join(' ')}` : ''
+  return `view #${viewId} · scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}${flagSuffix}`
+}
+
+function buildStaticHeaderKey(result) {
+  const tab = result?.tab ?? {}
+  const viewport = result?.viewport ?? {}
+  const image = result?.image ?? {}
+  return JSON.stringify([
+    tab.id ?? '?',
+    tab.title ?? '',
+    tab.url ?? '',
+    viewport.width ?? '?',
+    viewport.height ?? '?',
+    image.width ?? '?',
+    image.height ?? '?',
+    Number.isFinite(image.cssPerImagePixel) ? Number(image.cssPerImagePixel).toFixed(3) : '',
+  ])
+}
+
 export class ViewDeltaTracker {
   #bySession = new Map()
   #anchorInterval
@@ -186,8 +243,67 @@ export class ViewDeltaTracker {
       hasAnchor: parsed.entries.length > 0,
       basisLabel: 'initial view',
       lastSeedMessageId: messageId,
+      lastHeaderKey: undefined,
+      headerViewsSinceFull: 0,
     })
     return true
+  }
+
+  /**
+   * Format both header lines and label lines for a full view, collapsing
+   * repeated static `tab`/`viewport`/`image` headers into a 1-line
+   * `view #N · scroll ...` status while refreshing full headers on static
+   * changes, special captures, refusals, or periodic anchors.
+   * @param {unknown} sessionId
+   * @param {Record<string, any>} result
+   * @param {{forceAnchor?: boolean}} [options]
+   * @returns {{headerLines: string[], labelLines: string[]}}
+   */
+  formatViewParts(sessionId, result, options = {}) {
+    if (sessionId === undefined || sessionId === null || sessionId === '') {
+      return {
+        headerLines: buildFullHeaderLines(result),
+        labelLines: this.formatLabels(undefined, result, options),
+      }
+    }
+    const key = String(sessionId)
+    const previous = this.#bySession.get(key)
+    const prevHeaderKey = previous?.lastHeaderKey
+    const prevHeaderViews = previous?.headerViewsSinceFull ?? 0
+    const { lines: labelLines, emittedAnchor } = this.#formatLabelsInternal(key, result, options)
+    const state = this.#bySession.get(key)
+    const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
+    const forceFullHeader = options.forceAnchor === true
+      || Boolean(result?.refused)
+      || Boolean(result?.capture?.coordGrid)
+      || typeof result?.capture?.scope === 'string'
+      || viewId === undefined
+    const specialCapture = Boolean(result?.capture?.coordGrid) || typeof result?.capture?.scope === 'string'
+    if (specialCapture) {
+      if (state !== undefined) {
+        state.lastHeaderKey = undefined
+        state.headerViewsSinceFull = 0
+      }
+      return { headerLines: buildFullHeaderLines(result), labelLines }
+    }
+    const headerKey = buildStaticHeaderKey(result)
+    const canCompactHeader = !forceFullHeader
+      && !emittedAnchor
+      && prevHeaderKey === headerKey
+      && prevHeaderViews > 0
+      && prevHeaderViews < this.#anchorInterval
+    if (!canCompactHeader) {
+      if (state !== undefined) {
+        state.lastHeaderKey = headerKey
+        state.headerViewsSinceFull = 1
+      }
+      return { headerLines: buildFullHeaderLines(result), labelLines }
+    }
+    if (state !== undefined) {
+      state.lastHeaderKey = headerKey
+      state.headerViewsSinceFull = prevHeaderViews + 1
+    }
+    return { headerLines: [buildCompactHeaderLine(result)], labelLines }
   }
 
   /**
@@ -210,7 +326,22 @@ export class ViewDeltaTracker {
       return formatViewLabels(labels, this.#maxCount)
     }
 
-    const key = String(sessionId)
+    return this.#formatLabelsInternal(String(sessionId), result, options).lines
+  }
+
+  /**
+   * @param {string} key
+   * @param {Record<string, any>} result
+   * @param {{forceAnchor?: boolean}} [options]
+   * @returns {{lines: string[], emittedAnchor: boolean}}
+   */
+  #formatLabelsInternal(key, result, options = {}) {
+    const labels = Array.isArray(result?.labels) ? result.labels : []
+    const unlabelledCapture = result?.capture?.unlabelled === true
+      || result?.capture?.scope === 'region'
+      || result?.capture?.scope === 'full_page'
+    if (unlabelledCapture) return { lines: [], emittedAnchor: false }
+
     const tab = result?.tab ?? {}
     const pageKey = `${tab.id ?? '?'}\u0000${tab.url ?? ''}`
     const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
@@ -226,8 +357,10 @@ export class ViewDeltaTracker {
         hasAnchor: false,
         basisLabel: viewTag ?? 'previous view',
         lastSeedMessageId: existing?.lastSeedMessageId,
+        lastHeaderKey: existing?.lastHeaderKey,
+        headerViewsSinceFull: existing?.headerViewsSinceFull ?? 0,
       })
-      return []
+      return { lines: [], emittedAnchor: false }
     }
 
     const selection = selectListedLabels(labels, this.#maxCount)
@@ -259,8 +392,10 @@ export class ViewDeltaTracker {
         hasAnchor: true,
         basisLabel: viewTag ?? 'previous view',
         lastSeedMessageId: existing?.lastSeedMessageId,
+        lastHeaderKey: existing?.lastHeaderKey,
+        headerViewsSinceFull: existing?.headerViewsSinceFull ?? 0,
       })
-      return formatViewLabels(labels, this.#maxCount)
+      return { lines: formatViewLabels(labels, this.#maxCount), emittedAnchor: true }
     }
 
     const added = []
@@ -292,8 +427,10 @@ export class ViewDeltaTracker {
         hasAnchor: true,
         basisLabel: viewTag ?? 'previous view',
         lastSeedMessageId: existing.lastSeedMessageId,
+        lastHeaderKey: existing.lastHeaderKey,
+        headerViewsSinceFull: existing.headerViewsSinceFull ?? 0,
       })
-      return formatViewLabels(labels, this.#maxCount)
+      return { lines: formatViewLabels(labels, this.#maxCount), emittedAnchor: true }
     }
 
     existing.viewsSinceAnchor += 1
@@ -313,7 +450,7 @@ export class ViewDeltaTracker {
 
     if (added.length === 0 && changed.length === 0 && restored.length === 0 && removed.length === 0 && shiftedOut.length === 0) {
       const omittedPart = selection.omitted > 0 ? `; ${selection.omitted} more not listed` : ''
-      return [`labels: all ${entries.length} listed unchanged${omittedPart} (same as ${basis})`]
+      return { lines: [`labels: all ${entries.length} listed unchanged${omittedPart} (same as ${basis})`], emittedAnchor: false }
     }
 
     const lines = [
@@ -326,7 +463,7 @@ export class ViewDeltaTracker {
     if (shiftedOut.length > 0 && added.length === 0) lines.push(`unlisted: [${formatIdRanges(shiftedOut)}]`)
     const omittedLine = formatOmittedLabelsLine(selection)
     if (omittedLine !== undefined) lines.push(omittedLine)
-    return lines
+    return { lines, emittedAnchor: false }
   }
 
   #setSessionState(key, state) {

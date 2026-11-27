@@ -2685,14 +2685,21 @@ test('D2 fail-safe: a mid-turn switch to Docs gets the rules on the first Docs c
   const third = await read.execute({}, { ...exec, callId: 'd2-read3' })
   assert.doesNotMatch(textOf(third), /<docs_mode>/u)
 
-  // A new user turn without the block re-arms delivery.
+  // A follow-up user turn in the same uncompacted session keeps <docs_mode>
+  // delivered without re-injecting the 5.7K block, while compaction/summary
+  // re-arms delivery so summarized history still has the rules.
   claimed({ agent, message: { id: 'u2', content: [{ type: 'text', text: 'another task' }] }, turn: 2 })
   const fourth = await read.execute({}, { ...exec, callId: 'd2-read4' })
-  assert.ok(textOf(fourth).startsWith(DOCS_MODE_GUIDANCE))
+  assert.doesNotMatch(textOf(fourth), /<docs_mode>/u)
+  fake.listeners.get('session/event')(session, { type: 'compaction/summary', data: {} })
+  const afterCompaction = await read.execute({}, { ...exec, callId: 'd2-read-compact' })
+  assert.ok(textOf(afterCompaction).startsWith(DOCS_MODE_GUIDANCE))
 
-  // A turn whose prompt already carried <docs_mode> never injects.
-  claimed({ agent, message: { id: 'u3', content: [{ type: 'text', text: `edit the doc\n\n${DOCS_MODE_GUIDANCE}` }] }, turn: 3 })
-  const fifth = await read.execute({}, { ...exec, callId: 'd2-read5' })
+  // A fresh session whose prompt already carried <docs_mode> never injects.
+  const sessionWithPromptDocs = { id: 'docs-prompt-session', surface: { nodes: [] } }
+  const agentWithPromptDocs = { session: sessionWithPromptDocs, steer: () => {} }
+  claimed({ agent: agentWithPromptDocs, message: { id: 'u3', content: [{ type: 'text', text: `edit the doc\n\n${DOCS_MODE_GUIDANCE}` }] }, turn: 1 })
+  const fifth = await read.execute({}, { ...exec, agent: agentWithPromptDocs, callId: 'd2-read5' })
   assert.doesNotMatch(textOf(fifth), /<docs_mode>/u)
 
   // Non-Docs tools never carry the block.
