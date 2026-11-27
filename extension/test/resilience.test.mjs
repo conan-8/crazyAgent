@@ -13,6 +13,7 @@ import {
   parsePressKeyArgs,
   parseWaitForArgs,
   resolveLabelSignature,
+  sameLabelRegistryUrl,
   scrollPage,
   staleScrollInfo,
   viewportCapturePlan,
@@ -740,4 +741,19 @@ test('waitForPaint popup branch and scrollPage resolve promptly when requestAnim
   assert.ok(Date.now() - scrollStart < 1_000, 'scrollPage must not hang when rAF is throttled')
   assert.equal(scrolled.moved.dy, 200)
   assert.equal(dom.html.scrollTop, 200)
+})
+
+test('sameLabelRegistryUrl tolerates Google Docs heading/bookmark hash updates while staying strict on tabs, docs, and SPA hashes', () => {
+  const base = 'https://docs.google.com/document/d/1NjhSTTQJpJ1ozQSIESbXQVkI61fH_QPl7iW83jYtXbY/edit?tab=t.0'
+  assert.equal(sameLabelRegistryUrl(base, `${base}#heading=h.zege9a6cp2ld`), true)
+  assert.equal(sameLabelRegistryUrl(`${base}#heading=h.zege9a6cp2ld`, base), true)
+  assert.equal(sameLabelRegistryUrl(`${base}#heading=h.one`, `${base}#bookmark=id.two`), true)
+
+  // Different Docs document tab or different document ID must fail closed.
+  assert.equal(sameLabelRegistryUrl(base, 'https://docs.google.com/document/d/1NjhSTTQJpJ1ozQSIESbXQVkI61fH_QPl7iW83jYtXbY/edit?tab=t.2'), false)
+  assert.equal(sameLabelRegistryUrl(base, 'https://docs.google.com/document/d/OTHER_DOC/edit?tab=t.0'), false)
+
+  // Ordinary hash-routed SPAs stay strictly exact.
+  assert.equal(sameLabelRegistryUrl('https://app.example.com/#/inbox', 'https://app.example.com/#/sent'), false)
+  assert.equal(sameLabelRegistryUrl('https://app.example.com/#/inbox', 'https://app.example.com/#/inbox'), true)
 })

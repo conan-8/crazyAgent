@@ -81,6 +81,28 @@ export function expandIdRanges(spec) {
 }
 
 /**
+ * Normalize a tab URL for view page-identity and static-header tracking.
+ * Google Docs updates `#heading=` / `#bookmark=` fragments as the caret moves
+ * within the same document tab without navigating or changing chrome; strip
+ * only the fragment for `https://docs.google.com/document/...` while keeping
+ * `?tab=` intact and leaving all other URLs (including hash-routed SPAs) exact.
+ * @param {unknown} rawUrl
+ * @returns {string}
+ */
+export function normalizeViewPageUrl(rawUrl) {
+  const text = String(rawUrl ?? '')
+  if (!text.includes('#')) return text
+  try {
+    const parsed = new URL(text)
+    if (parsed.protocol === 'https:' && parsed.hostname === 'docs.google.com' && /^\/document(?:\/|$)/u.test(parsed.pathname)) {
+      parsed.hash = ''
+      return parsed.href
+    }
+  } catch {}
+  return text
+}
+
+/**
  * Extract `(tabId, url)` page identity from a `tab <id> "<title>" <url>` line.
  * Ignores `title` so in-place document renames do not force a full reprint.
  * @param {string} line
@@ -93,7 +115,7 @@ export function parseTabHeaderPageKey(line) {
   const tabId = line.slice(4, firstSpace)
   const splitAt = line.lastIndexOf('" ')
   if (splitAt <= firstSpace) return undefined
-  const url = line.slice(splitAt + 2).trim()
+  const url = normalizeViewPageUrl(line.slice(splitAt + 2).trim())
   return `${tabId}\u0000${url}`
 }
 
@@ -174,7 +196,7 @@ function buildStaticHeaderKey(result) {
   return JSON.stringify([
     tab.id ?? '?',
     tab.title ?? '',
-    tab.url ?? '',
+    normalizeViewPageUrl(tab.url ?? ''),
     viewport.width ?? '?',
     viewport.height ?? '?',
     image.width ?? '?',
@@ -343,7 +365,7 @@ export class ViewDeltaTracker {
     if (unlabelledCapture) return { lines: [], emittedAnchor: false }
 
     const tab = result?.tab ?? {}
-    const pageKey = `${tab.id ?? '?'}\u0000${tab.url ?? ''}`
+    const pageKey = `${tab.id ?? '?'}\u0000${normalizeViewPageUrl(tab.url ?? '')}`
     const viewId = Number.isFinite(Number(result?.viewId)) ? Number(result.viewId) : undefined
     const viewTag = viewId !== undefined ? `view #${viewId}` : undefined
     const existing = this.#bySession.get(key)

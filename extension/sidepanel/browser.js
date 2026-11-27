@@ -1306,6 +1306,21 @@ async function labelAllFrames(tabId, limit) {
 }
 
 /**
+ * Compare two tab URLs for label-registry continuity. Exact URL match on all
+ * ordinary pages (so hash-routed SPAs invalidate labels on navigation), while
+ * allowing Google Docs intra-document `#heading=` / `#bookmark=` fragment
+ * changes on the same document and `?tab=` without dropping toolbar labels.
+ * @param {unknown} before
+ * @param {unknown} after
+ * @returns {boolean}
+ */
+export function sameLabelRegistryUrl(before, after) {
+  const left = String(before ?? '')
+  const right = String(after ?? '')
+  return left === right || docsSameDocumentUrl(left, right)
+}
+
+/**
  * Cumulative label registry for a tab. A different URL invalidates the whole
  * entry, so labels from the previous page can never resolve to new elements.
  * @param {number} tabId
@@ -1313,13 +1328,15 @@ async function labelAllFrames(tabId, limit) {
  */
 function labelRegistryFor(tabId, url) {
   let registry = tabLabelsByTab.get(tabId)
-  if (registry && registry.url !== url) {
+  if (registry && !sameLabelRegistryUrl(registry.url, url)) {
     tabLabelsByTab.delete(tabId)
     registry = undefined
   }
   if (!registry) {
     registry = { url, labels: new Map(), at: Date.now() }
     tabLabelsByTab.set(tabId, registry)
+  } else {
+    registry.url = url
   }
   return registry
 }
@@ -1346,7 +1363,7 @@ function pruneLabelRegistry(currentTabId) {
 function resolveLabelTarget(tab, label) {
   const registry = tabLabelsByTab.get(tab.id)
   if (!registry) return undefined
-  if (registry.url !== (tab.url ?? '')) {
+  if (!sameLabelRegistryUrl(registry.url, tab.url ?? '')) {
     return undefined
   }
   return registry.labels.get(label)
@@ -1362,7 +1379,7 @@ function resolveLabelTarget(tab, label) {
  */
 function missingLabelError(tab, label) {
   const registry = tabLabelsByTab.get(tab.id)
-  const urlChanged = registry !== undefined && registry.url !== (tab.url ?? '')
+  const urlChanged = registry !== undefined && !sameLabelRegistryUrl(registry.url, tab.url ?? '')
   if (urlChanged) tabLabelsByTab.delete(tab.id)
   const samePage = registry !== undefined && !urlChanged
   const assignment = inspectLabelAssignment(label, samePage ? registry : undefined)
@@ -2191,7 +2208,7 @@ export function formatLabelsHint(labels, options = {}) {
 async function isSamePage(tab, url) {
   if (typeof url !== 'string' || url.length === 0) return true
   const current = await chrome.tabs.get(tab.id).catch(() => undefined)
-  return current !== undefined && (current.url ?? '') === url
+  return current !== undefined && sameLabelRegistryUrl(current.url ?? '', url)
 }
 
 
@@ -10175,8 +10192,32 @@ async function docsFindQuery(context, stage, text, { holdPrevious = false } = {}
 }
 
 async function docsOpenFind(context, text, options = {}) {
+  const before = await docsProbe(context, 'open-find-check', 'find', {}).catch(() => undefined)
+  if (!before?.open) {
+    // When focus sits in a comment card, side sheet, or toolbar control, Ctrl+F
+    // can fail to open Docs' Find bar; focus the document editor first.
+    try {
+      await docsFocusDocument(context, 'open-find-focus')
+    } catch {}
+  }
   await docsKey(context, 'open-find', { key: 'f', code: 'KeyF', keyCode: 70 }, MODIFIER_BITS.ctrl)
-  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 5_000)
+  try {
+    await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 2_500)
+  } catch (error) {
+    if (error?.code !== 'DOCS_WAIT_TIMEOUT') throw error
+    const current = await docsProbe(context, 'open-find-retry-check', 'find', {}).catch(() => undefined)
+    if (current?.open) {
+      await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 2_500)
+    } else {
+      try {
+        await docsFocusDocument(context, 'open-find-refocus')
+      } catch {
+        throw error
+      }
+      await docsKey(context, 'open-find', { key: 'f', code: 'KeyF', keyCode: 70 }, MODIFIER_BITS.ctrl)
+      await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 2_500)
+    }
+  }
   return docsFindQuery(context, 'find-query', text, options)
 }
 

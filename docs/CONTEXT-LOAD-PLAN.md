@@ -65,6 +65,9 @@ Measured across 77 `.dsh-home` workspace sessions since 2026-11-18 (`5,988+` ste
     - Prevented `Auto` reasoning (`packages/dsh-browser-extension/lib/reasoning.js`, `lib/index.js`) from dropping mid-session user process pushbacks (`"what are you doing..."`, `"why didn't you..."` → `synthesize`/`medium`), explicit agent-tool redirects (`"use docs write tool now"`, `"use the tool"` → `inspect`/`low`), `wheres` checks, or turns immediately following a user-aborted turn (`applyInterruptedEffortFloor`, preserving `medium` on `inspect` redirects after an aborted `medium` turn and clamping `act` up to `low`) down to `minimal`.
     - Added 50 ms / 60 ms `setTimeout` fallbacks to the two remaining unguarded `requestAnimationFrame` waits in `waitForPaint` (popup branch) and `scrollPage` (`extension/sidepanel/browser.js`) so unfocused/occluded windows never stall `runInTab` for 4 s.
     - Hardened `docsPageProbe` `menuControl` (`hitVisible` + `nearest`/`center` `scrollIntoView` reveal + trailing shortcut/badge stripping) and `docsPageSetupFlow` (6 s wait budget + `Escape` menu dismissal on open timeout) so saved Drive docs on 770px viewports do not clip `File → Page setup` below the menu fold or behind bottom-left toasts.
+13. **`docsOpenFind` refocus & Google Docs `#hash` label/delta continuity (current HEAD)**:
+    - Updated `docsOpenFind` (`extension/sidepanel/browser.js`) to call `docsFocusDocument` before `Ctrl+F` when Find is closed (with one refocus retry inside a 5 s total budget if Find stays closed), fixing the 2× `[open-find]` 5 s timeouts right after posting a comment in `617d06cb`.
+    - Added Docs-only `#hash` continuity (`sameLabelRegistryUrl` in `extension/sidepanel/browser.js`, `normalizeViewPageUrl` in `packages/dsh-browser-extension/lib/view-delta.js`) so Google Docs `#heading=` / `#bookmark=` fragment updates on the same `?tab=` no longer trigger false `UNKNOWN_LABEL` ("belongs to a previous page URL") errors or unnecessary full 60-label anchor reprints (9× in `617d06cb`), while keeping `?tab=`, coordinate bases, and non-Docs SPA `#/route` hashes strict.
 
 ---
 
@@ -109,7 +112,7 @@ Measured across 77 `.dsh-home` workspace sessions since 2026-11-18 (`5,988+` ste
 ## 4. Verification Status
 
 ### Passed Locally
-- `npm test`: **1625/1625 PASS** (`0` failed).
+- `npm test`: **1628/1628 PASS** (`0` failed).
 - `node scripts/model-eval.mjs --self-test` (at `3878b3e`): **27/27 PASS**.
 - `node scripts/run-e2e-gates.mjs --only find --only expect --only table --only chat --only canvas --only advanced --only background --only cursor` (at `3878b3e`): **8/8 suites PASS (`74` cases, `0` failed)**.
   - *Known pre-existing issues outside scope:* `edge-drag-e2e.mjs:577` expects thrown `DRAG_STALE_TARGET` instead of structured `status=unknown`; `edge-dialog-e2e.mjs` hangs headless.

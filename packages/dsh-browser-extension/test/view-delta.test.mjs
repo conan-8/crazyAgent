@@ -8,6 +8,7 @@ import {
   parsePromptCurrentView,
   ViewDeltaTracker,
 } from '../lib/index.js'
+import { normalizeViewPageUrl } from '../lib/view-delta.js'
 
 const IMAGE_A = { data: 'AAAA', mimeType: 'image/jpeg', width: 1280, height: 720, bytes: 3 }
 const IMAGE_B = { data: 'BBBB', mimeType: 'image/jpeg', width: 1280, height: 720, bytes: 3 }
@@ -342,4 +343,51 @@ test('formatViewParts collapses static headers, omits false scroll flags, and re
     tab: { id: 7, title: 'Renamed Doc - Google Docs', url: 'https://docs.google.com/document/d/abc/edit' },
   }))
   assert.equal(pAfterRegion.headerLines.length, 3)
+})
+
+test('ViewDeltaTracker keeps compact headers and label deltas across Google Docs #heading/#bookmark hashes while resetting on ?tab= or SPA hashes', () => {
+  const base = 'https://docs.google.com/document/d/abc/edit?tab=t.0'
+  assert.equal(normalizeViewPageUrl(`${base}#heading=h.one`), base)
+  assert.equal(normalizeViewPageUrl('https://app.example.com/#/inbox'), 'https://app.example.com/#/inbox')
+
+  const tracker = new ViewDeltaTracker({ anchorInterval: 20 })
+  const labels = [
+    { id: 1, role: 'button', text: 'File' },
+    { id: 43, role: 'button', text: 'Insert link (Ctrl+K)' },
+  ]
+  const p1 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 1,
+    tab: { id: 7, title: 'Feature Test Document - Google Docs', url: `${base}#heading=h.zege9a6cp2ld` },
+  }))
+  assert.equal(p1.headerLines.length, 3)
+  assert.match(p1.labelLines.join('\n'), /labels \(click by number\): 2/)
+
+  // Caret leaves heading -> Docs drops #heading=... on same ?tab=t.0: stay compact + delta.
+  const p2 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 2,
+    tab: { id: 7, title: 'Feature Test Document - Google Docs', url: base },
+  }))
+  assert.deepEqual(p2.headerLines, ['view #2 · scroll document y=0/1200; at_top=true'])
+  assert.match(p2.labelLines[0], /labels: all 2 listed unchanged/)
+
+  // Switching Google Docs document tab (?tab=t.2) -> full header + full anchor.
+  const p3 = tracker.formatViewParts('s1', makeViewResult(labels, {
+    viewId: 3,
+    tab: { id: 7, title: 'Feature Test Document - Google Docs', url: 'https://docs.google.com/document/d/abc/edit?tab=t.2' },
+  }))
+  assert.equal(p3.headerLines.length, 3)
+  assert.match(p3.labelLines.join('\n'), /labels \(click by number\): 2/)
+
+  // Non-Docs SPA hash route change -> full header + full anchor.
+  const spa1 = tracker.formatViewParts('s2', makeViewResult(labels, {
+    viewId: 1,
+    tab: { id: 9, title: 'App', url: 'https://app.example.com/#/inbox' },
+  }))
+  assert.equal(spa1.headerLines.length, 3)
+  const spa2 = tracker.formatViewParts('s2', makeViewResult(labels, {
+    viewId: 2,
+    tab: { id: 9, title: 'App', url: 'https://app.example.com/#/sent' },
+  }))
+  assert.equal(spa2.headerLines.length, 3)
+  assert.match(spa2.labelLines.join('\n'), /labels \(click by number\): 2/)
 })

@@ -24,6 +24,7 @@ function fakeDocs(options = {}) {
     installed: new Set(options.installed ?? ['Arial', 'Syne']),
     allFonts: new Set(options.allFonts ?? options.installed ?? ['Arial', 'Syne']),
     matches: options.matches ?? 1,
+    documentFocused: options.documentFocused ?? true,
     findOpen: false,
     findValue: '',
     dialogOpen: false,
@@ -889,6 +890,7 @@ function fakeReplaceDocs(options = {}) {
   const state = {
     document: options.document ?? 'Benchmarks: yea\nThis paragraph must remain exactly unchanged.',
     open: false,
+    documentFocused: options.documentFocused ?? true,
     findOpen: false,
     findValue: '',
     replacementValue: '',
@@ -1617,6 +1619,7 @@ function fakeSelectDocs(options = {}) {
   const paragraphs = options.paragraphs ?? ['needle']
   const state = {
     document: options.document ?? paragraphs.join('\n'),
+    documentFocused: options.documentFocused ?? true,
     findOpen: false,
     findFocused: false,
     findValue: '',
@@ -1667,6 +1670,11 @@ function fakeSelectDocs(options = {}) {
     dispatchTrustedKey: async (_tabId, spec, mask) => {
       events.push(`key:${spec.key}:${mask}`)
       if (spec.key.toLowerCase() === 'f' && mask === 2) {
+        if (options.requireDocumentFocus && !state.documentFocused) return
+        if (options.firstFindIgnored && !state.firstFindIgnoredDone) {
+          state.firstFindIgnoredDone = true
+          return
+        }
         state.findOpen = true
         state.findFocused = !options.focusFails
         state.findValue = ''
@@ -1695,7 +1703,11 @@ function fakeSelectDocs(options = {}) {
         events.push(`setFind:${args.value}`)
         return { ok: true, readback: true, value: state.findValue }
       }
-      if (command === 'documentContent') return { ok: true, present: true, focused: true }
+      if (command === 'documentContent') return { ok: true, present: true, focused: state.documentFocused }
+      if (command === 'focusDocument') {
+        state.documentFocused = true
+        return { ok: true, focused: true }
+      }
       throw new Error(`unexpected probe ${command}`)
     },
     snapshot: async () => {
@@ -1775,6 +1787,19 @@ test('Docs select_text requires Find focus before filling the query', async () =
   assert.equal(fake.events.some(event => event.startsWith('setFind:')), false)
   assert.equal(fake.events.includes('key:Escape:0'), false)
   assert.equal(fake.snapshots(), 0)
+})
+
+test('Docs select_text refocuses Document content before Ctrl+F when focus sits in a comment card and retries once if Find stays closed', async () => {
+  const unfocused = fakeSelectDocs({ documentFocused: false, requireDocumentFocus: true })
+  const res1 = await runSelectDocs(unfocused)
+  assert.equal(res1.docs.status, 'selected')
+  assert.equal(unfocused.events.includes('probe:focusDocument'), true)
+  assert.ok(unfocused.events.indexOf('probe:focusDocument') < unfocused.events.indexOf('key:f:2'))
+
+  const delayed = fakeSelectDocs({ firstFindIgnored: true })
+  const res2 = await runSelectDocs(delayed)
+  assert.equal(res2.docs.status, 'selected')
+  assert.equal(delayed.events.filter(event => event === 'key:f:2').length, 2)
 })
 
 test('Docs select_text stops after focus, query, current, or total drift during navigation', async () => {
@@ -1962,6 +1987,7 @@ function fakeFormatManyDocs(options = {}) {
   const baselineHtml = formatManyHtml(initialBlocks)
   const state = {
     blocks: structuredClone(initialBlocks),
+    documentFocused: options.documentFocused ?? true,
     findOpen: false,
     findFocused: false,
     findValue: '',
