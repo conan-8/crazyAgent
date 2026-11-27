@@ -5150,17 +5150,37 @@ function invalidateCanvasImageBases(tabId) {
 }
 
 /**
- * Reject dependent action sequences on canvas editors before their first side effect.
+ * Reject dependent action sequences on canvas editors before their first side effect,
+ * except when `stopOnError !== false` and every non-`wait_for` action targets an
+ * explicit labelled control inside an open dialog/bubble or dialog subframe
+ * (excluding menu cascades, which use `browser_click_role`).
  * @param {string} url
- * @param {Array<{op?: unknown}>} actions
+ * @param {Array<{op?: unknown, args?: Record<string, any>}>} actions
+ * @param {(label: number) => Record<string, any> | undefined} [resolveTarget]
+ * @param {{stopOnError?: boolean}} [options]
  */
-export function canvasBatchError(url, actions) {
+export function canvasBatchError(url, actions, resolveTarget = undefined, options = {}) {
   const editor = canvasEditorForUrl(url)
   if (!editor || !Array.isArray(actions) || actions.length <= 1) return undefined
   if (actions.every(action => action?.op === 'wait_for')) return undefined
+  if (options.stopOnError !== false && typeof resolveTarget === 'function') {
+    const allDialogScoped = actions.every(action => {
+      const op = action?.op
+      if (op === 'wait_for') return true
+      if (op !== 'click' && op !== 'type' && op !== 'select_option') return false
+      const rawArgs = action?.args && typeof action.args === 'object' ? action.args : action
+      const label = Number(rawArgs?.label)
+      if (!Number.isSafeInteger(label) || label <= 0) return false
+      const target = resolveTarget(label)
+      if (!target) return false
+      if (target.role === 'menuitem' || target.role === 'menuitemcheckbox' || target.role === 'menuitemradio') return false
+      return target.dialog === true || target.popup === true || (Number(target.frameId) || 0) !== 0
+    })
+    if (allDialogScoped) return undefined
+  }
   return {
     code: 'CANVAS_BATCH_UNSUPPORTED',
-    message: `${editor} requires one browser action and a full fresh view at a time. Do not batch document, menu, selection, or formatting actions; continue with the next single action instead.`,
+    message: `${editor} requires one browser action and a full fresh view at a time (except labelled controls inside an open dialog/bubble). Do not batch document, menu, selection, or formatting actions; continue with the next single action instead.`,
   }
 }
 
@@ -13893,7 +13913,12 @@ async function batch(settings, args) {
   }
   assertBatchExpectSequence(preparedActions)
   const stopOnError = args.stop_on_error !== false
-  const canvasError = canvasBatchError(initialTab.url ?? '', rawActions)
+  const canvasError = canvasBatchError(
+    initialTab.url ?? '',
+    preparedActions,
+    label => resolveLabelTarget(initialTab, label),
+    { stopOnError },
+  )
   if (canvasError) throw new BrowserError(canvasError.code, canvasError.message)
   const requestedView = actionViewForTab(initialTab, parseViewArg(args, 'full'))
   /** @type {Array<Record<string, any>>} */

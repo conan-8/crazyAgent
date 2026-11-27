@@ -950,3 +950,51 @@ test('resolveCanvasActionView honors explicit compact ONLY on DOM-verified label
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 }, navigated: true }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'press_key' }), 'full')
 })
+
+test('canvasBatchError allows labelled controls inside an open dialog/bubble or subframe while rejecting canvas/menu/toolbar batches', () => {
+  const url = 'https://docs.google.com/document/d/abc/edit'
+  const targets = new Map([
+    [10, { role: 'button', popup: false, dialog: false, frameId: 0 }], // main toolbar
+    [20, { role: 'menuitem', popup: true, dialog: false, frameId: 0 }], // menu item
+    [81, { role: 'textbox', popup: true, dialog: false, frameId: 0 }], // link bubble input
+    [82, { role: 'button', popup: true, dialog: false, frameId: 0 }], // link bubble Apply
+    [91, { role: 'textbox', popup: true, dialog: true, frameId: 0 }], // modal dialog input
+    [92, { role: 'button', popup: false, dialog: false, frameId: 3 }], // cross-frame Share dialog button
+  ])
+  const resolve = id => targets.get(id)
+
+  // Open link bubble / modal dialog / Share iframe batch -> allowed!
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { label: 81, text: 'https://example.com' } },
+    { op: 'click', args: { label: 82 } },
+  ], resolve, { stopOnError: true }), undefined)
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { label: 91, text: 'v1.0' } },
+    { op: 'wait_for', args: { ms: 100 } },
+    { op: 'click', args: { label: 92 } },
+  ], resolve, { stopOnError: true }), undefined)
+
+  // Rejects stop_on_error:false even on dialog controls.
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { label: 81, text: 'https://example.com' } },
+    { op: 'click', args: { label: 82 } },
+  ], resolve, { stopOnError: false })?.code, 'CANVAS_BATCH_UNSUPPORTED')
+
+  // Rejects menu items, main toolbar buttons, unlabelled type, press_key, click_at.
+  assert.equal(canvasBatchError(url, [
+    { op: 'click', args: { label: 20 } },
+    { op: 'click', args: { label: 82 } },
+  ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
+  assert.equal(canvasBatchError(url, [
+    { op: 'click', args: { label: 10 } },
+    { op: 'click', args: { label: 82 } },
+  ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { text: 'raw canvas text' } },
+    { op: 'click', args: { label: 82 } },
+  ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
+  assert.equal(canvasBatchError(url, [
+    { op: 'type', args: { label: 81, text: 'x' } },
+    { op: 'press_key', args: { key: 'Enter' } },
+  ], resolve)?.code, 'CANVAS_BATCH_UNSUPPORTED')
+})

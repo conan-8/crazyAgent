@@ -4270,7 +4270,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_batch',
     rawName: 'browser_batch',
-    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors reject mutating batches.',
+    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors reject mutating batches outside labelled controls in an open dialog/bubble.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
