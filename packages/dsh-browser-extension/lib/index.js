@@ -1865,9 +1865,12 @@ function docsSelectTextContent(result) {
   return { content: [{ type: 'text', text: lines.join('\n') }] }
 }
 
+const DOCS_TABLE_VERIFIED_RESULT_STATUSES = new Set(['completed', 'applied', 'already_applied', 'verified'])
+
 function docsTableContent(result, options = {}) {
   const docs = isRecord(result?.docs) ? result.docs : {}
   const action = docs.tableAction ?? '?'
+  const fullyVerified = docs.status === 'completed' || docs.status === 'already_applied'
   const lines = [`docs.table.${action}: ${docs.status ?? 'unknown'} · verifiedBy=${docs.verifiedBy ?? '?'}`]
   if (Array.isArray(options.warnings)) {
     for (const warning of options.warnings) lines.push(`note: ${warning}`)
@@ -1876,7 +1879,12 @@ function docsTableContent(result, options = {}) {
   if (['insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table'].includes(action)) lines.push(`operations: ${docs.completedCount ?? 0}/${docs.operationCount ?? 0} verified`)
   if (action === 'create') lines.push(`cells: ${docs.verifiedCount ?? 0}/${docs.cellCount ?? 0} verified · table ${docs.tableIndex ?? '?'}`)
   if (action === 'format') lines.push(`format edits: ${docs.verifiedCount ?? 0}/${docs.editCount ?? 0} verified · ${docs.attemptedCount ?? 0} attempted`)
-  if (Array.isArray(docs.results)) lines.push(`docs.results=${JSON.stringify(docs.results)}`)
+  if (Array.isArray(docs.results) && !fullyVerified) {
+    const remaining = docs.results.filter(item => !DOCS_TABLE_VERIFIED_RESULT_STATUSES.has(item?.status))
+    const omitted = docs.results.length - remaining.length
+    if (omitted > 0) lines.push(`verified edits omitted: ${omitted} of ${docs.results.length}`)
+    if (remaining.length > 0) lines.push(`docs.results=${JSON.stringify(remaining)}`)
+  }
   if (isRecord(docs.failure)) {
     lines.push(`docs.failure=${JSON.stringify(docs.failure)}`)
     lines.push('Do not retry the whole table operation: inspect the readback and continue only failed or unattempted work after resolving the error.')
@@ -1884,7 +1892,12 @@ function docsTableContent(result, options = {}) {
   if (docs.clipboardRestored === false) lines.push(`clipboard restoration failed: ${docs.clipboardRestoreError ?? 'unknown error'}`)
   const tables = Array.isArray(result?.tables) ? result.tables : []
   if (docs.truncated === true) lines.push(`readback truncated: showing ${docs.count ?? tables.length}/${docs.totalCount ?? docs.count ?? '?'} table(s), with bounded rows, columns, and cell text`)
+  const omitUnchangedGrid = action === 'format' && fullyVerified
   for (const table of tables) {
+    if (omitUnchangedGrid) {
+      lines.push(`TABLE ${table.index}: ${table.rows} rows × ${table.columns} columns (text/structure unchanged; use action:"read" to inspect cells)`)
+      continue
+    }
     lines.push(`TABLE ${table.index}: ${table.rows} rows × ${table.columns} columns${table.truncated ? ' · TRUNCATED' : ''}`)
     for (const [rowIndex, row] of (Array.isArray(table.cells) ? table.cells : []).entries()) {
       const values = row.map(cell => `${JSON.stringify(cell.value ?? '')}${cell.rowspan > 1 || cell.colspan > 1 ? ` [merged ${cell.rowspan}×${cell.colspan}]` : ''}${cell.background && cell.background !== 'none' ? ` [background ${cell.background}]` : ''}`)
@@ -1895,7 +1908,7 @@ function docsTableContent(result, options = {}) {
   if (typeof options.batchHint === 'string' && options.batchHint.length > 0) {
     lines.push(`hint: ${options.batchHint}`)
   }
-  if (resultView(result) === 'none' && docs.status === 'completed' && docs.verifiedBy === 'export') {
+  if (resultView(result) === 'none' && fullyVerified && (docs.verifiedBy === 'export' || docs.verifiedBy === 'baseline-export')) {
     lines.push('view: skipped — table structure and content verified by document export.')
     return { content: [{ type: 'text', text: lines.join('\n') }] }
   }
@@ -3940,7 +3953,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
-    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in one call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
+    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in ONE call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. For any styled or merged new table, pass values + merges + styles together in action:"create" (e.g. {"action":"create","rows":2,"columns":2,"values":[["Banner",""],["A","B"]],"merges":[{"row":1,"column":1,"colspan":2}],"styles":[{"row":1,"bold":true,"cell_background":"#1f3d33","color":"#ffffff"}]}) instead of creating plain and following up with merge/format calls. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

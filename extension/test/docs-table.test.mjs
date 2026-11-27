@@ -1622,3 +1622,65 @@ test('Docs table format supports mixed text attributes and cell_background in on
   assert.ok(badTable.rows[0].every(c => c.paragraphs[0].runs.every(r => r.bold === false)), 'no text mutation ran before overlap rejection')
   assert.deepEqual(badTable.rows.map(r => r.map(c => c.background)), [['none', 'none'], ['none', 'none']])
 })
+
+test('Docs table cell_background verifies Tab landing cell and recovers via Find when Tabs drop', async () => {
+  const fake = fakeDocs([
+    table([
+      ['Row1Col1', 'Row1Col2', 'Row1Col3'],
+      ['Row2Col1', 'Row2Col2', 'Row2Col3'],
+      ['Row3Col1', 'Row3Col2', 'Row3Col3'],
+    ]),
+  ], { backgroundPresetOnly: true })
+  let tabsSeen = 0
+  let droppedTabs = 0
+  const origKey = fake.io.dispatchTrustedKey
+  fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    if (spec.key === 'Tab') {
+      tabsSeen += 1
+      // Drop the 2nd and 3rd Tab (simulating closing side-panel stealing focus mid-loop)
+      // so Tab lands on Row1Col2 instead of Row2Col1.
+      if (tabsSeen === 2 || tabsSeen === 3) {
+        droppedTabs += 1
+        return
+      }
+    }
+    return origKey(tabId, spec, mask)
+  }
+  const res = await docsTable({}, { action: 'format', edits: [{ column: 1, cell_background: '#D9D9D9' }] }, fake.io)
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(droppedTabs, 2)
+  assert.equal(res.docs.verifiedCount, 3)
+  assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(r => r.map(c => c.background)), [
+    ['#d9d9d9', 'none', 'none'],
+    ['#d9d9d9', 'none', 'none'],
+    ['#d9d9d9', 'none', 'none'],
+  ])
+})
+
+test('Docs table create skips Insert > Table menu for >11-row tables and falls back to HTML paste on pre-mutation menu timeout', async () => {
+  // 1) >11 rows bypasses Insert > Table menu completely (0 Insert clicks).
+  const big = fakeDocs([para('Intro')])
+  let bigInsertClicks = 0
+  const origBigClick = big.io.trustedClick
+  big.io.trustedClick = async (tabId, x, y) => {
+    if (x === 80) bigInsertClicks += 1
+    return origBigClick(tabId, x, y)
+  }
+  const values14 = Array.from({ length: 14 }, (_, r) => [`r${r + 1}c1`, `r${r + 1}c2`])
+  const bigRes = await docsTable({}, { action: 'create', rows: 14, columns: 2, values: values14 }, big.io)
+  assert.equal(bigRes.docs.status, 'completed', JSON.stringify(bigRes.docs))
+  assert.equal(bigRes.docs.verifiedCount, 28)
+  assert.equal(bigInsertClicks, 0, 'tables larger than 11x11 skip Insert > Table menu')
+
+  // 2) Small plain table whose Insert > Table submenu times out pre-mutation falls back cleanly to HTML paste.
+  const menuStuck = fakeDocs([para('Intro')])
+  const origRun = menuStuck.io.runInTab
+  menuStuck.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'tableMenu') return { ok: true, present: false }
+    return origRun(tabId, func, [command, args])
+  }
+  const smallRes = await docsTable({}, { action: 'create', rows: 2, columns: 2, values: [['A', 'B'], ['C', 'D']] }, menuStuck.io)
+  assert.equal(smallRes.docs.status, 'completed', JSON.stringify(smallRes.docs))
+  assert.equal(smallRes.docs.verifiedCount, 4)
+  assert.deepEqual(selectDocsTable(menuStuck.state.blocks).rows.map(r => r.map(c => c.text)), [['A', 'B'], ['C', 'D']])
+})

@@ -6958,6 +6958,118 @@ test('browser_docs_table validates create merges/styles, builds styled HTML for 
   await assert.rejects(() => tool.execute({ action: 'format', column: 1, edits: [{ row: 1, bold: true }] }, exec), /format places "row"\/"column" inside edits\[\] objects/)
 })
 
+test('docsTableContent compacts completed results and unchanged format grids while preserving partial failure details', async t => {
+  let mode = 'completed_format'
+  const { server, url } = await startFakeBridge({
+    respond: (op, args) => {
+      if (op !== 'docs' || args.action !== 'table') return undefined
+      const sampleTable = [{
+        index: 1,
+        rows: 2,
+        columns: 2,
+        cells: [
+          [{ value: 'H1', rowspan: 1, colspan: 1, background: '#1f3d33' }, { value: 'H2', rowspan: 1, colspan: 1, background: '#1f3d33' }],
+          [{ value: 'D1', rowspan: 1, colspan: 1 }, { value: 'D2', rowspan: 1, colspan: 1 }],
+        ],
+      }]
+      if (mode === 'completed_format') {
+        return {
+          op: 'docs',
+          view: 'none',
+          docs: {
+            action: 'table',
+            tableAction: 'format',
+            status: 'completed',
+            verifiedBy: 'export',
+            editCount: 2,
+            attemptedCount: 2,
+            verifiedCount: 2,
+            results: [
+              { index: 0, row: 1, column: 1, status: 'applied', verifiedBy: 'export' },
+              { index: 1, row: 1, column: 2, status: 'applied', verifiedBy: 'export' },
+            ],
+          },
+          tables: sampleTable,
+        }
+      }
+      if (mode === 'partial_format') {
+        return {
+          op: 'docs',
+          view: 'none',
+          docs: {
+            action: 'table',
+            tableAction: 'format',
+            status: 'partial',
+            verifiedBy: 'export',
+            editCount: 3,
+            attemptedCount: 3,
+            verifiedCount: 2,
+            results: [
+              { index: 0, row: 1, column: 1, status: 'applied', verifiedBy: 'export' },
+              { index: 1, row: 1, column: 2, status: 'completed', verifiedBy: 'export' },
+              { index: 2, row: 2, column: 1, status: 'failed', error: { code: 'DOCS_TABLE_VERIFY_FAILED', message: 'mismatch' } },
+            ],
+            failure: { index: 2, row: 2, column: 1, code: 'DOCS_TABLE_VERIFY_FAILED', message: 'mismatch', mutationPossible: true },
+          },
+          tables: sampleTable,
+        }
+      }
+      return {
+        op: 'docs',
+        view: 'none',
+        docs: {
+          action: 'table',
+          tableAction: 'write',
+          status: 'completed',
+          verifiedBy: 'export',
+          editCount: 1,
+          appliedCount: 1,
+          alreadyAppliedCount: 0,
+          verifiedCount: 1,
+          results: [{ index: 0, row: 2, column: 1, status: 'applied', verifiedBy: 'export' }],
+        },
+        tables: sampleTable,
+      }
+    },
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_docs_table')
+  const exec = { callId: 'c-table-compact', signal: new AbortController().signal }
+
+  // 1) Completed format: no docs.results= dump and no repeated full cell grid.
+  mode = 'completed_format'
+  const fmtDone = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#1f3d33' }] }, exec)
+  const fmtText = fmtDone.content[0].text
+  assert.doesNotMatch(fmtText, /docs\.results=/)
+  assert.match(fmtText, /TABLE 1: 2 rows × 2 columns \(text\/structure unchanged; use action:"read" to inspect cells\)/)
+  assert.doesNotMatch(fmtText, /r1: "H1"/)
+
+  // 2) Partial format: verified entries omitted, failed entries kept as valid JSON, full grid preserved.
+  mode = 'partial_format'
+  const fmtPartial = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#1f3d33' }] }, exec)
+  const partialText = fmtPartial.content[0].text
+  assert.match(partialText, /verified edits omitted: 2 of 3/)
+  const resultsMatch = partialText.match(/^docs\.results=(.+)$/m)
+  assert.ok(resultsMatch, 'partial format must include failed docs.results')
+  const parsedRemaining = JSON.parse(resultsMatch[1])
+  assert.equal(parsedRemaining.length, 1)
+  assert.equal(parsedRemaining[0].status, 'failed')
+  assert.match(partialText, /r1: "H1" \[background #1f3d33\]/)
+
+  // 3) Completed write: omits docs.results= but keeps updated TABLE grid.
+  mode = 'completed_write'
+  const writeDone = await tool.execute({ action: 'write', table: 1, edits: [{ row: 2, column: 1, value: 'D1' }] }, exec)
+  const writeText = writeDone.content[0].text
+  assert.doesNotMatch(writeText, /docs\.results=/)
+  assert.match(writeText, /r2: "D1" \| "D2"/)
+})
+
 test('BridgeClient propagates deadlineAt and sends browser.cancel on timeout and abort', async t => {
   const frames = []
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })

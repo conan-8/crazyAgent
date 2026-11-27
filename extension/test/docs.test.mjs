@@ -2553,10 +2553,13 @@ test('docsSelectionMatches tolerates internal soft line-wraps and fails closed o
     true,
   )
   assert.equal(docsSelectionMatches('Read\nnext', 'Read next'), true)
+  assert.equal(docsSelectionMatches('DAY 1\u00a0 ·\u00a0 SOUTHERN \nHIGASHIYAMA & GION', 'DAY 1  ·  SOUTHERN HIGASHIYAMA & GION'), true)
+  assert.equal(docsSelectionMatches('DAY 1\u00a0 ·\u00a0 GION', 'DAY 1  ·  GION'), true)
 
   assert.equal(docsSelectionMatches('\nRead next', 'Read next'), false)
   assert.equal(docsSelectionMatches('Read next\n', 'Read next'), false)
   assert.equal(docsSelectionMatches('Read\n\nnext', 'Read next'), false)
+  assert.equal(docsSelectionMatches('DAY 1\u00a0 ·\u00a0 SOUTHERN \n\nHIGASHIYAMA & GION', 'DAY 1  ·  SOUTHERN HIGASHIYAMA & GION'), false)
   assert.equal(docsSelectionMatches('Read\nnext', 'Read\nnext'), true)
   assert.equal(docsSelectionMatches('Read \nnow', 'Read next'), false)
   assert.equal(docsSelectionMatches(null, 'Read next'), false)

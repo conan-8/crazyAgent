@@ -10129,7 +10129,7 @@ async function docsFindQuery(context, stage, text, { holdPrevious = false } = {}
 
 async function docsOpenFind(context, text, options = {}) {
   await docsKey(context, 'open-find', { key: 'f', code: 'KeyF', keyCode: 70 }, MODIFIER_BITS.ctrl)
-  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true)
+  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 5_000)
   return docsFindQuery(context, 'find-query', text, options)
 }
 
@@ -10332,14 +10332,18 @@ async function docsNavigateFind(context, text, found, target) {
 export function docsSelectionMatches(observed, expected) {
   if (typeof observed !== 'string' || typeof expected !== 'string') return false
   if (observed === expected) return true
-  if (/[\r\n]/u.test(expected)) return false
-  if (!/[\r\n]/u.test(observed)) return false
+  const normObserved = observed.replace(/\u00a0/gu, ' ')
+  const normExpected = expected.replace(/\u00a0/gu, ' ')
+  if (normObserved === normExpected) return true
+  if (/[\r\n]/u.test(normExpected)) return false
+  if (!/[\r\n]/u.test(normObserved)) return false
   // Google Docs mirrors visual soft line-wraps inside narrow cells as
-  // internal line breaks ("Read \nnext", "self-\nseeds"). Only normalize
-  // internal single breaks; reject leading, trailing, or empty-line breaks.
-  if (/^[\r\n]|[\r\n]$|\r?\n\r?\n/u.test(observed)) return false
-  if (observed.replace(/\r?\n/gu, '') === expected) return true
-  if (observed.replace(/[ \t]*\r?\n[ \t]*/gu, ' ') === expected) return true
+  // internal line breaks ("Read \nnext", "self-\nseeds") and consecutive spaces
+  // as NBSP + space ("\u00a0 "). Only normalize internal single breaks; reject
+  // leading, trailing, or empty-line breaks.
+  if (/^[\r\n]|[\r\n]$|\r?\n\r?\n/u.test(normObserved)) return false
+  if (normObserved.replace(/\r?\n/gu, '') === normExpected) return true
+  if (normObserved.replace(/[ \t]*\r?\n[ \t]*/gu, ' ') === normExpected) return true
   return false
 }
 
@@ -12498,7 +12502,11 @@ async function docsTableCreateFlow(context, args) {
   context.attemptedCount = 0
   const spec = resolveDocsTableCreateSpec(args)
   const hasCustomLayout = Boolean(args.merges?.length || args.styles?.length)
-  if (args.osStage === true && hasCustomLayout) {
+  // Google Docs' initial Insert > Table dimension picker is bounded (~11x11).
+  // Larger tables always fall back to HTML paste anyway, so skip the menu/grid
+  // round-trip completely when rows or columns exceed 11.
+  const prefersHtmlPaste = hasCustomLayout || args.rows > 11 || args.columns > 11
+  if (args.osStage === true && prefersHtmlPaste) {
     const content = docsTableCreateHtml(args)
     return {
       op: 'docs',
@@ -12514,13 +12522,15 @@ async function docsTableCreateFlow(context, args) {
   let directPaste = false
   let prefix
   let restoreError
+  const isPreMutationGridOpenFailure = error => context.attemptedCount === 0
+    && (error?.code === 'DOCS_WAIT_TIMEOUT' || error?.code === 'DOCS_CONTROL_NOT_FOUND')
   if (args.osStaged === true) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
       const staged = await docsTableCreateOsStaged(context, baseline)
       prefix = staged.prefix
     })
-  } else if (hasCustomLayout) {
+  } else if (prefersHtmlPaste) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
       const direct = await docsTableCreateInPagePaste(context, args, baseline)
@@ -12533,9 +12543,16 @@ async function docsTableCreateFlow(context, args) {
       }
     })
   } else if (args.osStage === true) {
-    const grid = await docsTableCreateGridOpen(context, args)
-    native = grid.within
-    await docsTableCreateGridDismiss(context)
+    let grid
+    try {
+      grid = await docsTableCreateGridOpen(context, args)
+      native = grid.within
+      await docsTableCreateGridDismiss(context)
+    } catch (error) {
+      if (!isPreMutationGridOpenFailure(error)) throw error
+      try { await docsTableCreateGridDismiss(context) } catch {}
+      native = false
+    }
     if (!native) {
       const content = docsTableCreateHtml(args)
       return {
@@ -12557,12 +12574,18 @@ async function docsTableCreateFlow(context, args) {
       invalidateDocsExportCache(context.initialUrl)
       await docsFocusDocument(context)
       prefix = (await docsWriteStart(context, baseline)).prefix
-      const grid = await docsTableCreateGridOpen(context, args)
-      native = grid.within
+      let grid
+      try {
+        grid = await docsTableCreateGridOpen(context, args)
+        native = grid.within
+      } catch (error) {
+        if (!isPreMutationGridOpenFailure(error)) throw error
+        native = false
+      }
       if (native) {
         await docsTableCreateNative(context, args, grid)
       } else {
-        await docsTableCreateGridDismiss(context)
+        try { await docsTableCreateGridDismiss(context) } catch {}
         const direct = await docsTableCreateInPagePaste(context, args, baseline, prefix)
         if (direct.handled) {
           directPaste = true
@@ -12631,7 +12654,7 @@ async function docsTableSelectAnchor(context, candidates) {
     await docsKey(context, 'table-anchor-home', KEY_SPECS.Home, MODIFIER_BITS.ctrl)
   }
   await docsKey(context, 'open-find', { key: 'f', code: 'KeyF', keyCode: 70 }, MODIFIER_BITS.ctrl)
-  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true)
+  await docsWait(context, 'open-find', 'find', {}, state => state.open && state.enabled && state.focused === true, 5_000)
   for (const [index, candidate] of unique.entries()) {
     let found = await docsFindQuery(context, 'find-query', candidate.text, { holdPrevious: index > 0 })
     if (found.match?.total !== candidate.matchCount && index === unique.length - 1) {
@@ -12903,23 +12926,48 @@ async function docsWaitPaletteStable(context, stage, attribute, value, timeoutMs
   throw docsFailure(stage, 'DOCS_WAIT_TIMEOUT', `The cell-background palette did not settle on a stable exact ${value} preset or custom-color control`)
 }
 
-async function docsPositionCellBackgroundTarget(context, table, edit, cellCount, caretCellIndex) {
+async function docsPositionCellBackgroundTarget(context, baseline, table, edit, cellCount, caretCellIndex) {
   if (edit.plan) {
     await docsTableSelectPlan(context, edit.plan)
     await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
   } else {
     let steps = 0
+    let collapsed = false
     if (caretCellIndex === undefined) {
       const chosen = await docsTableSelectAnchor(context, edit.anchors ?? [edit.anchor])
       await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
       steps = edit.cellIndex - chosen.candidate.index
       if (steps !== 0) await docsStepTableCells(context, steps, 'table-cell-background')
+      else collapsed = true
     } else {
       steps = edit.cellIndex - caretCellIndex
       await docsFocusDocument(context, 'table-cell-background-focus')
       if (steps !== 0) await docsStepTableCells(context, steps, 'table-cell-background')
     }
-    if (cellCount > 1 && steps !== 0 && table.rows[edit.row - 1]?.[edit.column - 1]?.text) {
+    const targetCell = table.rows[edit.row - 1]?.[edit.column - 1]
+    const targetText = targetCell?.text ?? ''
+    const canVerifyTabSelection = steps !== 0
+      && targetText.length > 0
+      && targetCell?.paragraphs?.length === 1
+      && !targetText.includes('\n')
+    if (canVerifyTabSelection) {
+      // Pressing Tab into a non-empty cell selects its text in Google Docs.
+      // Verify the landing cell before shading so dropped Tabs after side-sheet
+      // focus changes never paint the wrong cell; fall back to Find on mismatch.
+      let selectedByTab = true
+      try {
+        await docsWaitDocumentSelection(context, 'table-cell-background-tab-select', targetText, 800)
+      } catch (error) {
+        if (error?.code !== 'DOCS_SELECTION_NOT_RESTORED') throw error
+        selectedByTab = false
+      }
+      if (!selectedByTab) {
+        await docsTableSelectPlan(context, docsTableCellPlan(baseline, table, edit.row, edit.column))
+        await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
+        collapsed = true
+      }
+    }
+    if (cellCount > 1 && steps !== 0 && targetText && !collapsed) {
       await docsKey(context, 'table-cell-background-collapse', KEY_SPECS.ArrowRight)
     }
   }
@@ -12957,6 +13005,7 @@ async function docsApplyCellBackgroundFromPanel(context, panelState, edit) {
   if (menu.presetPoint) {
     context.menuMutationPossible = true
     await docsClick(context, 'table-cell-background-preset', menu.presetPoint)
+    await docsWait(context, 'table-cell-background-close-menu', 'colorMenu', { attribute: 'color' }, current => !current.open)
     return
   }
   if (!menu.customPoint) {
@@ -13049,7 +13098,7 @@ async function docsTableCellBackgroundFlow(context, args, options = {}) {
         context.attemptedCount = attemptedCount
         context.menuMutationPossible = false
         try {
-          await docsPositionCellBackgroundTarget(context, table, edit, group.length, caretCellIndex)
+          await docsPositionCellBackgroundTarget(context, baseline, table, edit, group.length, caretCellIndex)
           const panelState = await docsEnsureCellBackgroundPanelOpen(context)
           invalidateDocsExportCache(context.initialUrl)
           await docsApplyCellBackgroundFromPanel(context, panelState, edit)
