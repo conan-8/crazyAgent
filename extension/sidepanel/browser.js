@@ -1235,6 +1235,7 @@ function roleClickDriver() {
     runInFrame,
     withDebugger,
     trustedClick: roleTrustedClick,
+    trustedHover: docsTrustedHover,
     snapshot: settings => snapshot('normal', settings),
     assertCapturable,
     invalidateTab: invalidateRoleClickTab,

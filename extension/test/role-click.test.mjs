@@ -69,6 +69,7 @@ function fakeRoleClick(options = {}) {
       disabled: node.disabled,
       covered: node.covered,
       editor: node.editor,
+      ...(node.submenuTrigger ? { submenuTrigger: true } : {}),
       state: { ...node.state },
     }))
   const fake = {
@@ -818,6 +819,7 @@ test('roleClickProbe separates sibling flex/non-inline menuitem spans without sp
       isContentEditable: false,
       parentElement: parent,
       childNodes,
+      get children() { return this.childNodes.filter(c => c.nodeType === 1) },
       getAttribute: name => (name === 'role' && role ? role : null),
       hasAttribute: () => false,
       getBoundingClientRect: () => ({ ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height }),
@@ -1035,4 +1037,170 @@ test('roleClickProbe pierces Shadow DOM slots and deduplicates Web Component hos
   assert.equal(retargeted.ok, true)
   assert.equal(retargeted.matches.length, 1)
   assert.equal(retargeted.matches[0].covered, false, 'elementsFromPoint resolves retargeted slotted text hit inside shadow button')
+})
+
+test('roleClickProbe matches menuitems ignoring shortcut/badge/arrow chrome and marks non-menubar submenu triggers', t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    Node: globalThis.Node,
+    getComputedStyle: globalThis.getComputedStyle,
+    __crazyagentRoleClickIdentities: globalThis.__crazyagentRoleClickIdentities,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 }
+  globalThis.location = { href: 'https://docs.google.com/document/d/abc/edit' }
+  const win = { innerWidth: 1200, innerHeight: 800 }
+  win.top = win
+  globalThis.window = win
+  globalThis.getComputedStyle = () => ({ display: 'inline-block', visibility: 'visible', contentVisibility: 'visible', opacity: '1' })
+  const textNode = text => ({ nodeType: 3, textContent: text })
+  const makeEl = ({ tag = 'div', role = '', attrs = {}, cls = '', childNodes = [], parent = null, rect = { left: 20, top: 20, width: 180, height: 28 } }) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: cls,
+      isConnected: true,
+      hidden: false,
+      inert: false,
+      disabled: false,
+      isContentEditable: false,
+      parentElement: parent,
+      childNodes,
+      get children() { return this.childNodes.filter(c => c.nodeType === 1) },
+      getAttribute: name => (name === 'role' && role ? role : (attrs[name] ?? null)),
+      hasAttribute: name => name in attrs,
+      getBoundingClientRect: () => ({ ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height }),
+      getRootNode: () => globalThis.document,
+      matches: sel => sel.split(',').some(raw => {
+        const part = raw.trim()
+        if (part === tag) return true
+        if (part.startsWith('.') && cls.split(/\s+/u).includes(part.slice(1))) return true
+        return false
+      }),
+    }
+    for (const child of childNodes) {
+      if (child.nodeType === 1) child.parentElement = el
+    }
+    return el
+  }
+
+  // Top-level menubar item has aria-haspopup="true" but must NOT be marked submenuTrigger (menubar opens on click).
+  const menubar = makeEl({ role: 'menubar', rect: { left: 0, top: 0, width: 800, height: 32 } })
+  const insertBarItem = makeEl({
+    role: 'menuitem',
+    attrs: { 'aria-haspopup': 'true' },
+    childNodes: [textNode('Insert')],
+    parent: menubar,
+    rect: { left: 40, top: 4, width: 60, height: 24 },
+  })
+  menubar.childNodes = [insertBarItem]
+
+  // Open .goog-menu items: shortcut span (.goog-menuitem-accel), badge (.docs-menuitem-badge), and submenu (.goog-submenu).
+  const linkLabel = makeEl({ tag: 'span', cls: 'goog-menuitem-label', childNodes: [textNode('Link')] })
+  const linkAccel = makeEl({ tag: 'span', cls: 'goog-menuitem-accel', childNodes: [textNode('Ctrl+K')] })
+  const linkItem = makeEl({ role: 'menuitem', childNodes: [linkLabel, linkAccel], rect: { left: 40, top: 60, width: 180, height: 28 } })
+
+  const peLabel = makeEl({ tag: 'span', cls: 'goog-menuitem-label', childNodes: [textNode('Page elements')] })
+  const peBadge = makeEl({ tag: 'span', cls: 'docs-menuitem-badge', childNodes: [textNode('Updated')] })
+  const peArrow = makeEl({ tag: 'span', cls: 'goog-submenu-arrow', childNodes: [textNode('►')] })
+  const peSubmenu = makeEl({
+    role: 'menuitem',
+    cls: 'goog-submenu',
+    attrs: { 'aria-haspopup': 'true' },
+    childNodes: [peLabel, peBadge, peArrow],
+    rect: { left: 40, top: 100, width: 200, height: 28 },
+  })
+
+  const all = [menubar, insertBarItem, linkItem, linkLabel, linkAccel, peSubmenu, peLabel, peBadge, peArrow]
+  globalThis.document = {
+    designMode: 'off',
+    querySelectorAll: () => all,
+    elementFromPoint: (x, y) => [insertBarItem, linkItem, peSubmenu].find(el => {
+      const r = el.getBoundingClientRect()
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    }) ?? null,
+  }
+
+  const barRes = roleClickProbe({ role: 'menuitem', name: 'Insert' })
+  assert.equal(barRes.matches.length, 1)
+  assert.equal(barRes.matches[0].submenuTrigger, undefined)
+
+  const linkRes = roleClickProbe({ role: 'menuitem', name: 'Link' })
+  assert.equal(linkRes.matches.length, 1)
+  assert.equal(linkRes.matches[0].name, 'Link')
+  assert.equal(linkRes.matches[0].submenuTrigger, undefined)
+
+  const peRes = roleClickProbe({ role: 'menuitem', name: 'Page elements' })
+  assert.equal(peRes.matches.length, 1)
+  assert.equal(peRes.matches[0].name, 'Page elements')
+  assert.equal(peRes.matches[0].submenuTrigger, true)
+})
+
+test('clickRole opens hover-triggered submenus via trustedHover without clicking the parent, and falls back to click when hover does nothing', async () => {
+  const hovers = []
+  // 1) Hover-only submenu: clicking 'image-sub' would throw/dismiss, while hovering opens 'by-url' after 100ms.
+  const insertBar = control('insert', 'menuitem', 'Insert', {
+    x: 30,
+    onClick(fake, node) {
+      node.state.expanded = 'true'
+      fake.state.surfaces += 1
+      fake.state.nodes[0].push(control('image-sub', 'menuitem', 'Image', {
+        x: 50,
+        y: 70,
+        submenuTrigger: true,
+        onClick() {
+          throw new Error('hover-only submenu item should not be clicked when hover opens it')
+        },
+      }))
+    },
+  })
+  const fakeHover = fakeRoleClick({ nodes: { 0: [insertBar] } })
+  fakeHover.io.trustedHover = async (_tabId, x, y) => {
+    hovers.push(`${x}:${y}`)
+    if (x === 50 && y === 70) {
+      fakeHover.schedule(0, control('by-url', 'menuitem', 'By URL', {
+        x: 220,
+        y: 90,
+      }), 100, true)
+    }
+  }
+  const hoverRes = await run(fakeHover, [
+    { role: 'menuitem', name: 'Insert' },
+    { role: 'menuitem', name: 'Image' },
+    { role: 'menuitem', name: 'By URL' },
+  ])
+  assert.equal(hoverRes.roleClick.status, 'completed')
+  assert.equal(hoverRes.roleClick.completed, 3)
+  assert.deepEqual(hovers, ['50:70'])
+  assert.deepEqual(fakeHover.clicks.map(c => c.id), ['insert', 'by-url'])
+  assert.equal(fakeHover.snapshots.length, 1)
+
+  // 2) Click-only submenu trigger: hover produces no transition within 450ms -> automatically falls back to click!
+  const clickSub = control('more-sub', 'menuitem', 'More options', {
+    x: 60,
+    y: 80,
+    submenuTrigger: true,
+    onClick(fake, node) {
+      node.state.expanded = 'true'
+      fake.state.surfaces += 1
+      fake.state.nodes[0].push(control('adv-item', 'menuitem', 'Advanced', { x: 200, y: 80 }))
+    },
+  })
+  const fakeFallback = fakeRoleClick({ nodes: { 0: [clickSub] } })
+  const fallbackHovers = []
+  fakeFallback.io.trustedHover = async (_tabId, x, y) => { fallbackHovers.push(`${x}:${y}`) }
+  const fallbackRes = await run(fakeFallback, [
+    { role: 'menuitem', name: 'More options' },
+    { role: 'menuitem', name: 'Advanced' },
+  ])
+  assert.equal(fallbackRes.roleClick.status, 'completed')
+  assert.deepEqual(fallbackHovers, ['60:80'])
+  assert.deepEqual(fakeFallback.clicks.map(c => c.id), ['more-sub', 'adv-item'])
 })

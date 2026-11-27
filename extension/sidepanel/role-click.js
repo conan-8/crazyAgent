@@ -16,6 +16,7 @@ const ROLE_CLICK_VIEWPORT_SETTLE_MS = 500
 // race is only a hang safety net. The small grace lets the precise resolution or
 // input phase report first instead of the generic outer timeout.
 const ROLE_CLICK_BOUNDED_GRACE_MS = 400
+const ROLE_CLICK_HOVER_OPEN_MS = 450
 
 export const ROLE_CLICK_ROLES = Object.freeze([
   'button',
@@ -94,7 +95,11 @@ export function roleClickProbe(request) {
       }
       return false
     }
-    const textFor = (node, seen = new Set()) => {
+    const safeMatches = (el, sel) => {
+      if (!el || typeof el.matches !== 'function') return false
+      try { return Boolean(el.matches(sel)) } catch { return false }
+    }
+    const textFor = (node, seen = new Set(), skipMenuChrome = false) => {
       if (!node || seen.has(node)) return ''
       seen.add(node)
       if (node.nodeType === Node.TEXT_NODE) return String(node.textContent ?? '')
@@ -102,18 +107,19 @@ export function roleClickProbe(request) {
       const element = node
       const tag = element.tagName.toLowerCase()
       if (['script', 'style', 'noscript', 'template'].includes(tag)) return ''
+      if (skipMenuChrome && safeMatches(element, '.goog-menuitem-accel,.goog-submenu-arrow,.docs-menuitem-badge,.goog-menuitem-badge,.docs-icon,kbd,[class*="menuitem-accel"],[class*="submenu-arrow"]')) return ''
       if (element.hidden === true || element.getAttribute('aria-hidden') === 'true' || element.hasAttribute('inert')) return ''
       const style = getComputedStyle(element)
       if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return ''
       if (tag === 'slot' && typeof element.assignedNodes === 'function') {
         const assigned = element.assignedNodes({ flatten: true })
-        if (assigned.length > 0) return assigned.map(child => textFor(child, seen)).join('')
+        if (assigned.length > 0) return assigned.map(child => textFor(child, seen, skipMenuChrome)).join('')
       }
       const children = (element.shadowRoot ? element.shadowRoot.childNodes : element.childNodes) ?? []
       const parentFlex = style.display === 'flex' || style.display === 'inline-flex' || style.display === 'grid' || style.display === 'inline-grid'
       let out = ''
       for (const child of Array.from(children)) {
-        const piece = textFor(child, seen)
+        const piece = textFor(child, seen, skipMenuChrome)
         if (!piece) continue
         if (child.nodeType === Node.ELEMENT_NODE) {
           const childDisplay = getComputedStyle(child).display
@@ -187,7 +193,7 @@ export function roleClickProbe(request) {
       while (current) {
         const parent = current.parentElement
         if (parent) {
-          const siblings = Array.from(parent.children).filter(sibling => sibling.tagName === current.tagName)
+          const siblings = Array.from(parent.children ?? []).filter(sibling => sibling.tagName === current.tagName)
           parts.unshift(`${current.tagName.toLowerCase()}:${Math.max(0, siblings.indexOf(current))}`)
           current = parent
           continue
@@ -234,7 +240,7 @@ export function roleClickProbe(request) {
         if (current.matches('.kix-canvas-tile-content,.docs-texteventtarget-iframe,.monaco-editor,.CodeMirror,[data-editor]')) return true
         if (chromePopupRoles.has(targetRole) && (
           ['dialog', 'alertdialog', 'menu', 'listbox', 'toolbar'].includes(role)
-          || current.matches('.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.kix-commentoverlayrenderer-normal,.docos-stream-view,.docos-anchoreddocoview')
+          || safeMatches(current, '.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.kix-commentoverlayrenderer-normal,.docos-stream-view,.docos-anchoreddocoview')
         )) {
           insidePopupChrome = true
         }
@@ -323,13 +329,22 @@ export function roleClickProbe(request) {
       const menuitemRole = role === 'menuitem' || role === 'menuitemcheckbox' || role === 'menuitemradio'
       const hasExplicitAria = Boolean(normalize(element.getAttribute('aria-label')) || normalize(element.getAttribute('aria-labelledby')))
       const visibleText = menuitemRole && !hasExplicitAria ? normalize(element.innerText) : ''
+      const cleanMenuText = menuitemRole && !hasExplicitAria ? normalize(textFor(element, new Set(), true)) : ''
+      const stripMenuSuffixes = value => value
+        .replace(/\s*[►▸›]+$/u, '')
+        .replace(/\s+(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|Meta)\+|(?:[⌘⌥⇧⌃]+))[A-Za-z0-9F/+?.,;'"[\]\\`~=-]+$/u, '')
+        .trim()
       const nameMatches = wantedName => {
         if (name === wantedName) return true
         if (!menuitemRole) return false
-        const candidates = visibleText && visibleText !== name ? [name, visibleText] : [name]
+        const candidates = [name]
+        if (visibleText && !candidates.includes(visibleText)) candidates.push(visibleText)
+        if (cleanMenuText && !candidates.includes(cleanMenuText)) candidates.push(cleanMenuText)
         for (const candidate of candidates) {
           if (candidate === wantedName) return true
-          const stripped = candidate.replace(/\s*[►▸›]+$/u, '').trim()
+          const noArrow = candidate.replace(/\s*[►▸›]+$/u, '').trim()
+          if (noArrow.length > 0 && noArrow === wantedName) return true
+          const stripped = stripMenuSuffixes(candidate)
           if (stripped.length > 0 && stripped === wantedName) return true
         }
         return false
@@ -337,6 +352,23 @@ export function roleClickProbe(request) {
       const matchesCurrent = wanted && nameMatches(request.name)
       const matchesNext = wantedNext && nameMatches(request.next.name)
       if (!matchesCurrent && !matchesNext) continue
+      let inMenubar = false
+      if (role === 'menuitem') {
+        for (let cur = composedParent(element); cur; cur = composedParent(cur)) {
+          if (normalize(cur.getAttribute?.('role')).toLowerCase() === 'menubar') {
+            inMenubar = true
+            break
+          }
+        }
+      }
+      const hasPopup = normalize(element.getAttribute('aria-haspopup')).toLowerCase()
+      const submenuTrigger = role === 'menuitem' && !inMenubar && (
+        hasPopup === 'true'
+        || hasPopup === 'menu'
+        || safeMatches(element, '.goog-submenu')
+        || /[►▸›]\s*$/u.test(name)
+        || /[►▸›]\s*$/u.test(visibleText)
+      )
       const rect = element.getBoundingClientRect()
       if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) continue
       const x = rect.left + rect.width / 2
@@ -357,6 +389,7 @@ export function roleClickProbe(request) {
         disabled: disabledFor(element),
         covered: !hit || !ownsCenter,
         editor: editorFor(element),
+        ...(submenuTrigger ? { submenuTrigger: true } : {}),
         state: stateFor(element),
       }
       if (matchesCurrent) rawMatches.push({ element, item: { ...result, name: request.name } })
@@ -500,6 +533,7 @@ function roleDriver(io) {
   }
   return {
     ...Object.fromEntries(methods.map(method => [method, source[method].bind(source)])),
+    trustedHover: typeof source.trustedHover === 'function' ? source.trustedHover.bind(source) : undefined,
     sleep: typeof source.sleep === 'function' ? source.sleep.bind(source) : ms => new Promise(resolve => setTimeout(resolve, ms)),
     now: typeof source.now === 'function' ? source.now.bind(source) : () => Date.now(),
     invalidateTab: typeof source.invalidateTab === 'function' ? source.invalidateTab.bind(source) : () => {},
@@ -905,12 +939,41 @@ async function roleClickStep(context, path, index, deadlineStep, attempt) {
   // even though the user's page did not move. Genuine post-hover reflow is still
   // refused by the same guard.
   let before
+  let hoverOpened = null
   try {
     await context.driver.withDebugger(context.tab.id, async () => {
       await roleWaitForViewportStability(context, deadlineStep)
       before = await roleWaitForTarget(context, step, next, deadlineStep)
       await roleAssertStable(context)
       roleRemaining(context, deadlineStep)
+      if (!final && before.candidate.submenuTrigger === true && typeof context.driver.trustedHover === 'function') {
+        attempt.inputPending = true
+        try {
+          await context.driver.trustedHover(context.tab.id, before.candidate.point.x, before.candidate.point.y)
+          attempt.dispatchAttempted = true
+        } finally {
+          attempt.inputPending = false
+        }
+        const hoverStep = {
+          ...deadlineStep,
+          deadline: Math.min(deadlineStep.deadline, roleNow(context) + ROLE_CLICK_HOVER_OPEN_MS),
+        }
+        let hovered = { verified: false, navigated: false }
+        try {
+          hovered = await roleVerifyClick(context, before, step, next, final, hoverStep)
+        } catch (hoverError) {
+          if (hoverError?.code !== 'ROLE_CLICK_STEP_TIMEOUT' || roleNow(context) >= deadlineStep.deadline) {
+            throw hoverError
+          }
+        }
+        if (hovered.verified) {
+          hoverOpened = hovered
+          return
+        }
+        before = await roleWaitForTarget(context, step, next, deadlineStep)
+        await roleAssertStable(context)
+        roleRemaining(context, deadlineStep)
+      }
       attempt.inputPending = true
       try {
         await context.driver.trustedClick(context.tab.id, before.candidate.point.x, before.candidate.point.y, {
@@ -941,6 +1004,7 @@ async function roleClickStep(context, path, index, deadlineStep, attempt) {
     throw roleDriverError('ROLE_CLICK_INPUT', error)
   }
   await context.driver.invalidateTab(context.tab.id)
+  if (hoverOpened !== null) return { navigated: hoverOpened.navigated }
   if (final) return { navigated: false }
   const verified = await roleVerifyClick(context, before, step, next, final, deadlineStep)
   if (!verified.verified) {

@@ -2688,7 +2688,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_click_role',
     rawName: 'browser_click_role',
-    description: 'Click an exact 1-4 step ARIA role/name path in one guarded call, especially for menus. Each path entry is {role,name}; every role and exact accessible name must match at that step. Prefer this over numeric labels or coordinates when the exact path is known. Dedicated Docs mutation tools retain precedence. The executor returns one final full view.',
+    description: 'Click an exact 1-4 step ARIA role/name path in one guarded call, especially for menus and nested hover submenus (e.g. Insert > Image > By URL or File > Version history > Name current version). Each path entry is {role,name}; menuitem names match without trailing shortcut/arrow/badge hints. Prefer this over multi-step click/hover cascades when the menu path is known. Dedicated Docs mutation tools retain precedence. The executor returns one final full view.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
