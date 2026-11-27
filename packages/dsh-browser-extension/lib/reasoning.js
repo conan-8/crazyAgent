@@ -13,6 +13,7 @@
  */
 
 const VIEW_BLOCK = /<current_view\b[^>]*\/>|<(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)(?:\s[^>]*)?>[\s\S]*?<\/(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)>/giu
+const HAS_USER_CONFIRM_TAG = /<user_confirmation\b[^>]*\/?>/iu
 const USER_CONFIRM_TAG = /<user_confirmation\b[^>]*\/?>/giu
 
 /** @param {unknown} text */
@@ -43,7 +44,16 @@ const NAVIGATE_VERB = /^(?:(?:please|ok|okay|now|can you|could you)\s+)*(?:go|sw
 // The prompt asks for information back, so it must stay inspectable even when
 // it also contains action verbs ("scroll down and tell me which marker is
 // visible").
-const REPORT = /\b(tell me|what(?:'s|s| is| are| was| were| else)?|which|where|who|whom|whose|why|describe|explain\w*|summar\w*|report|give me|update me|show me|how (?:many|much|come|do|does|can|should|would|is|are|did))\b/iu
+const REPORT = /\b(tell me|what(?:'s|s| is| are| was| were| else)?|which|where(?:'s|s| is| are| was| were)?|who|whom|whose|why|describe|explain\w*|summar\w*|report|give me|update me|show me|how (?:many|much|come|do|does|can|should|would|is|are|did))\b/iu
+// Mid-task process pushbacks where the user challenges what the agent is doing
+// ("what are you doing, use the tool", "why didn't you use docs write") need
+// synthesis-level reflection so the model diagnoses its mistake and pivots.
+const PROCESS_PUSHBACK = /\b(?:what(?:\s+the\s+\w+)?\s+are\s+you\s+doing|wtf\s+are\s+you\s+doing|why\s+(?:did(?:n't|nt)|are(?:n't|nt)|do(?:n't|nt)|won't|wont|can't|cant)\s+you)\b/iu
+// Explicit instructions to stop thinking stay minimal even on redirects.
+const ANTI_THINK = /\b(?:stop\s+(?:overthinking|overtinking|thinking)|do(?:n't|nt|\s+not)\s+(?:even\s+)?think)\b/iu
+// Explicit agent-tool redirections ("use docs write tool now", "use the tool",
+// "use browser_docs_table") are strategy corrections, not routine UI clicks.
+const AGENT_TOOL_REDIRECT = /\b(?:browser_[a-z_]+|agent_request_\w+|(?:docs(?:\s+(?:write|replace|format|read|table|page[- ]setup|rename|select(?:[- ]text)?))?|table|write|replace|format|read|batch|click[- ]role|find|select[- ]text)\s+tools?|use\s+(?:the\s+)?tools?)\b/iu
 // Observational verbs may be part of the action ("add a few paragraphs and
 // check it"), so they do not cancel a leading imperative. They do mean the
 // turn touches page content, so navigation alone is not enough for a prompt
@@ -84,7 +94,7 @@ const SHORT_WORK_MAX_WORDS = 14
 export function classifyPrompt(text) {
   let clean = stripViewHeader(text)
   if (clean.length === 0) return 'inspect'
-  if (USER_CONFIRM_TAG.test(clean)) {
+  if (HAS_USER_CONFIRM_TAG.test(clean)) {
     const rem = clean.replace(USER_CONFIRM_TAG, ' ').replace(/\s+/gu, ' ').trim()
     if (rem.length === 0) return 'act'
     const remWords = rem.split(/\s+/u).filter(Boolean).length
@@ -97,9 +107,9 @@ export function classifyPrompt(text) {
   const questions = (clean.match(/\?/gu) ?? []).length
   const reports = REPORT.test(clean)
   const observes = OBSERVE.test(clean)
-  // 1. Explicit synthesis, multiple questions, or long-form authoring always
-  //    need medium effort.
-  if (questions >= 2 || SYNTHESIZE.test(clean)) return 'synthesize'
+  // 1. Explicit synthesis, multiple questions, process pushbacks, or long-form
+  //    authoring always need medium effort.
+  if (questions >= 2 || SYNTHESIZE.test(clean) || PROCESS_PUSHBACK.test(clean)) return 'synthesize'
   // 2. Authoring is manipulation for a short page edit, synthesis for
   //    long-form content ("write a paragraph about ...", "draft an email to").
   if (AUTHOR.test(clean) && (questions > 0 || words > 30 || AUTHOR_LONG_FORM.test(clean))) return 'synthesize'
@@ -114,6 +124,9 @@ export function classifyPrompt(text) {
   }
   // 3. Reactive game bursts.
   if (!reports && (GAME.test(clean) || (GAME_TARGET.test(clean) && GAME_ACTION.test(clean)))) return 'rapid'
+  // 3b. Explicit agent-tool redirections ("use docs write tool now", "use the
+  //     tool") need at least low reasoning to pivot off a broken approach.
+  if (!ANTI_THINK.test(clean) && AGENT_TOOL_REDIRECT.test(clean)) return 'inspect'
   // 4. A short prompt that names page work anywhere is an action turn, even
   //    when the verb is not first ("its a bit cramped, format it nicely",
   //    "unify the formatting", "do it and do it fast").
@@ -182,4 +195,39 @@ export function shouldEscalate(noProgress, threshold = 3) {
   const limit = Number.isFinite(Number(threshold)) ? Math.max(1, Math.floor(Number(threshold))) : 3
   const count = Number(noProgress)
   return Number.isFinite(count) && count >= limit
+}
+
+const EFFORT_RANK = new Map([
+  ['off', 0],
+  ['minimal', 1],
+  ['low', 2],
+  ['medium', 3],
+  ['high', 4],
+  ['xhigh', 5],
+  ['max', 6],
+])
+
+/**
+ * Prevent `auto` reasoning from dropping to `minimal` (or dropping `inspect`
+ * below an interrupted `medium` turn) right after the user aborts a running
+ * turn to redirect the agent, unless the new prompt is trivial, a reactive game
+ * burst, a confirmation tag, or an explicit instruction to stop thinking.
+ * @param {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'} effort
+ * @param {TurnClass} classification
+ * @param {string | undefined} interruptedEffort
+ * @param {string} [promptText]
+ * @returns {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'}
+ */
+export function applyInterruptedEffortFloor(effort, classification, interruptedEffort, promptText = '') {
+  const prevRank = EFFORT_RANK.get(interruptedEffort)
+  const nextRank = EFFORT_RANK.get(effort)
+  if (prevRank === undefined || nextRank === undefined || prevRank < 2) return effort
+  if (classification === 'trivial' || classification === 'rapid') return effort
+  const raw = String(promptText ?? '')
+  if (HAS_USER_CONFIRM_TAG.test(raw)) return effort
+  const clean = stripViewHeader(raw)
+  if (clean.length === 0 || ANTI_THINK.test(clean)) return effort
+  if (classification === 'inspect' && prevRank >= 3 && nextRank < 3) return 'medium'
+  if (nextRank < 2) return 'low'
+  return effort
 }

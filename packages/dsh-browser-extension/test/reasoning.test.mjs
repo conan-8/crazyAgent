@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { autoEffort, classifyPrompt, effortFor, escalateEffort, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
+import { applyInterruptedEffortFloor, autoEffort, classifyPrompt, effortFor, escalateEffort, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
 
 test('strips wrapped context headers before classifying', () => {
   const text = [
@@ -445,4 +445,62 @@ test('long non-reporting imperatives classify as inspect/low while long synthesi
     assert.equal(classifyPrompt(text), 'synthesize', text)
     assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
   }
+})
+
+test('mid-task process pushbacks, agent-tool redirects, wheres queries, and interrupted-turn floors avoid minimal tunnel-vision', () => {
+  for (const text of [
+    'what are you doing, use the tool',
+    'wtf are you doing',
+    "why didn't you use the docs tool",
+    'why arent you using browser_docs_write',
+  ]) {
+    assert.equal(classifyPrompt(text), 'synthesize', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'medium', text)
+  }
+
+  for (const text of [
+    'use docs write tool now',
+    'use browser_docs_write',
+    'stop typing manually, use the tool',
+    'wheres the equation; wheres the TOC',
+    'wheres the equation, add it',
+  ]) {
+    assert.equal(classifyPrompt(text), 'inspect', text)
+    assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
+  }
+
+  // Interrupted medium turn preserves medium on inspect/tool-redirect follow-ups
+  // and clamps act follow-ups up to low, without overriding trivial/rapid/anti-think.
+  assert.equal(
+    applyInterruptedEffortFloor('low', 'inspect', 'medium', 'use docs write tool now'),
+    'medium',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', 'fix the title first'),
+    'low',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'low', 'fix the title first'),
+    'low',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', 'oi stop overtinking'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', 'no just do dont think'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'trivial', 'medium', 'done'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'rapid', 'medium', 'play the game and click the dots'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', '<user_confirmation decision="approve" action="Submit"/>'),
+    'minimal',
+  )
 })

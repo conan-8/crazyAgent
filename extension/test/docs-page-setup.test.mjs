@@ -52,10 +52,14 @@ function fakePageSetup(options = {}) {
         else state.open = false
       }
     },
+    dispatchTrustedKey: async (_tabId, spec) => {
+      events.push(`key:${spec?.key}`)
+      if (spec?.key === 'Escape') state.fileOpen = false
+    },
     runInTab: async (_tabId, _func, [command, args]) => {
       events.push(`probe:${command}${args?.side ? `:${args.side}` : ''}`)
       if (command === 'fileMenu') return { ok: true, present: true, disabled: false, point: { x: 1, y: 20 } }
-      if (command === 'pageSetupMenuItem') return { ok: true, present: state.fileOpen, disabled: false, point: state.fileOpen ? { x: 2, y: 20 } : undefined }
+      if (command === 'pageSetupMenuItem') return { ok: true, present: state.fileOpen && !options.hideMenuItem, disabled: false, point: state.fileOpen && !options.hideMenuItem ? { x: 2, y: 20 } : undefined }
       if (command === 'pageSetup') return {
         ok: true,
         open: state.open,
@@ -156,4 +160,12 @@ test('Docs page setup validates every argument before tab access', async () => {
   for (const args of rejected) await assert.rejects(docsPageSetup({}, args, fake.io))
   assert.equal(fake.activeTabs(), 0)
   assert.equal(fake.snapshots(), 0)
+})
+
+test('Docs page setup dismisses an open File menu with Escape if opening Page setup times out', async () => {
+  const fake = fakePageSetup({ hideMenuItem: true })
+  await assert.rejects(docsPageSetup({}, REQUEST, fake.io), error => error.code === 'DOCS_WAIT_TIMEOUT' && error.stage === 'page-setup-open')
+  assert.equal(fake.events.includes('click:1'), true)
+  assert.equal(fake.events.includes('key:Escape'), true)
+  assert.equal(fake.state.fileOpen, false)
 })

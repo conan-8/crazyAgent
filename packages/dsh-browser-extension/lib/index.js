@@ -20,7 +20,7 @@ import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
 import { buildFullHeaderLines, ViewDeltaTracker } from './view-delta.js'
 import { planImageOffload, planMidTurnOffload } from './image-budget.js'
-import { classifyPrompt, effortFor, escalateEffort, shouldEscalate } from './reasoning.js'
+import { applyInterruptedEffortFloor, classifyPrompt, effortFor, escalateEffort, shouldEscalate } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
 import { createOsClipboard, detectImageMime, OS_CLIPBOARD_MAX_BYTES } from './os-clipboard.js'
 import { createPlanRuntime } from './plan-runtime.js'
@@ -4539,6 +4539,8 @@ export function apply(ctx, config = {}) {
     const noProgressByTurn = new Map()
     /** @type {Map<string, any>} live agent handle by session id for pre-step model selection */
     const agentBySession = new Map()
+    /** @type {Map<string, string>} effort of an immediately preceding user-aborted turn per session */
+    const interruptedEffortBySession = new Map()
     const rememberSessionAgent = (sessionId, agent) => {
       if (sessionId === undefined || agent === undefined || agent === null) return
       agentBySession.set(sessionId, agent)
@@ -4557,6 +4559,11 @@ export function apply(ctx, config = {}) {
         const prompt = bridge.turnContext?.prompt ?? claimed ?? lastPromptBySession.get(sessionId) ?? ''
         const classification = classifyPrompt(prompt)
         effort = effortFor(reasoningPolicy, classification)
+        const interruptedEffort = interruptedEffortBySession.get(sessionId)
+        interruptedEffortBySession.delete(sessionId)
+        if (reasoningPolicy === 'auto' && interruptedEffort !== undefined) {
+          effort = applyInterruptedEffortFloor(effort, classification, interruptedEffort, prompt)
+        }
         effortByTurn.set(key, effort)
         if (effortByTurn.size > 200) {
           const oldest = effortByTurn.keys().next().value
@@ -4566,6 +4573,7 @@ export function apply(ctx, config = {}) {
           policy: reasoningPolicy,
           classification,
           effort,
+          ...(interruptedEffort !== undefined ? { interruptedEffort } : {}),
           promptChars: prompt.length,
         }, 'info')
         bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification, effort })
@@ -4741,7 +4749,9 @@ export function apply(ctx, config = {}) {
         if (type === 'compaction/summary') {
           viewDelta.clear(session?.id)
           if (session?.id !== undefined && session?.id !== null) {
-            docsBlockBySession.delete(String(session.id))
+            const sid = String(session.id)
+            docsBlockBySession.delete(sid)
+            interruptedEffortBySession.delete(sid)
           }
           return
         }
@@ -4829,6 +4839,21 @@ export function apply(ctx, config = {}) {
         if (type === 'turn/end') {
           imageDedupe.clear(session?.id)
           const turn = event.data?.turn
+          const sessionId = session?.id === undefined || session?.id === null ? undefined : String(session.id)
+          if (sessionId !== undefined && Number.isSafeInteger(turn)) {
+            const endKind = event.data?.reason?.kind
+            const endedEffort = effortByTurn.get(`${sessionId}:${turn}`)
+            if ((endKind === 'aborted' || endKind === 'interrupted') && endedEffort !== undefined) {
+              interruptedEffortBySession.delete(sessionId)
+              interruptedEffortBySession.set(sessionId, endedEffort)
+              if (interruptedEffortBySession.size > 50) {
+                const oldest = interruptedEffortBySession.keys().next().value
+                if (oldest !== undefined) interruptedEffortBySession.delete(oldest)
+              }
+            } else {
+              interruptedEffortBySession.delete(sessionId)
+            }
+          }
           if (maxTokenStepsBySession.get(String(session.id))?.turn === turn) maxTokenStepsBySession.delete(String(session.id))
           if (leakedCallBySession.get(String(session.id))?.turn === turn) leakedCallBySession.delete(String(session.id))
           if (Number.isSafeInteger(turn)) {

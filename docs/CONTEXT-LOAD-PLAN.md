@@ -60,7 +60,11 @@ Measured across 77 `.dsh-home` workspace sessions since 2026-11-18 (`5,988+` ste
     - Raised `clickLabelled` `obs.cleanupTimer` from `5_000` to `20_000` ms (`extension/sidepanel/browser.js`) so 5–7 s heavy Docs side-sheet clicks do not falsely fail with `"The click observation session expired"` (`finish`/`abort` still clear immediately).
     - Summarized `unattempted` entries separately in `docsTableContent` on partial/failed table calls (shrinks `deaefe95` `s4` `1/91` partial payload `12,380 → 1,566` chars, `-87.4%`).
 11. `8bb1c2f`:
-    - Fixed `fontControl()` in `extension/sidepanel/browser.js` (`docsPageProbe`) by sharing `isParagraphStyleOption` with `paragraphStyleControl()` (plus fail-closed guards against duplicate style anchors and `Font size list.` neighbors). Previously, applying `paragraph_style: "Title"` on a fresh Google Doc changed `[32]` from `"Styles list. Normal text selected."` to plain `"Title"` while `[33]` stayed plain `"Arial"`, causing `fontControl()` to fail with `Main toolbar Font list: expected one exact control, found 0` and breaking `browser_docs_write` (`extension/test/docs.test.mjs`).
+    - Fixed `fontControl()` in `extension/sidepanel/browser.js` (`docsPageProbe`) by sharing `isParagraphStyleOption` with `paragraphStyleControl()` (plus fail-closed guards against duplicate style anchors and `Font size list.` neighbors). Previously, applying `paragraph_style: "Title"` on a fresh Google Doc changed `[32]` from `"Styles list. Normal text selected."` to plain `"Title"` while `[33]` stayed plain `"Arial"`, causing `fontControl()` to fail with `Main toolbar Font list: expected one exact control, found 0` and breaking `browser_docs_write` (`extension/test/docs.test.mjs`; live-verified in `7c9a16f5` Step 5).
+12. **Auto-effort mid-session redirect floor & unfocused-window / `page_setup` fixes (current HEAD)**:
+    - Prevented `Auto` reasoning (`packages/dsh-browser-extension/lib/reasoning.js`, `lib/index.js`) from dropping mid-session user process pushbacks (`"what are you doing..."`, `"why didn't you..."` → `synthesize`/`medium`), explicit agent-tool redirects (`"use docs write tool now"`, `"use the tool"` → `inspect`/`low`), `wheres` checks, or turns immediately following a user-aborted turn (`applyInterruptedEffortFloor`, preserving `medium` on `inspect` redirects after an aborted `medium` turn and clamping `act` up to `low`) down to `minimal`.
+    - Added 50 ms / 60 ms `setTimeout` fallbacks to the two remaining unguarded `requestAnimationFrame` waits in `waitForPaint` (popup branch) and `scrollPage` (`extension/sidepanel/browser.js`) so unfocused/occluded windows never stall `runInTab` for 4 s.
+    - Hardened `docsPageProbe` `menuControl` (`hitVisible` + `nearest`/`center` `scrollIntoView` reveal + trailing shortcut/badge stripping) and `docsPageSetupFlow` (6 s wait budget + `Escape` menu dismissal on open timeout) so saved Drive docs on 770px viewports do not clip `File → Page setup` below the menu fold or behind bottom-left toasts.
 
 ---
 
@@ -105,7 +109,7 @@ Measured across 77 `.dsh-home` workspace sessions since 2026-11-18 (`5,988+` ste
 ## 4. Verification Status
 
 ### Passed Locally
-- `npm test` (at `8bb1c2f`): **1621/1621 PASS** (`0` failed).
+- `npm test`: **1625/1625 PASS** (`0` failed).
 - `node scripts/model-eval.mjs --self-test` (at `3878b3e`): **27/27 PASS**.
 - `node scripts/run-e2e-gates.mjs --only find --only expect --only table --only chat --only canvas --only advanced --only background --only cursor` (at `3878b3e`): **8/8 suites PASS (`74` cases, `0` failed)**.
   - *Known pre-existing issues outside scope:* `edge-drag-e2e.mjs:577` expects thrown `DRAG_STALE_TARGET` instead of structured `status=unknown`; `edge-dialog-e2e.mjs` hangs headless.

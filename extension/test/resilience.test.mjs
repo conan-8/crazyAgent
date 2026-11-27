@@ -17,6 +17,7 @@ import {
   staleScrollInfo,
   viewportCapturePlan,
   waitForConditionsPage,
+  waitForPaint,
   waitForTabConditions,
 } from '../sidepanel/browser.js'
 
@@ -712,4 +713,31 @@ test('waitForTabConditions recovers across multiple redirect hops within timeout
   assert.equal(res.found, true)
   assert.equal(res.timedOut, false)
   assert.deepEqual(res.navigatedDuringWait, { from: 'https://start.test/', to: 'https://final.test/done' })
+})
+
+test('waitForPaint popup branch and scrollPage resolve promptly when requestAnimationFrame stalls on an unfocused/occluded window', async t => {
+  const dom = setupScrollDom(t, { docOverflowY: 'visible', docScrollHeight: 2000 })
+  // Simulate a background/occluded browser window where rAF callbacks never fire.
+  globalThis.requestAnimationFrame = () => 1
+  const popupEl = {
+    getBoundingClientRect: () => ({ width: 120, height: 240 }),
+  }
+  globalThis.document.querySelectorAll = () => [popupEl]
+  globalThis.getComputedStyle = el => ({
+    display: 'block',
+    visibility: 'visible',
+    opacity: '1',
+    overflowY: el.overflowY ?? 'visible',
+    overflowX: el.overflowX ?? 'visible',
+  })
+
+  const paintStart = Date.now()
+  await waitForPaint(120)
+  assert.ok(Date.now() - paintStart < 1_000, 'waitForPaint must not hang when rAF is throttled')
+
+  const scrollStart = Date.now()
+  const scrolled = await scrollPage('down', 0.5, 200)
+  assert.ok(Date.now() - scrollStart < 1_000, 'scrollPage must not hang when rAF is throttled')
+  assert.equal(scrolled.moved.dy, 200)
+  assert.equal(dom.html.scrollTop, 200)
 })

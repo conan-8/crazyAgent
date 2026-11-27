@@ -565,8 +565,19 @@ export function waitForPaint(maxMs) {
       clearTimeout(settleTimer)
       clearTimeout(hardTimer)
       observer?.disconnect()
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve())
-      else resolve()
+      if (typeof requestAnimationFrame === 'function') {
+        let rafDone = false
+        const done = () => {
+          if (rafDone) return
+          rafDone = true
+          clearTimeout(rafTimer)
+          resolve()
+        }
+        const rafTimer = setTimeout(done, 50)
+        requestAnimationFrame(done)
+      } else {
+        resolve()
+      }
     }
     const hardTimer = setTimeout(finish, hardCapMs)
     settleTimer = setTimeout(finish, idleCapMs)
@@ -3472,7 +3483,10 @@ export async function scrollPage(direction, pages, amountPx, atCssX = null, atCs
   if (vertical) target.scrollTo({ top: next, left: target.scrollLeft, behavior: 'instant' })
   else target.scrollTo({ top: target.scrollTop, left: next, behavior: 'instant' })
 
-  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  await Promise.race([
+    new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    new Promise(resolve => setTimeout(resolve, 60)),
+  ])
   await new Promise(resolve => setTimeout(resolve, 90))
 
   const after = position(target)
@@ -9156,11 +9170,34 @@ export function docsPageProbe(command, args = {}) {
       close: disabled(close) ? undefined : point(close),
     }
   }
+  const menuItemMatch = (element, wantedName) => {
+    const raw = name(element)
+    if (raw === wantedName) return true
+    const stripped = raw
+      .replace(/\s+(?:Ctrl|Cmd|⌘|Alt|Option|Shift)\+[^\s]+$/iu, '')
+      .replace(/\s+(?:Updated|New|Premium|Beta)$/iu, '')
+      .trim()
+    return stripped === wantedName
+  }
   const menuControl = wantedName => {
-    const controls = exact('menuitem', wantedName)
-    if (controls.length === 0) return { ok: true, present: false }
-    if (controls.length !== 1) return failure('AMBIGUOUS_CONTROL', `Expected one ${wantedName} menu item, found ${controls.length}`)
-    return { ok: true, present: true, point: point(controls[0]), disabled: disabled(controls[0]) }
+    const all = nodes('menuitem').filter(element => menuItemMatch(element, wantedName))
+    const items = all.filter(hitVisible)
+    if (items.length === 0) {
+      if (all.length === 1 && typeof all[0].scrollIntoView === 'function') {
+        all[0].scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        let scrolled = all.filter(hitVisible)
+        if (scrolled.length === 0) {
+          all[0].scrollIntoView({ block: 'center', inline: 'nearest' })
+          scrolled = all.filter(hitVisible)
+        }
+        if (scrolled.length === 1) {
+          return { ok: true, present: true, point: disabled(scrolled[0]) ? undefined : point(scrolled[0]), disabled: disabled(scrolled[0]) }
+        }
+      }
+      return { ok: true, present: false }
+    }
+    if (items.length !== 1) return failure('AMBIGUOUS_CONTROL', `Expected one ${wantedName} menu item, found ${items.length}`)
+    return { ok: true, present: true, point: disabled(items[0]) ? undefined : point(items[0]), disabled: disabled(items[0]) }
   }
   const renameState = () => {
     const renames = exact('textbox', 'Rename')
@@ -13908,15 +13945,25 @@ function docsPageSetupMatches(state, args) {
   return true
 }
 
+const DOCS_PAGE_SETUP_WAIT_MS = 6_000
+
 async function docsPageSetupFlow(context, args) {
   invalidateDocsExportCache(context.initialUrl)
   let state = await docsProbe(context, 'page-setup-resume', 'pageSetup')
   if (!state.open) {
-    const file = await docsWait(context, 'page-setup-file', 'fileMenu', {}, current => current.present && !current.disabled && current.point)
+    const file = await docsWait(context, 'page-setup-file', 'fileMenu', {}, current => current.present && !current.disabled && current.point, DOCS_PAGE_SETUP_WAIT_MS)
     await docsClick(context, 'page-setup-file', file.point)
-    const item = await docsWait(context, 'page-setup-open', 'pageSetupMenuItem', {}, current => current.present && !current.disabled && current.point)
-    await docsClick(context, 'page-setup-open', item.point)
-    state = await docsWait(context, 'page-setup-dialog', 'pageSetup', {}, current => current.open)
+    try {
+      const item = await docsWait(context, 'page-setup-open', 'pageSetupMenuItem', {}, current => current.present && !current.disabled && current.point, DOCS_PAGE_SETUP_WAIT_MS)
+      await docsClick(context, 'page-setup-open', item.point)
+      state = await docsWait(context, 'page-setup-dialog', 'pageSetup', {}, current => current.open, DOCS_PAGE_SETUP_WAIT_MS)
+    } catch (error) {
+      try {
+        const latest = await docsProbe(context, 'page-setup-cleanup-check', 'pageSetup')
+        if (!latest.open) await docsKey(context, 'page-setup-dismiss', KEY_SPECS.Escape)
+      } catch {}
+      throw error
+    }
   }
   if (args.paper_size !== undefined && !state.paperSize.includes(args.paper_size)) {
     await docsClick(context, 'page-setup-paper-open', state.paperPoint)

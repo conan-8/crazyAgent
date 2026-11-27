@@ -202,7 +202,7 @@ test('applyUpdate never forces: a conflicting local edit refuses the checkout an
 
 /** An Updater over a real install whose origin URL is official but whose fetches go to the local upstream. */
 function makeUpdater(t, overrides = {}) {
-  const upstream = makeUpstream(t)
+  const upstream = overrides.upstream ?? makeUpstream(t)
   const install = overrides.install ?? makeInstall(t, upstream)
   const h = { install, upstream, now: 0, idle: true, exits: [], stopped: 0, applied: [], logs: [], events: [], latest: { tag_name: 'v2.4.0' }, fetches: 0 }
   const run = async (command, args, options = {}) => {
@@ -389,7 +389,7 @@ test('Updater: checkNow checks immediately, retries failed cooldowns, and instal
   failHarness.applyResult = { ok: false, stage: 'npm ci', error: 'boom', rolledBack: true }
   await failHarness.tickAt(FIRST_CHECK_DELAY_MS)
   for (let i = 0; i < IDLE_TICKS_BEFORE_INSTALL; i += 1) await failHarness.tickAt(failHarness.now + 60_000)
-  const retryHarness = makeUpdater(t, { install: failHarness.install })
+  const retryHarness = makeUpdater(t, { install: failHarness.install, upstream: failHarness.upstream })
   retryHarness.now = failHarness.now
   const forced = await retryHarness.updater.checkNow()
   assert.equal(forced.ok, true)

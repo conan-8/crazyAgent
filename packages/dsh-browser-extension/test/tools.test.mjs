@@ -7134,3 +7134,48 @@ test('BridgeClient propagates deadlineAt and sends browser.cancel on timeout and
   assert.equal(Number.isFinite(abortCmd?.deadlineAt), true)
   assert.equal(abortCancel?.reason, 'abort')
 })
+
+test('Auto reasoning preserves effort across user-aborted turns and resets once a turn completes', async t => {
+  const { server, url, logEvents } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, reasoningPolicy: 'auto' })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'minimal' }
+  const session = { id: 'session-abort-floor', surface: { nodes: [] } }
+  const agent = {
+    session,
+    model: {
+      current: () => ({ ...activeModel }),
+      select: selection => { activeModel = { ...selection } },
+    },
+  }
+  const claimed = fake.listeners.get('agent/inbox/claimed')
+  const onEvent = fake.listeners.get('session/event')
+
+  // Turn 1: synthesis prompt runs at medium, then is aborted by the user.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'Plan and write a detailed multi-section report about harbor tides' }] }, turn: 1 })
+  assert.equal(activeModel.reasoningEffort, 'medium')
+  onEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+
+  // Turn 2: user pushback stays at medium, then is also aborted.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'what are you doing, use the tool' }] }, turn: 2 })
+  assert.equal(activeModel.reasoningEffort, 'medium')
+  onEvent(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted' } } })
+
+  // Turn 3: short tool redirect ("use docs write tool now") inherits medium from the interrupted chain instead of dropping to minimal/low.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'use docs write tool now' }] }, turn: 3 })
+  assert.equal(activeModel.reasoningEffort, 'medium')
+  onEvent(session, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+
+  // Turn 4: after a completed turn, normal short imperative work returns to minimal.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'scroll down' }] }, turn: 4 })
+  assert.equal(activeModel.reasoningEffort, 'minimal')
+
+  await waitFor(() => logEvents.filter(event => event.type === 'reasoning.policy').length === 4)
+})

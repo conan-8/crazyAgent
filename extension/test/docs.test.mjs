@@ -2843,6 +2843,30 @@ test('Docs menu-item probe scrolls a unique below-fold command into view without
     // Absent command stays absent.
     install([])
     assert.deepEqual(docsPageProbe('tableMenuItem', { name: 'Table options' }), { ok: true, present: false })
+
+    // menuControl (Page setup / Find and replace): scrolls below-the-fold items,
+    // falls back to center scroll when a bottom toast covers nearest, and strips
+    // trailing shortcut/badge text.
+    const pageSetupBelow = new FakeElement('div', { label: 'Page setup', roleName: 'menuitem', top: 799 })
+    install([pageSetupBelow])
+    const pageSetupScrolled = docsPageProbe('pageSetupMenuItem')
+    assert.deepEqual(pageSetupScrolled, { ok: true, present: true, disabled: false, point: { x: 200, y: 716 } })
+    assert.equal(pageSetupBelow.scrolls, 1)
+
+    const toastCovered = new FakeElement('div', { label: 'Page setup Updated', roleName: 'menuitem', top: 799 })
+    toastCovered.scrollIntoView = opts => {
+      toastCovered.scrolls += 1
+      toastCovered.top = opts?.block === 'center' ? 400 : 730
+    }
+    const toast = new FakeElement('div', { label: 'Named in version history', roleName: 'status', top: 730 })
+    install([toast, toastCovered])
+    const clearedToast = docsPageProbe('pageSetupMenuItem')
+    assert.deepEqual(clearedToast, { ok: true, present: true, disabled: false, point: { x: 200, y: 416 } })
+    assert.equal(toastCovered.scrolls, 2)
+
+    const replaceWithChord = new FakeElement('div', { label: 'Find and replace Ctrl+H', roleName: 'menuitem', top: 220 })
+    install([replaceWithChord])
+    assert.deepEqual(docsPageProbe('replaceMenuItem'), { ok: true, present: true, disabled: false, point: { x: 200, y: 236 } })
   } finally {
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)
