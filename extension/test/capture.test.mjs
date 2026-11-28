@@ -6,6 +6,7 @@ import {
   checkedFullPageSize,
   mapScreenshotRegion,
   parseScreenshotArgs,
+  captureGeometryDrift,
   planViewportCrop,
 } from '../sidepanel/capture.js'
 
@@ -74,16 +75,20 @@ test('viewport crop maps a CSS region onto the unclipped bitmap at its device sc
   const viewport = { width: 800, height: 600 }
   assert.deepEqual(
     planViewportCrop({ width: 800, height: 600 }, viewport, { x: 40, y: 60, width: 200, height: 100 }),
-    { sx: 40, sy: 60, sw: 200, sh: 100, scaleX: 1, scaleY: 1 },
+    { sx: 40, sy: 60, sw: 200, sh: 100, scale: 1 },
   )
   assert.deepEqual(
-    planViewportCrop({ width: 1600, height: 1200 }, viewport, { x: 40, y: 60, width: 200, height: 100 }),
-    { sx: 80, sy: 120, sw: 400, sh: 200, scaleX: 2, scaleY: 2 },
+    planViewportCrop({ width: 1600, height: 1200 }, { ...viewport, dpr: 2 }, { x: 40, y: 60, width: 200, height: 100 }),
+    { sx: 80, sy: 120, sw: 400, sh: 200, scale: 2 },
   )
   // Fractional scale: edges are rounded, never grown past the bitmap.
   const fractional = planViewportCrop({ width: 1000, height: 750 }, viewport, { x: 701, y: 501, width: 99, height: 99 })
   assert.equal(fractional.sx + fractional.sw, 1000)
   assert.equal(fractional.sy + fractional.sh, 750)
+  // Whole-CSS-px innerWidth/innerHeight at a fractional dpr: the bitmap may be
+  // off by the rounding of one CSS pixel, and is still accepted.
+  assert.equal(planViewportCrop({ width: 1601, height: 901 }, { width: 1281, height: 721, dpr: 1.25 }, { x: 0, y: 0, width: 10, height: 10 }).scale, 1.25)
+  assert.equal(planViewportCrop({ width: 1922, height: 1081 }, { width: 1281, height: 721, dpr: 1.5 }, { x: 0, y: 0, width: 10, height: 10 }).scale, 1.5)
 })
 
 test('viewport crop fails closed when the bitmap does not match the viewport', () => {
@@ -97,4 +102,27 @@ test('viewport crop fails closed when the bitmap does not match the viewport', (
   refused({ width: 800, height: 600 }, { width: 0, height: 600 })
   refused({ width: 800, height: 600 }, viewport, { x: 100, y: 50, width: 0, height: 100 })
   refused({ width: 800, height: 600 }, viewport, { x: 900, y: 50, width: 100, height: 100 })
+  // A viewport that shrank by 10 CSS px between measuring and capturing:
+  // within the old 2% x/y skew, but the crop at y=700 would land at y=691.
+  refused({ width: 1200, height: 790 }, { width: 1200, height: 800, dpr: 1 }, { x: 100, y: 700, width: 200, height: 50 })
+  refused({ width: 1200, height: 790 }, { width: 1200, height: 800 }, { x: 100, y: 700, width: 200, height: 50 })
+  // A uniform scale that is not the measured device scale (zoom changed).
+  refused({ width: 1600, height: 1200 }, { ...viewport, dpr: 1 })
+  refused({ width: 880, height: 660 }, { ...viewport, dpr: 1 })
+})
+
+test('capture geometry drift names any resize, scale, pinch zoom, or document scroll and ignores none', () => {
+  const expected = { width: 1200, height: 800, dpr: 2, scrollX: 0, scrollY: 300 }
+  const same = { width: 1200, height: 800, dpr: 2, visualScale: 1, visualOffsetX: 0, visualOffsetY: 0, scrollX: 0, scrollY: 300.4 }
+  assert.equal(captureGeometryDrift(expected, same), '')
+  assert.equal(captureGeometryDrift({ width: 1200, height: 800, dpr: 2 }, { ...same, scrollY: 900 }), '', 'scroll is compared only when expected has it')
+  assert.match(captureGeometryDrift(expected, { ...same, height: 790 }), /changed from 1200x800 CSS px at device scale 2 to 1200x790/u)
+  assert.match(captureGeometryDrift(expected, { ...same, width: 1199 }), /changed from 1200x800/u)
+  assert.match(captureGeometryDrift(expected, { ...same, dpr: 2.2 }), /device scale 2\.2/u)
+  assert.match(captureGeometryDrift(expected, { ...same, visualScale: 1.2 }), /pinch-zoomed/u)
+  assert.match(captureGeometryDrift(expected, { ...same, visualOffsetY: 12 }), /pinch-zoomed/u)
+  assert.match(captureGeometryDrift(expected, { ...same, scrollY: 310 }), /scrolled from 0,300 to 0,310/u)
+  assert.match(captureGeometryDrift(expected, { ...same, scrollY: undefined }), /scrolled/u)
+  assert.equal(captureGeometryDrift(expected, undefined), 'the viewport could not be measured')
+  assert.equal(captureGeometryDrift(expected, { ...same, width: 0 }), 'the viewport could not be measured')
 })

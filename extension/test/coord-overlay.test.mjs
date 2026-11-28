@@ -270,6 +270,7 @@ test('executor attaches clean displayImage on unlabelled viewports and renders z
         const name = request.func?.name
         if (name === 'labelPage' || name === 'pageMetrics') return [{ result: metrics() }]
         if (name === 'waitInPage') return [{ result: {} }]
+        if (name === 'captureGeometryPage') return [{ result: { width: 800, height: 600, dpr: 1, visualScale: 1, visualOffsetX: 0, visualOffsetY: 0, scrollX: 0, scrollY: 0 } }]
         throw new Error(`unexpected script ${name}`)
       },
     },

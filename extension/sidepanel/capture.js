@@ -2,7 +2,6 @@ import { unknownArgumentMessage } from './arg-errors.js'
 export const SCREENSHOT_SCOPES = ['viewport', 'full_page', 'region']
 export const FULL_PAGE_MAX_DIMENSION = 16_384
 export const FULL_PAGE_MAX_PIXELS = 32_000_000
-const VIEWPORT_CROP_SCALE_TOLERANCE = 0.02
 
 function captureError(code, message) {
   const error = new Error(message)
@@ -85,11 +84,15 @@ export function mapScreenshotRegion(region, space, viewport, imageScale = 1) {
 
 /**
  * Plan the pixel crop that cuts a viewport-CSS-px region out of an unclipped
- * viewport capture. Fails closed when the bitmap does not span the viewport at
- * one uniform scale, so a capture of the wrong surface or size is refused
- * rather than cropped into a plausible-looking but misplaced rectangle.
+ * viewport capture. The bitmap must be the measured viewport at its device
+ * scale (`viewport.dpr`; the bitmap's own width ratio only when no dpr is
+ * known): each side may differ from viewport × scale by at most one CSS pixel,
+ * the rounding of whole-pixel innerWidth/innerHeight at a fractional scale.
+ * Anything else — a shorter or narrower surface, or a uniform but different
+ * scale — is refused rather than cropped into a plausible-looking but misplaced
+ * rectangle, so a region edge never drifts by a resize the crop cannot see.
  * @param {{width: number, height: number}} bitmap decoded capture size in device pixels
- * @param {{width: number, height: number}} viewport layout viewport in CSS pixels
+ * @param {{width: number, height: number, dpr?: number}} viewport layout viewport in CSS pixels
  * @param {{x: number, y: number, width: number, height: number}} region viewport CSS pixels
  */
 export function planViewportCrop(bitmap, viewport, region) {
@@ -100,19 +103,57 @@ export function planViewportCrop(bitmap, viewport, region) {
   if (![bitmapWidth, bitmapHeight, viewportWidth, viewportHeight].every(value => Number.isFinite(value) && value > 0)) {
     throw captureError('CAPTURE_VIEWPORT_MISMATCH', 'The viewport capture or the page viewport has no size; no region was cropped')
   }
-  const scaleX = bitmapWidth / viewportWidth
-  const scaleY = bitmapHeight / viewportHeight
-  if (Math.abs(scaleX - scaleY) / Math.max(scaleX, scaleY) > VIEWPORT_CROP_SCALE_TOLERANCE) {
-    throw captureError('CAPTURE_VIEWPORT_MISMATCH', `The ${bitmapWidth}x${bitmapHeight} capture does not match the ${viewportWidth}x${viewportHeight} CSS-pixel viewport at one scale; no region was cropped. Take a fresh view and try again.`)
+  const dpr = Number(viewport?.dpr)
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : bitmapWidth / viewportWidth
+  const tolerance = Math.max(1, scale) + 1e-6
+  if (Math.abs(bitmapWidth - viewportWidth * scale) > tolerance || Math.abs(bitmapHeight - viewportHeight * scale) > tolerance) {
+    throw captureError('CAPTURE_VIEWPORT_MISMATCH', `The ${bitmapWidth}x${bitmapHeight} capture is not the ${viewportWidth}x${viewportHeight} CSS-pixel viewport at device scale ${Number(scale.toFixed(3))}; no region was cropped. Take a fresh view and try again.`)
   }
-  const left = Math.max(0, Math.round(Number(region?.x) * scaleX))
-  const top = Math.max(0, Math.round(Number(region?.y) * scaleY))
-  const right = Math.min(bitmapWidth, Math.round((Number(region?.x) + Number(region?.width)) * scaleX))
-  const bottom = Math.min(bitmapHeight, Math.round((Number(region?.y) + Number(region?.height)) * scaleY))
+  const left = Math.max(0, Math.round(Number(region?.x) * scale))
+  const top = Math.max(0, Math.round(Number(region?.y) * scale))
+  const right = Math.min(bitmapWidth, Math.round((Number(region?.x) + Number(region?.width)) * scale))
+  const bottom = Math.min(bitmapHeight, Math.round((Number(region?.y) + Number(region?.height)) * scale))
   if (![left, top, right, bottom].every(Number.isFinite) || right <= left || bottom <= top) {
     throw captureError('CAPTURE_VIEWPORT_MISMATCH', 'The requested region lies outside the viewport capture; no region was cropped')
   }
-  return { sx: left, sy: top, sw: right - left, sh: bottom - top, scaleX, scaleY }
+  return { sx: left, sy: top, sw: right - left, sh: bottom - top, scale }
+}
+
+/**
+ * Compare the viewport geometry a region was resolved against with a fresh
+ * measurement taken in the capture's debugger session. Region coordinates are
+ * viewport CSS pixels of the measured layout; a resize (for example a debugger
+ * infobar appearing), a device-scale or zoom change, a pinch zoom, or a
+ * document scroll in between means the capture no longer shows that layout.
+ * Pure; returns a short description of the first difference, or '' when none.
+ * @param {{width: number, height: number, dpr?: number, scrollX?: number, scrollY?: number}} expected
+ * @param {{width: number, height: number, dpr: number, visualScale?: number, visualOffsetX?: number, visualOffsetY?: number, scrollX?: number, scrollY?: number}|undefined} measured
+ */
+export function captureGeometryDrift(expected, measured) {
+  const size = geometry => `${geometry.width}x${geometry.height} CSS px at device scale ${Number((Number(geometry.dpr) || 1).toFixed(3))}`
+  if (!measured || ![measured.width, measured.height, measured.dpr].every(value => Number.isFinite(Number(value)) && Number(value) > 0)) {
+    return 'the viewport could not be measured'
+  }
+  if (Number(measured.width) !== Number(expected?.width)
+    || Number(measured.height) !== Number(expected?.height)
+    || Math.abs(Number(measured.dpr) - (Number(expected?.dpr) || 1)) > 0.001) {
+    return `the viewport changed from ${size(expected ?? {})} to ${size(measured)}`
+  }
+  const visualScale = Number(measured.visualScale ?? 1)
+  if (!Number.isFinite(visualScale) || Math.abs(visualScale - 1) > 0.001
+    || Math.abs(Number(measured.visualOffsetX ?? 0)) > 0.5 || Math.abs(Number(measured.visualOffsetY ?? 0)) > 0.5) {
+    return `the page is pinch-zoomed (visual viewport scale ${Number.isFinite(visualScale) ? Number(visualScale.toFixed(3)) : 'unknown'})`
+  }
+  if (expected?.scrollX !== undefined || expected?.scrollY !== undefined) {
+    const fromX = Number(expected.scrollX ?? 0)
+    const fromY = Number(expected.scrollY ?? 0)
+    const toX = Number(measured.scrollX)
+    const toY = Number(measured.scrollY)
+    if (!Number.isFinite(toX) || !Number.isFinite(toY) || Math.abs(toX - fromX) > 1 || Math.abs(toY - fromY) > 1) {
+      return `the page scrolled from ${Math.round(fromX)},${Math.round(fromY)} to ${Number.isFinite(toX) ? Math.round(toX) : '?'},${Number.isFinite(toY) ? Math.round(toY) : '?'}`
+    }
+  }
+  return ''
 }
 
 export function checkedFullPageSize(width, height) {

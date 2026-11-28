@@ -18,6 +18,7 @@ function fakeCaptureBrowser(t, {
   debuggerFailure,
   dpr = 1,
   unclippedBitmap,
+  geometry,
 } = {}) {
   const previous = {
     chrome: globalThis.chrome,
@@ -28,7 +29,7 @@ function fakeCaptureBrowser(t, {
   const commands = []
   const scripts = []
   const stored = new Map()
-  const state = { visibleCaptureCalls: 0, focusCalls: 0 }
+  const state = { visibleCaptureCalls: 0, focusCalls: 0, geometryProbes: 0, pageCaptures: 0 }
   const draws = []
   let bitmap = { width: 800, height: 600 }
   const metrics = () => ({
@@ -99,6 +100,14 @@ function fakeCaptureBrowser(t, {
         if (name === 'pageMetrics') return [{ result: metrics() }]
         if (name === 'waitInPage') return [{ result: {} }]
         if (name === 'restorePageScroll') return [{ result: { x: 0, y: scrollY } }]
+        if (name === 'captureGeometryPage') {
+          // The live viewport, as read inside the capture's debugger session;
+          // `geometry` lets a test shrink it after labelling or mid-capture.
+          const probe = state.geometryProbes++
+          const live = { width: 800, height: 600, dpr, visualScale: 1, visualOffsetX: 0, visualOffsetY: 0, scrollX: 0, scrollY }
+          const override = geometry ? geometry({ probe, captures: state.pageCaptures, live }) : live
+          return [{ result: override }]
+        }
         throw new Error(`unexpected page function ${name}`)
       },
     },
@@ -113,6 +122,7 @@ function fakeCaptureBrowser(t, {
         commands.push({ method, params })
         if (method === 'Page.getLayoutMetrics') return { cssContentSize: { width: pageWidth, height: pageHeight } }
         if (method === 'Page.captureScreenshot') {
+          state.pageCaptures += 1
           bitmap = params.clip
             ? { width: params.clip.width, height: params.clip.height }
             : (unclippedBitmap ?? { width: 800 * dpr, height: 600 * dpr })
@@ -224,6 +234,57 @@ test('region capture refuses a bitmap that does not span the viewport at one sca
   )
   assert.equal(cropDraws(fake).length, 0, 'nothing is cropped from a mismatched capture')
   await assert.rejects(execute('clipboard', { action: 'read' }, {}), /virtual clipboard is empty/u)
+})
+
+test('region capture refuses when the viewport shrank after the region was measured (below the old 2% scale tolerance)', async t => {
+  // Labelling measured 800x600; by the time the debugger session runs, the
+  // viewport is 800x590 (for example the debugging infobar appeared). The old
+  // per-axis crop accepted that 1.7% skew and cropped y=500 from y≈492.
+  const fake = fakeCaptureBrowser(t, {
+    unclippedBitmap: { width: 800, height: 590 },
+    geometry: ({ live }) => ({ ...live, height: 590 }),
+  })
+  await assert.rejects(
+    execute('snapshot', { scope: 'region', region: { x: 100, y: 500, width: 200, height: 50 }, space: 'css', to_clipboard: true }, {}),
+    error => error.code === 'CAPTURE_VIEWPORT_MISMATCH' && /800x600 CSS px .* to 800x590 CSS px/u.test(error.message),
+  )
+  assert.equal(fake.state.pageCaptures, 0, 'the drift is caught before capturing')
+  assert.equal(cropDraws(fake).length, 0)
+  await assert.rejects(execute('clipboard', { action: 'read' }, {}), /virtual clipboard is empty/u)
+})
+
+test('region capture refuses when the viewport changes during the capture and crops nothing', async t => {
+  const fake = fakeCaptureBrowser(t, {
+    geometry: ({ captures, live }) => captures > 0 ? { ...live, height: 590 } : live,
+  })
+  await assert.rejects(
+    execute('snapshot', { scope: 'region', region: { x: 100, y: 500, width: 200, height: 50 }, space: 'css', to_clipboard: true }, {}),
+    error => error.code === 'CAPTURE_VIEWPORT_MISMATCH' && /changed around the capture/u.test(error.message),
+  )
+  assert.equal(fake.state.pageCaptures, 1)
+  assert.equal(fake.state.geometryProbes, 2, 'geometry is measured before and after the capture')
+  assert.equal(cropDraws(fake).length, 0)
+  await assert.rejects(execute('clipboard', { action: 'read' }, {}), /virtual clipboard is empty/u)
+})
+
+test('region capture refuses a document scroll, pinch zoom, or unmeasurable viewport around the capture', async t => {
+  const cases = [
+    ['document scrolled', ({ live }) => ({ ...live, scrollY: 40 }), /scrolled from 0,0 to 0,40/u],
+    ['pinch zoom', ({ live }) => ({ ...live, visualScale: 1.5 }), /pinch-zoomed/u],
+    ['device scale', ({ live }) => ({ ...live, dpr: 1.25 }), /device scale 1\.25/u],
+    ['probe failed', () => undefined, /Could not re-measure the viewport/u],
+  ]
+  for (const [name, geometry, message] of cases) {
+    await t.test(name, async st => {
+      const fake = fakeCaptureBrowser(st, { geometry })
+      await assert.rejects(
+        execute('snapshot', { scope: 'region', region: { x: 100, y: 50, width: 200, height: 100 }, space: 'css', to_clipboard: true }, {}),
+        error => error.code === 'CAPTURE_VIEWPORT_MISMATCH' && message.test(error.message),
+      )
+      assert.equal(fake.state.pageCaptures, 0)
+      assert.equal(cropDraws(fake).length, 0)
+    })
+  }
 })
 
 test('focused window keeps the fast visible-tab viewport capture', async t => {

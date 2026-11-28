@@ -21,7 +21,7 @@ import {
   makeImageClipboardEntry,
   normalizeClipboardEntry,
 } from './clipboard.js'
-import { checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs, planViewportCrop } from './capture.js'
+import { captureGeometryDrift, checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs, planViewportCrop } from './capture.js'
 import {
   computePixelDiff,
   drawAimMarkers,
@@ -4540,18 +4540,62 @@ async function capturePageImage(tab, metrics, request) {
 }
 
 /**
+ * Page function: the viewport geometry a region crop depends on, read in the
+ * extension's isolated world. Self-contained; exported for unit tests.
+ */
+export function captureGeometryPage() {
+  const visual = window.visualViewport
+  return {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: window.devicePixelRatio || 1,
+    visualScale: visual ? visual.scale : 1,
+    visualOffsetX: visual ? visual.offsetLeft : 0,
+    visualOffsetY: visual ? visual.offsetTop : 0,
+    scrollX: window.scrollX,
+    scrollY: window.scrollY,
+  }
+}
+
+/** Measure the capture geometry or refuse the region; never crop from a guess. */
+async function measureCaptureGeometry(tabId) {
+  try {
+    return await runInTab(tabId, captureGeometryPage, [], 1_000)
+  } catch (error) {
+    throw new BrowserError('CAPTURE_VIEWPORT_MISMATCH', `Could not re-measure the viewport around the region capture (${error instanceof Error ? error.message : String(error)}); no region was cropped. Take a fresh view and try again.`)
+  }
+}
+
+function refuseCaptureGeometryDrift(drift) {
+  if (!drift) return
+  throw new BrowserError('CAPTURE_VIEWPORT_MISMATCH', `The viewport the region was measured in changed around the capture (${drift}); no region was cropped. Take a fresh view, measure the region again, and retry.`)
+}
+
+/**
  * Region capture: take the whole viewport from the surface with no clip and no
  * captureBeyondViewport (which resizes the page and left Google Docs canvas
  * regions blank), then crop the requested viewport-CSS-px rectangle out of the
- * decoded bitmap. The crop refuses a bitmap that does not span the viewport at
- * one uniform scale instead of cropping a misplaced rectangle.
+ * decoded bitmap. `metrics` was measured before this debugger session, so the
+ * geometry is measured again inside it immediately before and after the
+ * capture: a resize (the debugger infobar), scale, pinch-zoom, or document
+ * scroll change against `metrics`, or between the two readings, refuses the
+ * region. The crop then refuses a bitmap that is not that viewport at its
+ * device scale, so a misplaced rectangle is never returned.
  * @param {chrome.tabs.Tab} tab
- * @param {{viewport: {width: number, height: number}}} metrics
+ * @param {{viewport: {width: number, height: number, dpr?: number}, scroll?: {container?: string, x?: number, y?: number}}} metrics
  * @param {{x: number, y: number, width: number, height: number}} region viewport CSS pixels
  */
 async function captureRegionImage(tab, metrics, region) {
   const started = performance.now()
+  const expected = {
+    width: metrics.viewport.width,
+    height: metrics.viewport.height,
+    dpr: metrics.viewport.dpr,
+    ...(metrics.scroll?.container === 'document' ? { scrollX: metrics.scroll.x ?? 0, scrollY: metrics.scroll.y ?? 0 } : {}),
+  }
   const viewportData = await withDebugger(tab.id, async () => {
+    const before = await measureCaptureGeometry(tab.id)
+    refuseCaptureGeometryDrift(captureGeometryDrift(expected, before))
     const captured = await pageScreenshotCommand(tab.id, {
       format: 'png',
       fromSurface: true,
@@ -4560,6 +4604,8 @@ async function captureRegionImage(tab, metrics, region) {
     if (typeof captured?.data !== 'string' || captured.data.length === 0) {
       throw new BrowserError('CAPTURE_EMPTY', 'Chrome returned an empty page capture')
     }
+    const after = await measureCaptureGeometry(tab.id)
+    refuseCaptureGeometryDrift(captureGeometryDrift(before, after))
     return captured.data
   })
   let bitmap
@@ -4734,6 +4780,9 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
   let resolved = {}
   let captured
   if (special) {
+    // Attach the turn's debugger lease to this tab before measuring, so any
+    // attach-time viewport change happens before the region is resolved.
+    if (request.scope === 'region') await prepareDebuggerRunTab(tab.id).catch(() => {})
     const labelStarted = performance.now()
     labelled = await labelAllFrames(tab.id, LABEL_LIMIT)
     metrics = labelled.metrics
