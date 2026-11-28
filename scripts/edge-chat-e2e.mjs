@@ -95,7 +95,7 @@ const labelledTyping = await evaluate(`(async () => { ${prefix}
 })()`)
 assert.ok(labelledTyping.composer, `composer label exists: ${JSON.stringify(labelledTyping.labels)}`)
 assert.equal(labelledTyping.typed.label, labelledTyping.composer.id)
-assert.equal(labelledTyping.typed.method, 'dom')
+assert.equal(labelledTyping.typed.method, 'trusted')
 assert.equal(labelledTyping.typed.afterChars, 'Which option?'.length)
 assert.equal(labelledTyping.changed, true)
 assert.equal(labelledTyping.state.text, 'Which option?')
@@ -192,5 +192,56 @@ const regionMismatch = await evaluate(`(async () => { ${prefix}
 assert.equal(regionMismatch.failure?.code, 'STALE_VIEW')
 assert.match(regionMismatch.failure.message, new RegExp(`coordinates fit view #${regionMismatch.normalView} \\(\\d+x\\d+ image\\)`, 'u'))
 console.log('PASS stale region error names the source view that fits the coordinates')
+
+const richEditorUrl = `${BASE}/rich-editor.html?run=${Date.now()}`
+const richEditor = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tabId, { url: '${richEditorUrl}' })
+  await new Promise(resolve => setTimeout(resolve, 700))
+  const readRich = async () => (await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: () => ({
+    model: window.richEditorState.model(),
+    sent: [...window.richEditorState.sent],
+    placeholderVisible: window.richEditorState.placeholderVisible(),
+    bypassMutations: window.richEditorState.untrustedOrBypassMutations,
+    beforeInputs: window.richEditorState.beforeInputEvents.length,
+  }) }))[0].result
+  const snap = await mod.execute('snapshot', { detail: 'fast' }, settings)
+  const box = snap.labels.find(label => label.role === 'textbox' && label.text.includes('Message #team-chat'))
+  if (!box) return { labels: snap.labels }
+  const bulletList = '**Weight Reduction**\\n- Cut flex wheels in half.\\n- Switch screws to aluminum.'
+  const typed = await mod.execute('type', { label: box.id, text: bulletList, view: 'none' }, settings)
+  const afterType = await readRich()
+  await mod.execute('press_key', { key: 'Enter', view: 'none' }, settings)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  const afterEnter = await readRich()
+  await mod.execute('type', { label: box.id, text: 'Draft line 1\\nDraft line 2', view: 'none' }, settings)
+  const replaced = await mod.execute('type', { label: box.id, text: 'Final A\\nFinal B', mode: 'replace', view: 'none' }, settings)
+  const afterReplace = await readRich()
+  const appended = await mod.execute('type', { label: box.id, text: '\\nFinal C', mode: 'append', submit: true, view: 'none' }, settings)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  const afterAppendSubmit = await readRich()
+  await mod.execute('type', { label: box.id, text: 'Clear me', view: 'none' }, settings)
+  const cleared = await mod.execute('type', { label: box.id, text: '', mode: 'replace', view: 'none' }, settings)
+  const afterClear = await readRich()
+  return { box, typed: typed.typed, changed: typed.changed, afterType, afterEnter, replaced: replaced.typed, afterReplace, appended: appended.typed, afterAppendSubmit, cleared: cleared.typed, clearedChanged: cleared.changed, afterClear }
+})()`)
+assert.ok(richEditor.box, `rich-editor textbox label exists: ${JSON.stringify(richEditor.labels)}`)
+assert.equal(richEditor.typed.method, 'trusted')
+assert.equal(richEditor.typed.beforeChars, 0)
+assert.equal(richEditor.changed, true)
+assert.equal(richEditor.afterType.placeholderVisible, false)
+assert.equal(richEditor.afterType.bypassMutations, 0)
+assert.equal(richEditor.afterType.sent.length, 0)
+assert.equal(richEditor.afterType.model, '**Weight Reduction**\n- Cut flex wheels in half.\n- Switch screws to aluminum.')
+assert.equal(richEditor.afterEnter.sent.length, 1)
+assert.equal(richEditor.afterEnter.sent[0], '**Weight Reduction**\n- Cut flex wheels in half.\n- Switch screws to aluminum.')
+assert.equal(richEditor.afterReplace.model, 'Final A\nFinal B')
+assert.equal(richEditor.afterAppendSubmit.sent.length, 2)
+assert.equal(richEditor.afterAppendSubmit.sent[1], 'Final A\nFinal B\nFinal C')
+assert.equal(richEditor.afterAppendSubmit.bypassMutations, 0)
+assert.equal(richEditor.afterClear.model, '')
+assert.equal(richEditor.afterClear.placeholderVisible, true)
+assert.equal(richEditor.cleared.afterChars, 0)
+assert.equal(richEditor.clearedChanged, true)
+console.log('PASS beforeinput-driven rich-text composer types multiline via trusted input, hides placeholder, and sends cleanly')
 
 panel.close()

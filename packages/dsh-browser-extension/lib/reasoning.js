@@ -207,21 +207,37 @@ const EFFORT_RANK = new Map([
   ['max', 6],
 ])
 
+const REPORTED_LABEL = /^\s*(?:\*{1,2}|_{1,2}|#+\s*)?(DONE|PARTIAL|BLOCKED)(?:\*{1,2}|_{1,2})?(?=$|[\s:.,;—–\-/()])/iu
+
+/**
+ * Extract the leading reported completion label (`DONE`, `PARTIAL`, or
+ * `BLOCKED`) from a final assistant message, or `undefined` when absent.
+ * @param {unknown} text
+ * @returns {'DONE'|'PARTIAL'|'BLOCKED'|undefined}
+ */
+export function reportedOutcomeLabel(text) {
+  const match = REPORTED_LABEL.exec(String(text ?? ''))
+  return match ? /** @type {'DONE'|'PARTIAL'|'BLOCKED'} */ (match[1].toUpperCase()) : undefined
+}
+
 /**
  * Prevent `auto` reasoning from dropping to `minimal` (or dropping `inspect`
- * below an interrupted `medium` turn) right after the user aborts a running
- * turn to redirect the agent, unless the new prompt is trivial, a reactive game
- * burst, a confirmation tag, or an explicit instruction to stop thinking.
+ * below a preceding `medium` turn) right after a user-aborted turn or an
+ * incomplete (`PARTIAL`/`BLOCKED`) turn, unless the new prompt is trivial,
+ * a reactive game burst, a confirmation tag, or an explicit instruction to
+ * stop thinking.
  * @param {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'} effort
  * @param {TurnClass} classification
  * @param {string | undefined} interruptedEffort
  * @param {string} [promptText]
+ * @param {'aborted'|'interrupted'|'partial'|'blocked'} [reason]
  * @returns {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'}
  */
-export function applyInterruptedEffortFloor(effort, classification, interruptedEffort, promptText = '') {
+export function applyInterruptedEffortFloor(effort, classification, interruptedEffort, promptText = '', reason = 'aborted') {
   const prevRank = EFFORT_RANK.get(interruptedEffort)
   const nextRank = EFFORT_RANK.get(effort)
-  if (prevRank === undefined || nextRank === undefined || prevRank < 2) return effort
+  const minPrevRank = reason === 'partial' || reason === 'blocked' ? 1 : 2
+  if (prevRank === undefined || nextRank === undefined || prevRank < minPrevRank) return effort
   if (classification === 'trivial' || classification === 'rapid') return effort
   const raw = String(promptText ?? '')
   if (HAS_USER_CONFIRM_TAG.test(raw)) return effort

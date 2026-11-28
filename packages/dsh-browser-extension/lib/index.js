@@ -20,7 +20,7 @@ import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
 import { buildFullHeaderLines, ViewDeltaTracker } from './view-delta.js'
 import { planImageOffload, planMidTurnOffload } from './image-budget.js'
-import { applyInterruptedEffortFloor, classifyPrompt, effortFor, escalateEffort, shouldEscalate } from './reasoning.js'
+import { applyInterruptedEffortFloor, classifyPrompt, effortFor, escalateEffort, reportedOutcomeLabel, shouldEscalate } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
 import { createOsClipboard, detectImageMime, OS_CLIPBOARD_MAX_BYTES } from './os-clipboard.js'
 import { createPlanRuntime } from './plan-runtime.js'
@@ -4539,8 +4539,10 @@ export function apply(ctx, config = {}) {
     const noProgressByTurn = new Map()
     /** @type {Map<string, any>} live agent handle by session id for pre-step model selection */
     const agentBySession = new Map()
-    /** @type {Map<string, string>} effort of an immediately preceding user-aborted turn per session */
+    /** @type {Map<string, { effort: string, reason: 'aborted'|'interrupted'|'partial'|'blocked' }>} effort of an immediately preceding aborted or PARTIAL/BLOCKED turn per session */
     const interruptedEffortBySession = new Map()
+    /** @type {Map<string, { turn: number, label: 'DONE'|'PARTIAL'|'BLOCKED'|undefined }>} latest final assistant completion label per session */
+    const lastAssistantLabelBySession = new Map()
     const rememberSessionAgent = (sessionId, agent) => {
       if (sessionId === undefined || agent === undefined || agent === null) return
       agentBySession.set(sessionId, agent)
@@ -4559,10 +4561,10 @@ export function apply(ctx, config = {}) {
         const prompt = bridge.turnContext?.prompt ?? claimed ?? lastPromptBySession.get(sessionId) ?? ''
         const classification = classifyPrompt(prompt)
         effort = effortFor(reasoningPolicy, classification)
-        const interruptedEffort = interruptedEffortBySession.get(sessionId)
+        const carry = interruptedEffortBySession.get(sessionId)
         interruptedEffortBySession.delete(sessionId)
-        if (reasoningPolicy === 'auto' && interruptedEffort !== undefined) {
-          effort = applyInterruptedEffortFloor(effort, classification, interruptedEffort, prompt)
+        if (reasoningPolicy === 'auto' && carry !== undefined) {
+          effort = applyInterruptedEffortFloor(effort, classification, carry.effort, prompt, carry.reason)
         }
         effortByTurn.set(key, effort)
         if (effortByTurn.size > 200) {
@@ -4573,7 +4575,7 @@ export function apply(ctx, config = {}) {
           policy: reasoningPolicy,
           classification,
           effort,
-          ...(interruptedEffort !== undefined ? { interruptedEffort } : {}),
+          ...(carry !== undefined ? { interruptedEffort: carry.effort, carryReason: carry.reason } : {}),
           promptChars: prompt.length,
         }, 'info')
         bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification, effort })
@@ -4752,6 +4754,7 @@ export function apply(ctx, config = {}) {
             const sid = String(session.id)
             docsBlockBySession.delete(sid)
             interruptedEffortBySession.delete(sid)
+            lastAssistantLabelBySession.delete(sid)
           }
           return
         }
@@ -4790,6 +4793,17 @@ export function apply(ctx, config = {}) {
           const noToolCall = isRecord(data.message) && !blocks.some(block => isRecord(block) && typeof block.type === 'string' && block.type.includes('tool'))
           const leakedCall = noToolCall && (texts.some(text => LEAKED_TOOL_CALL.test(text))
             ? 'markup' : texts.every(text => text.trim().length === 0) && !reachedMaxTokensStep(data) && !sessionsWithToolCalls.has(sessionId) ? 'empty' : undefined)
+          if (noToolCall && !leakedCall) {
+            const finalText = texts.map(text => text.trim()).filter(Boolean).join('\n')
+            if (finalText.length > 0) {
+              lastAssistantLabelBySession.delete(sessionId)
+              lastAssistantLabelBySession.set(sessionId, { turn, label: reportedOutcomeLabel(finalText) })
+              if (lastAssistantLabelBySession.size > 50) {
+                const oldest = lastAssistantLabelBySession.keys().next().value
+                if (oldest !== undefined) lastAssistantLabelBySession.delete(oldest)
+              }
+            }
+          }
           if (leakedCall) {
             leakedCallBySession.set(sessionId, { turn, step: Number.isSafeInteger(data.step) ? data.step : 0, kind: leakedCall })
           } else {
@@ -4843,9 +4857,15 @@ export function apply(ctx, config = {}) {
           if (sessionId !== undefined && Number.isSafeInteger(turn)) {
             const endKind = event.data?.reason?.kind
             const endedEffort = effortByTurn.get(`${sessionId}:${turn}`)
-            if ((endKind === 'aborted' || endKind === 'interrupted') && endedEffort !== undefined) {
+            const lastLabelEntry = lastAssistantLabelBySession.get(sessionId)
+            if (lastLabelEntry?.turn === turn) lastAssistantLabelBySession.delete(sessionId)
+            const reportedLabel = lastLabelEntry?.turn === turn ? lastLabelEntry.label : undefined
+            const carryReason = (endKind === 'aborted' || endKind === 'interrupted')
+              ? endKind
+              : (reportedLabel === 'PARTIAL' ? 'partial' : reportedLabel === 'BLOCKED' ? 'blocked' : undefined)
+            if (carryReason !== undefined && endedEffort !== undefined) {
               interruptedEffortBySession.delete(sessionId)
-              interruptedEffortBySession.set(sessionId, endedEffort)
+              interruptedEffortBySession.set(sessionId, { effort: endedEffort, reason: carryReason })
               if (interruptedEffortBySession.size > 50) {
                 const oldest = interruptedEffortBySession.keys().next().value
                 if (oldest !== undefined) interruptedEffortBySession.delete(oldest)

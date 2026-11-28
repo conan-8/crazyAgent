@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyInterruptedEffortFloor, autoEffort, classifyPrompt, effortFor, escalateEffort, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
+import { applyInterruptedEffortFloor, autoEffort, classifyPrompt, effortFor, escalateEffort, reportedOutcomeLabel, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
 
 test('strips wrapped context headers before classifying', () => {
   const text = [
@@ -501,6 +501,41 @@ test('mid-task process pushbacks, agent-tool redirects, wheres queries, and inte
   )
   assert.equal(
     applyInterruptedEffortFloor('minimal', 'act', 'medium', '<user_confirmation decision="approve" action="Submit"/>'),
+    'minimal',
+  )
+})
+
+test('reportedOutcomeLabel parses DONE/PARTIAL/BLOCKED prefixes and incomplete-turn floor keeps repair prompts off minimal', () => {
+  assert.equal(reportedOutcomeLabel('DONE\n- updated the doc'), 'DONE')
+  assert.equal(reportedOutcomeLabel('**PARTIAL** — equation still plain text'), 'PARTIAL')
+  assert.equal(reportedOutcomeLabel('  BLOCKED: login required'), 'BLOCKED')
+  assert.equal(reportedOutcomeLabel('Partially done, still checking'), undefined)
+  assert.equal(reportedOutcomeLabel(''), undefined)
+
+  // PARTIAL / BLOCKED follow-ups lift repair imperatives off minimal (even if
+  // the failed turn itself ran at minimal), while trivial/rapid/anti-think/confirm stay minimal.
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', 'fix all the issues. dont return once theyr all fixed. redo things that you dont wanna fix', 'partial'),
+    'low',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('low', 'inspect', 'medium', 'check what is still missing', 'partial'),
+    'medium',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'minimal', 'retry the send now', 'blocked'),
+    'low',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'minimal', 'retry the send now', 'aborted'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'trivial', 'medium', 'thanks', 'partial'),
+    'minimal',
+  )
+  assert.equal(
+    applyInterruptedEffortFloor('minimal', 'act', 'medium', 'no just do dont think', 'blocked'),
     'minimal',
   )
 })

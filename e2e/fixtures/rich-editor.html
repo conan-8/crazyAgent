@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>crazyAgent Rich Editor Fixture (beforeinput-driven)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px; min-height: 100vh; background: #1e1f22; color: #f2f3f5; font: 15px/1.45 system-ui, sans-serif; }
+    main { max-width: 720px; margin: 0 auto; display: grid; gap: 18px; }
+    #messages { min-height: 120px; padding: 14px; border-radius: 10px; background: #2b2d31; white-space: pre-wrap; }
+    #composer-wrap { position: relative; padding: 12px 14px; border-radius: 10px; background: #383a40; }
+    #placeholder { position: absolute; left: 14px; top: 12px; color: #949ba4; pointer-events: none; user-select: none; }
+    #placeholder[hidden] { display: none; }
+    #editor { min-height: 44px; outline: none; white-space: pre-wrap; word-break: break-word; }
+    #editor [data-slate-node="element"] { min-height: 20px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>#team-chat</h1>
+    <div id="messages">No messages yet.</div>
+    <div id="composer-wrap">
+      <div id="placeholder" aria-hidden="true">Message #team-chat</div>
+      <div id="editor" role="textbox" contenteditable="true" aria-label="Message #team-chat" data-slate-editor="true" data-slate-node="value"></div>
+    </div>
+  </main>
+  <script>
+    const editor = document.getElementById('editor')
+    const placeholder = document.getElementById('placeholder')
+    const messages = document.getElementById('messages')
+    let model = ''
+    let allSelected = false
+    const state = window.richEditorState = {
+      model: () => model,
+      sent: [],
+      beforeInputEvents: [],
+      untrustedOrBypassMutations: 0,
+      placeholderVisible: () => !placeholder.hidden,
+    }
+
+    let observer
+    function render(caretAtEnd = true) {
+      placeholder.hidden = model.length > 0
+      editor.replaceChildren()
+      const lines = model.length === 0 ? [''] : model.split('\n')
+      let lastNode = null
+      for (const line of lines) {
+        const block = document.createElement('div')
+        block.dataset.slateNode = 'element'
+        const textWrap = document.createElement('span')
+        textWrap.dataset.slateNode = 'text'
+        const leaf = document.createElement('span')
+        leaf.dataset.slateLeaf = 'true'
+        if (line.length === 0) {
+          const zw = document.createElement('span')
+          zw.dataset.slateZeroWidth = 'n'
+          zw.dataset.slateLength = '0'
+          const t = document.createTextNode('\uFEFF')
+          zw.append(t, document.createElement('br'))
+          leaf.append(zw)
+          lastNode = t
+        } else {
+          const s = document.createElement('span')
+          s.dataset.slateString = 'true'
+          const t = document.createTextNode(line)
+          s.append(t)
+          leaf.append(s)
+          lastNode = t
+        }
+        textWrap.append(leaf)
+        block.append(textWrap)
+        editor.append(block)
+      }
+      if (caretAtEnd && document.activeElement === editor && lastNode) {
+        const sel = window.getSelection()
+        const range = document.createRange()
+        const offset = lastNode.nodeValue === '\uFEFF' ? 1 : lastNode.nodeValue.length
+        range.setStart(lastNode, offset)
+        range.collapse(true)
+        sel?.removeAllRanges()
+        sel?.addRange(range)
+      }
+      observer?.takeRecords()
+    }
+
+    observer = new MutationObserver(records => {
+      if (records.length > 0) state.untrustedOrBypassMutations += records.length
+    })
+    observer.observe(editor, { childList: true, subtree: true, characterData: true })
+
+    editor.addEventListener('keydown', event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+        event.preventDefault()
+        allSelected = true
+        return
+      }
+      if (event.key === 'End' && event.ctrlKey || (event.key === 'ArrowDown' && event.metaKey)) {
+        event.preventDefault()
+        allSelected = false
+        render(true)
+        return
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault()
+        const trimmed = model.trim()
+        if (!trimmed) return
+        state.sent.push(model)
+        messages.textContent = state.sent.join('\n---\n')
+        model = ''
+        allSelected = false
+        render(true)
+        return
+      }
+      if (event.key === 'Enter' && event.shiftKey) {
+        event.preventDefault()
+        if (allSelected) { model = ''; allSelected = false }
+        model += '\n'
+        render(true)
+      }
+    })
+
+    editor.addEventListener('beforeinput', event => {
+      state.beforeInputEvents.push({
+        isTrusted: event.isTrusted,
+        inputType: event.inputType,
+        data: event.data,
+      })
+      event.preventDefault()
+      if (!event.isTrusted) return
+      if (event.inputType === 'deleteContentBackward') {
+        if (allSelected) {
+          model = ''
+          allSelected = false
+        } else {
+          model = model.slice(0, -1)
+        }
+        render(true)
+        return
+      }
+      if (event.inputType === 'insertLineBreak') {
+        if (allSelected) { model = ''; allSelected = false }
+        model += '\n'
+        render(true)
+        return
+      }
+      if (event.inputType === 'insertText') {
+        if (allSelected) { model = ''; allSelected = false }
+        model += String(event.data ?? '')
+        render(true)
+      }
+    })
+
+    render(false)
+  </script>
+</body>
+</html>

@@ -7179,3 +7179,56 @@ test('Auto reasoning preserves effort across user-aborted turns and resets once 
 
   await waitFor(() => logEvents.filter(event => event.type === 'reasoning.policy').length === 4)
 })
+
+test('Auto reasoning keeps effort floor after PARTIAL or BLOCKED final replies and resets after DONE', async t => {
+  const { server, url, logEvents } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, reasoningPolicy: 'auto' })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'minimal' }
+  const session = { id: 'session-partial-floor', surface: { nodes: [] } }
+  const agent = {
+    session,
+    model: {
+      current: () => ({ ...activeModel }),
+      select: selection => { activeModel = { ...selection } },
+    },
+  }
+  const claimed = fake.listeners.get('agent/inbox/claimed')
+  const onEvent = fake.listeners.get('session/event')
+
+  // Turn 1: medium synthesis turn ends with a PARTIAL reply.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'Plan and write a detailed report with every section and equation' }] }, turn: 1 })
+  assert.equal(activeModel.reasoningEffort, 'medium')
+  onEvent(session, { type: 'assistant/message', data: { turn: 1, step: 3, message: { content: [{ type: 'text', text: 'PARTIAL\n- Done: headings\n- Left: equation' }] } } })
+  onEvent(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+  // Turn 2: repair act prompt ("fix all the issues...") must NOT drop to minimal; ends BLOCKED.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'fix all the issues. dont return once theyr all fixed. redo things that you dont wanna fix' }] }, turn: 2 })
+  assert.equal(activeModel.reasoningEffort, 'low')
+  onEvent(session, { type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: 'BLOCKED: waiting on sign-in' }] } } })
+  onEvent(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+
+  // Turn 3: follow-up after BLOCKED stays at low, and finishes DONE (overwriting an earlier PARTIAL mid-turn message).
+  claimed({ agent, message: { content: [{ type: 'text', text: 'continue now' }] }, turn: 3 })
+  assert.equal(activeModel.reasoningEffort, 'low')
+  onEvent(session, { type: 'assistant/message', data: { turn: 3, step: 1, message: { content: [{ type: 'text', text: 'PARTIAL: checking' }, { type: 'tool-call', name: 'browser_screenshot' }] } } })
+  onEvent(session, { type: 'assistant/message', data: { turn: 3, step: 2, message: { content: [{ type: 'text', text: 'DONE\n- All issues fixed and verified.' }] } } })
+  onEvent(session, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+
+  // Turn 4: after DONE, normal short act returns to minimal with zero overhead.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'scroll down' }] }, turn: 4 })
+  assert.equal(activeModel.reasoningEffort, 'minimal')
+
+  await waitFor(() => logEvents.filter(event => event.type === 'reasoning.policy').length === 4)
+  const policies = logEvents.filter(event => event.type === 'reasoning.policy')
+  assert.equal(policies[1].data.carryReason, 'partial')
+  assert.equal(policies[2].data.carryReason, 'blocked')
+  assert.equal(policies[3].data.carryReason, undefined)
+})

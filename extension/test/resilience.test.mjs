@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   captureVisibleTab,
+  clickLabelled,
   formatLabelsHint,
   formatTabCandidates,
   isAmbiguousTabMatch,
@@ -756,4 +757,152 @@ test('sameLabelRegistryUrl tolerates Google Docs heading/bookmark hash updates w
   // Ordinary hash-routed SPAs stay strictly exact.
   assert.equal(sameLabelRegistryUrl('https://app.example.com/#/inbox', 'https://app.example.com/#/sent'), false)
   assert.equal(sameLabelRegistryUrl('https://app.example.com/#/inbox', 'https://app.example.com/#/inbox'), true)
+})
+
+test('waitForPaint settles a newly mounted modal iframe on load once and skips already-settled or tiny iframes', async t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    modalIframes: globalThis.__crazyagentModalIframes,
+  }
+  t.after(() => {
+    globalThis.window = prev.window
+    globalThis.document = prev.document
+    globalThis.getComputedStyle = prev.getComputedStyle
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame
+    globalThis.__crazyagentModalIframes = prev.modalIframes
+  })
+  globalThis.__crazyagentModalIframes = undefined
+  globalThis.window = { innerWidth: 1280, innerHeight: 800 }
+  globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
+
+  const listeners = new Set()
+  let src = 'https://modal.example.test/share'
+  let visible = true
+  const modalIframe = {
+    tagName: 'IFRAME',
+    getAttribute: name => (name === 'src' ? src : null),
+    closest: sel => (sel.includes('dialog') ? {} : null),
+    getBoundingClientRect: () => (visible ? { left: 300, top: 150, right: 900, bottom: 600, width: 600, height: 450 } : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    addEventListener: (type, fn) => { if (type === 'load') listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === 'load') listeners.delete(fn) },
+  }
+  const tinyIframe = {
+    tagName: 'IFRAME',
+    getAttribute: () => 'https://tracker.example.test/pixel',
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }),
+    addEventListener: () => { throw new Error('tiny iframe must not be awaited') },
+  }
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto' })
+  globalThis.document = {
+    activeElement: null,
+    documentElement: {},
+    querySelectorAll: sel => (sel === 'iframe' ? [tinyIframe, modalIframe] : []),
+  }
+
+  // First call waits for the newly mounted modal iframe's load event (+ short paint grace).
+  let resolved = false
+  const firstWait = waitForPaint(120).then(() => { resolved = true })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(resolved, false, 'must wait for newly mounted modal iframe load')
+  assert.equal(listeners.size, 1)
+  for (const fn of [...listeners]) fn()
+  await firstWait
+  assert.equal(listeners.size, 0, 'load listener is cleaned up on settle')
+
+  // Second call on the same already-settled modal iframe skips the modal wait immediately.
+  const secondStart = Date.now()
+  await waitForPaint(120)
+  assert.ok(Date.now() - secondStart < 80, 'already-settled modal iframe adds no wait')
+  assert.equal(listeners.size, 0)
+
+  // Re-opening after hiding or changing src settles again.
+  visible = false
+  await waitForPaint(120)
+  visible = true
+  src = 'https://modal.example.test/share?v=2'
+  let thirdResolved = false
+  const thirdWait = waitForPaint(120).then(() => { thirdResolved = true })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(thirdResolved, false, 'reopened modal iframe with new src waits for load again')
+  for (const fn of [...listeners]) fn()
+  await thirdWait
+})
+
+test('clickLabelled OBSCURED gives a loading-iframe hint instead of advising Escape when covered by an unlabelled iframe', async t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    ShadowRoot: globalThis.ShadowRoot,
+    crazyagent: globalThis.__crazyagent,
+  }
+  t.after(() => {
+    globalThis.window = prev.window
+    globalThis.document = prev.document
+    globalThis.location = prev.location
+    globalThis.getComputedStyle = prev.getComputedStyle
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame
+    globalThis.ShadowRoot = prev.ShadowRoot
+    globalThis.__crazyagent = prev.crazyagent
+  })
+  globalThis.ShadowRoot = class {}
+  globalThis.window = { innerWidth: 1280, innerHeight: 800 }
+  globalThis.location = { href: 'https://app.example.test/doc' }
+  globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+
+  const button = {
+    tagName: 'BUTTON',
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140, width: 100, height: 40 }),
+    contains: () => false,
+    closest: () => null,
+    getRootNode: () => globalThis.document,
+  }
+  let coverEl = {
+    tagName: 'IFRAME',
+    getAttribute: () => null,
+    contains: () => false,
+    parentElement: null,
+    getRootNode: () => globalThis.document,
+  }
+  globalThis.document = {
+    title: 'Doc',
+    body: { innerText: 'Doc' },
+    documentElement: { scrollTop: 0 },
+    scrollingElement: { scrollTop: 0 },
+    querySelectorAll: () => [],
+    elementFromPoint: () => coverEl,
+  }
+  globalThis.__crazyagent = {
+    byId: new Map([[5, button]]),
+    infoById: new Map([[5, { tag: 'button', role: 'button', text: 'Share' }]]),
+    idsByElement: new Map([[button, 5]]),
+  }
+
+  const iframeRes = await clickLabelled(5, null, { phase: 'prepare' })
+  assert.equal(iframeRes.ok, false)
+  assert.equal(iframeRes.code, 'OBSCURED')
+  assert.match(iframeRes.message, /covering <iframe> may be a dialog or overlay that is still loading/iu)
+  assert.match(iframeRes.message, /before pressing Escape/iu)
+
+  coverEl = {
+    tagName: 'DIV',
+    getAttribute: () => null,
+    contains: () => false,
+    parentElement: null,
+    getRootNode: () => globalThis.document,
+  }
+  const divRes = await clickLabelled(5, null, { phase: 'prepare' })
+  assert.equal(divRes.ok, false)
+  assert.equal(divRes.code, 'OBSCURED')
+  assert.match(divRes.message, /Dismiss the overlay \(Escape or its close control\)/iu)
 })
