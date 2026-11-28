@@ -80,6 +80,7 @@ const SUITES = [
   { name: 'background', script: 'edge-background-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180 },
   { name: 'drag', script: 'edge-drag-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 300, env: { HEADLESS: '1' } },
   { name: 'cursor', script: 'edge-cursor-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180 },
+  { name: 'region', script: 'edge-region-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180, env: { HEADLESS: '1' }, note: 'fixture evidence for region-capture pixels on a Docs-like canvas; not Google Docs acceptance' },
 ]
 
 const EXCLUDED = [

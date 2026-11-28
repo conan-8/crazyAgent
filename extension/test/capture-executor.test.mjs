@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanImageFor, execute } from '../sidepanel/browser.js'
+import { cleanImageFor, EQUATION_KEYS_MAX_CHARS, equationToolbarActivePage, execute, planEquationKeys } from '../sidepanel/browser.js'
 
 let nextTabId = 4_000
 
@@ -16,6 +16,8 @@ function fakeCaptureBrowser(t, {
   windowState = 'normal',
   captureFailure,
   debuggerFailure,
+  dpr = 1,
+  unclippedBitmap,
 } = {}) {
   const previous = {
     chrome: globalThis.chrome,
@@ -27,23 +29,47 @@ function fakeCaptureBrowser(t, {
   const scripts = []
   const stored = new Map()
   const state = { visibleCaptureCalls: 0, focusCalls: 0 }
+  const draws = []
   let bitmap = { width: 800, height: 600 }
   const metrics = () => ({
     title: tab.title,
     url: tab.url,
     readyState: 'complete',
-    viewport: { width: 800, height: 600, dpr: 1 },
+    viewport: { width: 800, height: 600, dpr },
     scroll: { x: 0, y: scrollY, maxX: 0, maxY: Math.max(0, pageHeight - 600), container: 'document', pageHeight, pageWidth, atTop: scrollY === 0, atBottom: false },
     fingerprint: { url: tab.url, title: tab.title, scrollX: 0, scrollY, textLen: 0, active: '', layout: [] },
     labels: [],
     knownLabels: [],
     surfaces: [],
   })
-  globalThis.createImageBitmap = async () => ({ ...bitmap, close: () => {} })
+  // A PNG the executor encodes from its own canvas carries its pixel size in
+  // the blob so the next decode reports the cropped dimensions.
+  globalThis.createImageBitmap = async blob => {
+    const encoded = /^fake-png:(\d+)x(\d+)$/u.exec(blob && typeof blob.text === 'function' ? await blob.text() : '')
+    return encoded
+      ? { width: Number(encoded[1]), height: Number(encoded[2]), close: () => {} }
+      : { ...bitmap, close: () => {} }
+  }
   globalThis.OffscreenCanvas = class {
     constructor(width, height) { this.width = width; this.height = height }
-    getContext() { return { drawImage: () => {}, imageSmoothingEnabled: true, imageSmoothingQuality: 'medium', save() {}, restore() {}, scale() {}, strokeRect() {}, fillRect() {}, fillText() {}, measureText: () => ({ width: 8 }) } }
-    async convertToBlob({ type }) { return new Blob(['display-image'], { type }) }
+    getContext() {
+      const canvas = this
+      return {
+        drawImage: (source, ...rect) => draws.push({ canvas: { width: canvas.width, height: canvas.height }, source: { width: source.width, height: source.height }, rect }),
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: 'medium',
+        save() {},
+        restore() {},
+        scale() {},
+        strokeRect() {},
+        fillRect() {},
+        fillText() {},
+        measureText: () => ({ width: 8 }),
+      }
+    }
+    async convertToBlob({ type }) {
+      return new Blob([type === 'image/png' ? `fake-png:${this.width}x${this.height}` : 'display-image'], { type })
+    }
   }
   globalThis.chrome = {
     windows: {
@@ -87,9 +113,9 @@ function fakeCaptureBrowser(t, {
         commands.push({ method, params })
         if (method === 'Page.getLayoutMetrics') return { cssContentSize: { width: pageWidth, height: pageHeight } }
         if (method === 'Page.captureScreenshot') {
-          const width = params.clip?.width ?? 800
-          const height = params.clip?.height ?? 600
-          bitmap = { width, height }
+          bitmap = params.clip
+            ? { width: params.clip.width, height: params.clip.height }
+            : (unclippedBitmap ?? { width: 800 * dpr, height: 600 * dpr })
           return { data: 'iVBORw==' }
         }
         return {}
@@ -108,8 +134,10 @@ function fakeCaptureBrowser(t, {
     globalThis.createImageBitmap = previous.createImageBitmap
     globalThis.OffscreenCanvas = previous.OffscreenCanvas
   })
-  return { commands, scripts, stored, state }
+  return { commands, scripts, stored, state, draws }
 }
+
+const cropDraws = fake => fake.draws.filter(draw => draw.rect.length === 8)
 
 test('full-page capture stores a clean PNG without creating a viewport coordinate basis', async t => {
   const fake = fakeCaptureBrowser(t, { scrollY: 100 })
@@ -136,20 +164,66 @@ test('full-page capture stores a clean PNG without creating a viewport coordinat
   assert.equal(read.text, undefined)
 })
 
-test('region capture maps current-view image coordinates into page clip coordinates', async t => {
+test('region capture crops current-view image coordinates out of an unclipped viewport capture', async t => {
   const fake = fakeCaptureBrowser(t, { scrollY: 100 })
   const initial = await execute('snapshot', {}, {})
   const result = await execute('snapshot', {
     scope: 'region', region: { x: 100, y: 50, width: 200, height: 100 }, view_id: initial.viewId, to_clipboard: true,
   }, {})
   const capture = fake.commands.find(command => command.method === 'Page.captureScreenshot')
-  assert.deepEqual(capture.params.clip, { x: 100, y: 150, width: 200, height: 100, scale: 1 })
+  assert.deepEqual(capture.params, { format: 'png', fromSurface: true, captureBeyondViewport: false })
+  assert.deepEqual(cropDraws(fake), [{
+    canvas: { width: 200, height: 100 },
+    source: { width: 800, height: 600 },
+    rect: [100, 50, 200, 100, 0, 0, 200, 100],
+  }], 'the requested viewport rectangle is cut out of the whole-viewport bitmap, with no document scroll added')
   assert.equal(result.capture.scope, 'region')
   assert.deepEqual(result.capture.region, { x: 100, y: 50, width: 200, height: 100 })
+  assert.equal(result.capture.cssWidth, 200)
+  assert.equal(result.capture.cssHeight, 100)
   assert.equal(result.basis.viewId, initial.viewId)
   assert.equal(result.viewId, undefined)
   assert.equal(result.clipboard.width, 200)
   assert.equal(result.clipboard.height, 100)
+})
+
+test('region capture crops device pixels on a high-DPI viewport and keeps CSS-pixel region metadata', async t => {
+  const fake = fakeCaptureBrowser(t, { dpr: 2 })
+  const result = await execute('snapshot', {
+    scope: 'region', region: { x: 100, y: 50, width: 200, height: 100 }, space: 'css', to_clipboard: true,
+  }, {})
+  assert.deepEqual(cropDraws(fake), [{
+    canvas: { width: 400, height: 200 },
+    source: { width: 1_600, height: 1_200 },
+    rect: [200, 100, 400, 200, 0, 0, 400, 200],
+  }])
+  assert.deepEqual(result.capture.region, { x: 100, y: 50, width: 200, height: 100 })
+  assert.equal(result.capture.cssWidth, 200)
+  assert.equal(result.capture.cssHeight, 100)
+  assert.equal(result.clipboard.width, 400)
+  assert.equal(result.clipboard.height, 200)
+})
+
+test('region loupe is built from the cropped region, not the whole viewport capture', async t => {
+  const fake = fakeCaptureBrowser(t)
+  const result = await execute('snapshot', { scope: 'region', region: { x: 100, y: 50, width: 200, height: 100 }, space: 'css' }, {})
+  assert.equal(result.capture.scope, 'region')
+  assert.equal(result.capture.coordGrid.kind, 'region')
+  assert.equal(result.capture.coordGrid.space, 'css')
+  assert.ok(result.capture.coordGrid.zoom > 1, 'a 200x100 crop is magnified, which a whole 800x600 source would not be')
+  const loupeSources = fake.draws.filter(draw => draw.source.width === 200 && draw.source.height === 100)
+  assert.ok(loupeSources.length > 0, 'the loupe draws the 200x100 crop')
+  assert.equal(fake.draws.some(draw => draw.source.width === 800 && draw.source.height === 600 && draw.canvas.width > 800), false)
+})
+
+test('region capture refuses a bitmap that does not span the viewport at one scale and stores nothing', async t => {
+  const fake = fakeCaptureBrowser(t, { unclippedBitmap: { width: 800, height: 300 } })
+  await assert.rejects(
+    execute('snapshot', { scope: 'region', region: { x: 100, y: 50, width: 200, height: 100 }, space: 'css', to_clipboard: true }, {}),
+    error => error.code === 'CAPTURE_VIEWPORT_MISMATCH',
+  )
+  assert.equal(cropDraws(fake).length, 0, 'nothing is cropped from a mismatched capture')
+  await assert.rejects(execute('clipboard', { action: 'read' }, {}), /virtual clipboard is empty/u)
 })
 
 test('focused window keeps the fast visible-tab viewport capture', async t => {
@@ -383,6 +457,145 @@ test('H1-B + H4: unlabelled type on Google Docs canvas stays UNVERIFIED and neve
   )
 })
 
+// A Google Docs canvas tab whose probes report focus on the hidden event
+// target, so unlabelled typing takes the canvas path. `equation` controls the
+// equation-toolbar probe: true/false answers it, 'throw' fails it.
+function fakeDocsCanvasTyping(t, { equation }) {
+  const fake = fakeCaptureBrowser(t, { focused: true })
+  const docsUrl = 'https://docs.google.com/document/d/abc789/edit'
+  const docsTab = { id: nextTabId++, windowId: 1, active: true, title: 'Equation - Google Docs', url: docsUrl, status: 'complete' }
+  globalThis.chrome.tabs.query = async () => [{ ...docsTab }]
+  globalThis.chrome.tabs.get = async () => ({ ...docsTab })
+  const equationProbes = []
+  const origExec = globalThis.chrome.scripting.executeScript
+  globalThis.chrome.scripting.executeScript = async request => {
+    const name = request.func?.name
+    if (name === 'waitForPaint') return [{ result: {} }]
+    if (name === 'equationToolbarActivePage') {
+      equationProbes.push(name)
+      if (equation === 'throw') throw new Error('probe failed')
+      return [{ result: { active: equation === true, found: equation === true ? ['greek letters', 'relations', 'arrows'] : [] } }]
+    }
+    if (name === 'contentProbePage') {
+      return [{
+        frameId: 0,
+        result: {
+          url: docsUrl,
+          title: docsTab.title,
+          textLen: 100,
+          mutations: 0,
+          observing: false,
+          focus: { tag: 'iframe', type: '', readable: false, measurable: false, isCanvasProxyIframe: true, hasFocus: true, chars: 0, preview: '' },
+        },
+      }]
+    }
+    const out = await origExec(request)
+    if (name === 'labelPage' || name === 'pageMetrics') {
+      out[0].result.url = docsUrl
+      out[0].result.title = docsTab.title
+    }
+    return out
+  }
+  return { fake, equationProbes }
+}
+
+const keyEvents = fake => fake.commands.filter(c => c.method === 'Input.dispatchKeyEvent').map(c => c.params)
+
+test('Docs equation toolbar: unlabelled type is sent as per-character key events so ^ can become a superscript', async t => {
+  const { fake, equationProbes } = fakeDocsCanvasTyping(t, { equation: true })
+  const result = await execute('type', { text: 'x^2', view: 'full' }, {})
+  assert.equal(equationProbes.length, 1)
+  assert.equal(fake.commands.filter(c => c.method === 'Input.insertText').length, 0, 'no insertText while the equation toolbar is active')
+  const events = keyEvents(fake)
+  assert.deepEqual(events.map(e => [e.type, e.key]), [
+    ['keyDown', 'x'], ['keyUp', 'x'],
+    ['keyDown', '^'], ['keyUp', '^'],
+    ['keyDown', '2'], ['keyUp', '2'],
+  ])
+  assert.deepEqual(events.filter(e => e.type === 'keyDown').map(e => e.text), ['x', '^', '2'])
+  const caret = events.filter(e => e.key === '^')
+  assert.ok(caret.every(e => e.modifiers === 8 && e.code === 'Digit6' && e.windowsVirtualKeyCode === 54), '^ is Shift+6')
+  assert.ok(events.filter(e => e.key !== '^').every(e => e.modifiers === 0))
+  assert.equal(result.changed, null)
+  assert.equal(result.typed.canvasEditor, true)
+  assert.equal(result.typed.canvasEditorName, 'Google Docs')
+  assert.equal(result.typed.equationKeys, true)
+  assert.equal(result.typed.verified, false, 'equation key events are still unverified')
+})
+
+test('Docs equation toolbar: non-ASCII text and line breaks are key events, nothing is auto-deleted', async t => {
+  const { fake } = fakeDocsCanvasTyping(t, { equation: true })
+  await execute('type', { text: 'π\n', view: 'full' }, {})
+  assert.equal(fake.commands.filter(c => c.method === 'Input.insertText').length, 0)
+  const downs = keyEvents(fake).filter(e => e.type === 'keyDown')
+  assert.equal(downs[0].key, 'π')
+  assert.equal(downs[0].text, 'π')
+  assert.equal(downs[0].windowsVirtualKeyCode, 0)
+  assert.equal(downs[1].key, 'Enter')
+  assert.equal(downs.length, 2)
+  assert.ok(keyEvents(fake).every(e => !/^(Backspace|Delete)$/u.test(e.key)))
+})
+
+test('Docs canvas typing without the equation toolbar stays a single Input.insertText', async t => {
+  for (const equation of [false, 'throw']) {
+    const { fake, equationProbes } = fakeDocsCanvasTyping(t, { equation })
+    const result = await execute('type', { text: 'a^2 and more', view: 'full' }, {})
+    assert.equal(equationProbes.length, 1)
+    assert.deepEqual(fake.commands.filter(c => c.method === 'Input.insertText').map(c => c.params.text), ['a^2 and more'], `equation=${equation}`)
+    assert.equal(keyEvents(fake).length, 0, `equation=${equation} sends no key events`)
+    assert.equal(result.typed.equationKeys, undefined)
+  }
+})
+
+test('Docs equation toolbar: over-long or control-character text is refused before any input', async t => {
+  const { fake } = fakeDocsCanvasTyping(t, { equation: true })
+  await assert.rejects(
+    execute('type', { text: 'x'.repeat(EQUATION_KEYS_MAX_CHARS + 1) }, {}),
+    error => error.code === 'EQUATION_TYPE_TOO_LONG',
+  )
+  await assert.rejects(
+    execute('type', { text: 'a\u0007b' }, {}),
+    error => error.code === 'EQUATION_TYPE_UNSUPPORTED_CHAR',
+  )
+  assert.equal(fake.commands.filter(c => c.method === 'Input.insertText' || c.method === 'Input.dispatchKeyEvent').length, 0)
+})
+
+test('planEquationKeys maps text to key events without sending anything', () => {
+  const steps = planEquationKeys('A^2\r\nb\tc')
+  assert.deepEqual(steps.map(step => [step.spec.key, step.mask]), [
+    ['A', 8], ['^', 8], ['2', 0], ['Enter', 0], ['b', 0], ['Tab', 0], ['c', 0],
+  ])
+  assert.deepEqual(planEquationKeys(''), [])
+  assert.equal(planEquationKeys('😀').length, 1, 'iterates by code point')
+})
+
+test('equationToolbarActivePage needs at least three visible equation controls', () => {
+  const previous = { document: globalThis.document, getComputedStyle: globalThis.getComputedStyle }
+  const el = (label, { width = 24, height = 24, display = 'block', attr = 'aria-label' } = {}) => ({
+    getAttribute: name => (name === attr ? label : null),
+    getBoundingClientRect: () => ({ width, height }),
+    style: { display, visibility: 'visible', opacity: '1' },
+  })
+  globalThis.getComputedStyle = node => node.style
+  try {
+    const run = elements => {
+      globalThis.document = { querySelectorAll: () => elements }
+      return equationToolbarActivePage()
+    }
+    assert.equal(run([el('Greek letters'), el('Relations')]).active, false, 'two controls are not enough')
+    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows (Ctrl+/)')]).active, true)
+    assert.equal(run([el('Greek letters', { attr: 'data-tooltip' }), el('Relations', { attr: 'title' }), el('Math operations')]).active, true)
+    assert.equal(run([el('Greek letters'), el('Greek letters'), el('Greek letters')]).active, false, 'duplicates count once')
+    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows', { display: 'none' })]).active, false, 'hidden control is ignored')
+    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows', { width: 0 })]).active, false, 'zero-size control is ignored')
+    globalThis.document = { querySelectorAll: () => { throw new Error('boom') } }
+    assert.deepEqual(equationToolbarActivePage(), { active: false, found: [] })
+  } finally {
+    globalThis.document = previous.document
+    globalThis.getComputedStyle = previous.getComputedStyle
+  }
+})
+
 test('H2: region and full-page captures on an inner-scrolling app use document scroll (0,0) for clip and restore', async t => {
   const fake = fakeCaptureBrowser(t, { focused: true, pageHeight: 600 })
   const restoredArgs = []
@@ -418,7 +631,8 @@ test('H2: region and full-page captures on an inner-scrolling app use document s
     scope: 'region', region: { x: 40, y: 60, width: 200, height: 100 }, view_id: initial.viewId, to_clipboard: true,
   }, {})
   const regionCapture = fake.commands.find(c => c.method === 'Page.captureScreenshot')
-  assert.deepEqual(regionCapture.params.clip, { x: 40, y: 60, width: 200, height: 100, scale: 1 })
+  assert.equal(regionCapture.params.clip, undefined, 'region capture takes the unclipped viewport; scroll offsets never enter a crop')
+  assert.deepEqual(cropDraws(fake).at(-1).rect, [40, 60, 200, 100, 0, 0, 200, 100])
 
   await execute('snapshot', { scope: 'full_page', to_clipboard: true }, {})
   assert.deepEqual(restoredArgs, [[0, 0]])

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clickLabelled, execute, hoverLabelled, reconcileClickViewChange } from '../sidepanel/browser.js'
+import { clickLabelled, execute, hoverLabelled, LATE_MODAL_POLL_MS, reconcileClickViewChange } from '../sidepanel/browser.js'
 import { deriveObservedChange } from '../sidepanel/action-evidence.js'
 
 function setupClickEnv(t, { tag = 'button', type = 'submit', form = null, mutateOnClick = true } = {}) {
@@ -163,9 +163,12 @@ function setupFullClickHoverEnv(t, options = {}) {
 
   const observers = []
   const cdpCalls = []
+  const paintCalls = []
   const dispatchedDomEvents = []
+  const pageUrl = options.url ?? 'https://example.test/page'
   let scrollCalls = 0
   let obscured = options.obscured === true
+  let pressed = false
 
   globalThis.MutationObserver = class {
     constructor(cb) { this.cb = cb; this.active = false }
@@ -215,15 +218,22 @@ function setupFullClickHoverEnv(t, options = {}) {
     },
   }
   const cover = { tagName: 'DIV', isConnected: true, getAttribute: () => null }
+  // A modal iframe that is already visible when the click result is read.
+  const modalIframe = {
+    tagName: 'IFRAME',
+    getAttribute: name => (name === 'src' ? 'https://modal.example.test/share' : null),
+    closest: selector => (selector.includes('dialog') ? {} : null),
+    getBoundingClientRect: () => ({ left: 200, top: 100, right: 600, bottom: 500, width: 400, height: 400 }),
+  }
   globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
   globalThis.window = { innerWidth: 800, innerHeight: 600 }
-  globalThis.location = { href: 'https://example.test/page' }
+  globalThis.location = { href: pageUrl }
   globalThis.document = {
     title: 'Click/Hover Test',
     scrollingElement: { scrollTop: 0 },
     documentElement: { scrollTop: 0 },
     body: { innerText: 'Page' },
-    querySelectorAll: () => [],
+    querySelectorAll: selector => (selector === 'iframe' && pressed && options.modalIframeOnClick === true ? [modalIframe] : []),
     elementFromPoint: () => (obscured ? blocker : el),
   }
   globalThis.__crazyagent = {
@@ -232,7 +242,7 @@ function setupFullClickHoverEnv(t, options = {}) {
     idsByElement: new WeakMap([[el, 1], [cover, 2]]),
   }
 
-  const tab = { id: 4242, windowId: 1, index: 0, active: true, title: 'Click/Hover Test', url: 'https://example.test/page', status: 'complete' }
+  const tab = { id: 4242, windowId: 1, index: 0, active: true, title: 'Click/Hover Test', url: pageUrl, status: 'complete' }
   const metrics = () => ({
     title: tab.title,
     url: tab.url,
@@ -270,7 +280,11 @@ function setupFullClickHoverEnv(t, options = {}) {
         if (fn.name === 'labelPage') return [{ result: { ...metrics(), labels: labels(), knownLabels: labels(), surfaces: [] } }]
         if (fn.name === 'pageMetrics') return [{ result: metrics() }]
         if (fn.name === 'clearLabelsPage') return [{ result: { ok: true } }]
-        if (fn.name === 'waitForPaint' || fn.name === 'waitInPage') return [{ result: {} }]
+        if (fn.name === 'waitForPaint') {
+          paintCalls.push(args)
+          return [{ result: options.paintResult ?? {} }]
+        }
+        if (fn.name === 'waitInPage') return [{ result: {} }]
         if (fn.name === 'clickLabelled' || fn.name === 'hoverLabelled') {
           return [{ result: await fn(...args) }]
         }
@@ -287,6 +301,7 @@ function setupFullClickHoverEnv(t, options = {}) {
       sendCommand: async (_target, method, params) => {
         cdpCalls.push({ method, params })
         if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+          pressed = true
           for (const obs of observers) {
             if (obs.active) obs.cb([{ type: 'childList', target: { nodeType: 1, matches: () => false }, addedNodes: [], removedNodes: [] }])
           }
@@ -295,7 +310,7 @@ function setupFullClickHoverEnv(t, options = {}) {
       },
     },
   }
-  return { cdpCalls, dispatchedDomEvents, getScrollCalls: () => scrollCalls, setObscured: v => { obscured = v } }
+  return { cdpCalls, paintCalls, dispatchedDomEvents, getScrollCalls: () => scrollCalls, setObscured: v => { obscured = v } }
 }
 
 test('execute("click") dispatches trusted CDP mouse events and observes DOM mutations; guards block before input', async t => {
@@ -355,6 +370,37 @@ test('click falls back to synthetic dispatch when another debugger is attached',
   assert.equal(res.changed, true)
   assert.equal(busy.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent').length, 0)
   assert.ok(busy.dispatchedDomEvents.some(e => e.type === 'click'))
+})
+
+test('a canvas-editor label click polls for a late modal iframe read-only, and other clicks do not', async t => {
+  const docsUrl = 'https://docs.google.com/document/d/DOC/edit'
+  const mouseTypes = env => env.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params.type)
+
+  const late = setupFullClickHoverEnv(t, { url: docsUrl, paintResult: { lateModal: 'found', waitedMs: 250 } })
+  await execute('snapshot', {}, {})
+  const res = await execute('click', { label: 1, view: 'none' }, {})
+  assert.deepEqual(late.paintCalls, [[750, LATE_MODAL_POLL_MS]], 'canvas-editor click polls once with the bounded late budget')
+  assert.deepEqual(mouseTypes(late), ['mouseMoved', 'mousePressed', 'mouseReleased'], 'the poll is read-only: no second input')
+  assert.equal(res.clickTimings.lateModal, 'found')
+  assert.equal(res.clickTimings.lateModalWaitMs, 250)
+
+  const none = setupFullClickHoverEnv(t, { url: docsUrl, paintResult: { lateModal: 'none', waitedMs: LATE_MODAL_POLL_MS } })
+  await execute('snapshot', {}, {})
+  const missed = await execute('click', { label: 1, view: 'none' }, {})
+  assert.deepEqual(none.paintCalls, [[750, LATE_MODAL_POLL_MS]])
+  assert.deepEqual(mouseTypes(none), ['mouseMoved', 'mousePressed', 'mouseReleased'], 'no late iframe is still fail-closed with no re-click')
+  assert.equal(missed.clickTimings.lateModal, 'none')
+
+  const visible = setupFullClickHoverEnv(t, { url: docsUrl, modalIframeOnClick: true })
+  await execute('snapshot', {}, {})
+  await execute('click', { label: 1, view: 'none' }, {})
+  assert.deepEqual(visible.paintCalls, [[750]], 'an iframe already visible at the click result keeps the existing settle with no poll')
+
+  const ordinary = setupFullClickHoverEnv(t)
+  await execute('snapshot', {}, {})
+  const plain = await execute('click', { label: 1, view: 'none' }, {})
+  assert.deepEqual(ordinary.paintCalls, [], 'non-canvas pages add no wait')
+  assert.equal(plain.clickTimings.lateModal, undefined)
 })
 
 test('clickLabelled observation cleanup timer stays alive well past 5s slow CDP clicks', async t => {

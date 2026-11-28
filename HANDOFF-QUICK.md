@@ -61,7 +61,7 @@ Historical changelogs were moved out of this resume file during the 2026-11-16 D
 - `config/browser.patch.yml` — DSH composition; generated model overlays are not hand-edited.
 - `scripts/model-eval.mjs`, `e2e/scenarios/`, `e2e/baselines/` — real-model scenario harness, independent checkers (11 seeds + 3 confirmation gates), `--self-test` mutation gate; baselines include the 2026-11-16 Q2/Q3/Q4/Q7/D2/C1/C2 batches. Coverage/contract: `e2e/scenarios/README.md`.
 - `scripts/c1-acceptance.mjs` — real-runtime C1 acceptance (plan/resume/steer/cycles/minimized) on the same isolation, self-test 34/34.
-- `scripts/run-e2e-gates.mjs` — one-command headless real-extension gate runner (13 suites green / 7 excluded, per-suite mode column, own PIDs/free ports).
+- `scripts/run-e2e-gates.mjs` — one-command headless real-extension gate runner (13 suites green / 7 excluded at the last full run; a 14th `region` suite was added later and passed alone, per-suite mode column, own PIDs/free ports).
 - `scripts/analyze-failures.mjs` — reproducible failure report over `.dsh-home/browser-agent/logs` (per-tool rates, codes/messages, repeats, stops, percentiles, tokens, sites, dead turns/retries/recovered).
 - `scripts/prune-logs.mjs` — log retention (`npm run logs:prune [-- --apply]`; keep newest 40 + anything <14 days).
 

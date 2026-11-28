@@ -6602,6 +6602,45 @@ test('H4: Google Docs canvas type result and tool description accurately state i
   assert.doesNotMatch(text, /delivered|applied|value now/)
 })
 
+test('Google Docs equation-toolbar type result says key events were sent and stays UNVERIFIED', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: op => op === 'type' ? {
+      ...TYPE,
+      changed: null,
+      signals: [],
+      typed: {
+        chars: 3,
+        mode: 'replace',
+        submitted: false,
+        method: 'trusted',
+        canvasEditor: true,
+        canvasEditorName: 'Google Docs',
+        equationKeys: true,
+        measured: 'none',
+        pageChanged: null,
+      },
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const typeTool = fake.tools.get('browser_type')
+  assert.match(typeTool.description, /Docs equation toolbar is active the text is sent as individual key events/u)
+  const value = await typeTool.execute(
+    { text: 'x^2' },
+    { callId: 'c-docs-equation-type', signal: new AbortController().signal },
+  )
+  const text = value.content.map(block => block.text ?? '').join('\n')
+  assert.match(text, /document change is UNVERIFIED/)
+  assert.match(text, /equation toolbar was active, so the text was sent as individual key events/u)
+  assert.doesNotMatch(text, /insertText inserts at the caret/u)
+})
+
 test('mid-turn Diary context delivers site notes once per turn from authenticated tab.url and ignores browser_tabs/spoofed text', async t => {
   const { server, url, activities } = await startFakeBridge({
     respond: (op, args) => {

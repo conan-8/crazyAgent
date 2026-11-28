@@ -21,7 +21,7 @@ import {
   makeImageClipboardEntry,
   normalizeClipboardEntry,
 } from './clipboard.js'
-import { checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs } from './capture.js'
+import { checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs, planViewportCrop } from './capture.js'
 import {
   computePixelDiff,
   drawAimMarkers,
@@ -508,15 +508,29 @@ async function pauseInTab(tabId, ms) {
 }
 
 /**
+ * How long a click on a canvas-editor page (Google Docs/Sheets/Slides) looks for
+ * a modal iframe that mounts after the click when none was visible at the click
+ * result. It is a ceiling, not a delay: the poll ends at the first iframe found.
+ */
+export const LATE_MODAL_POLL_MS = 600
+
+/**
  * Page-side paint wait for a burst: two animation frames (with a timer
  * fallback) on ordinary pages, or a brief mutation-quiet settle when an active
  * combobox / open listbox or menu popup is present (e.g. Google Docs Alt+/ menu
  * search or Ctrl+K link suggestions, which debounce listbox DOM swaps ~150-250ms).
  * Self-contained page function; exported for unit tests.
+ * `lateModalMs` (default 0, max 1000) adds a bounded DOM-only poll for a modal
+ * iframe that mounts after the call when none is visible yet; the first one
+ * found is settled like an already-visible iframe.
  * @param {number} maxMs
+ * @param {number} [lateModalMs]
  */
-export function waitForPaint(maxMs) {
-  return new Promise(resolve => {
+export function waitForPaint(maxMs, lateModalMs = 0) {
+  return new Promise(resolveWith => {
+    // Only a late-mount poll reports anything; every other call resolves undefined.
+    let lateOutcome
+    const resolve = () => resolveWith(lateOutcome)
     const active = document.activeElement
     const activeRole = String(active?.getAttribute?.('role') ?? '').toLowerCase()
     const hasActiveCombobox = Boolean(active) && (
@@ -539,8 +553,10 @@ export function waitForPaint(maxMs) {
       } catch {}
       return false
     })()
-    const pendingModalIframes = (() => {
+    let visibleModalCount = 0
+    const scanPendingModalIframes = () => {
       const found = []
+      visibleModalCount = 0
       try {
         const vw = typeof window !== 'undefined' ? (window.innerWidth || 0) : 0
         const vh = typeof window !== 'undefined' ? (window.innerHeight || 0) : 0
@@ -583,114 +599,141 @@ export function waitForPaint(maxMs) {
             }
           }
           if (!isModalOverlay) continue
+          visibleModalCount += 1
           const prev = settled?.get(el)
           if (prev?.visible === true && prev.src === src) continue
           found.push({ el, src, settled })
         }
       } catch {}
       return found
-    })()
-    if (!hasOpenPopup && pendingModalIframes.length === 0) {
+    }
+    const lateBudgetMs = Math.min(Math.max(Number(lateModalMs) || 0, 0), 1_000)
+    const settle = pendingModalIframes => {
+      if (!hasOpenPopup && pendingModalIframes.length === 0) {
+        let finished = false
+        const finish = () => {
+          if (finished) return
+          finished = true
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(finish, Math.max(0, maxMs))
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => requestAnimationFrame(finish))
+        }
+        return
+      }
+      const quietMs = 80
+      const hasPendingIframe = pendingModalIframes.length > 0
+      const idleCapMs = hasPendingIframe
+        ? Math.max(Number(maxMs) || 120, 750)
+        : Math.max(Number(maxMs) || 120, 300)
+      const hardCapMs = hasPendingIframe
+        ? Math.max(idleCapMs, 750)
+        : Math.max(idleCapMs + 160, 480)
       let finished = false
+      let settleTimer
+      let loadPaintTimer
+      let observer
+      const loadCleanups = []
       const finish = () => {
         if (finished) return
         finished = true
-        clearTimeout(timer)
-        resolve()
-      }
-      const timer = setTimeout(finish, Math.max(0, maxMs))
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => requestAnimationFrame(finish))
-      }
-      return
-    }
-    const quietMs = 80
-    const hasPendingIframe = pendingModalIframes.length > 0
-    const idleCapMs = hasPendingIframe
-      ? Math.max(Number(maxMs) || 120, 750)
-      : Math.max(Number(maxMs) || 120, 300)
-    const hardCapMs = hasPendingIframe
-      ? Math.max(idleCapMs, 750)
-      : Math.max(idleCapMs + 160, 480)
-    let finished = false
-    let settleTimer
-    let loadPaintTimer
-    let observer
-    const loadCleanups = []
-    const finish = () => {
-      if (finished) return
-      finished = true
-      clearTimeout(settleTimer)
-      clearTimeout(loadPaintTimer)
-      clearTimeout(hardTimer)
-      observer?.disconnect()
-      for (const cleanup of loadCleanups) {
-        try { cleanup() } catch {}
-      }
-      for (const entry of pendingModalIframes) {
-        try { entry.settled?.set(entry.el, { visible: true, src: entry.src }) } catch {}
-      }
-      if (typeof requestAnimationFrame === 'function') {
-        let rafDone = false
-        const done = () => {
-          if (rafDone) return
-          rafDone = true
-          clearTimeout(rafTimer)
+        clearTimeout(settleTimer)
+        clearTimeout(loadPaintTimer)
+        clearTimeout(hardTimer)
+        observer?.disconnect()
+        for (const cleanup of loadCleanups) {
+          try { cleanup() } catch {}
+        }
+        for (const entry of pendingModalIframes) {
+          try { entry.settled?.set(entry.el, { visible: true, src: entry.src }) } catch {}
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          let rafDone = false
+          const done = () => {
+            if (rafDone) return
+            rafDone = true
+            clearTimeout(rafTimer)
+            resolve()
+          }
+          const rafTimer = setTimeout(done, 50)
+          requestAnimationFrame(done)
+        } else {
           resolve()
         }
-        const rafTimer = setTimeout(done, 50)
-        requestAnimationFrame(done)
+      }
+      const hardTimer = setTimeout(finish, hardCapMs)
+      if (hasPendingIframe) {
+        let remaining = 0
+        const schedulePostLoadPaint = () => {
+          clearTimeout(loadPaintTimer)
+          loadPaintTimer = setTimeout(finish, 120)
+        }
+        for (const entry of pendingModalIframes) {
+          let sameOriginLoaded = false
+          try {
+            const doc = entry.el.contentDocument
+            if (doc && doc.readyState === 'complete' && (doc.body?.childElementCount ?? 0) > 0) {
+              sameOriginLoaded = true
+            }
+          } catch {}
+          if (sameOriginLoaded) continue
+          if (typeof entry.el.addEventListener === 'function') {
+            remaining += 1
+            const onLoad = () => {
+              remaining -= 1
+              if (remaining <= 0) schedulePostLoadPaint()
+            }
+            entry.el.addEventListener('load', onLoad, { once: true })
+            loadCleanups.push(() => entry.el.removeEventListener?.('load', onLoad))
+          }
+        }
+        if (remaining === 0) schedulePostLoadPaint()
       } else {
-        resolve()
-      }
-    }
-    const hardTimer = setTimeout(finish, hardCapMs)
-    if (hasPendingIframe) {
-      let remaining = 0
-      const schedulePostLoadPaint = () => {
-        clearTimeout(loadPaintTimer)
-        loadPaintTimer = setTimeout(finish, 120)
-      }
-      for (const entry of pendingModalIframes) {
-        let sameOriginLoaded = false
+        settleTimer = setTimeout(finish, idleCapMs)
         try {
-          const doc = entry.el.contentDocument
-          if (doc && doc.readyState === 'complete' && (doc.body?.childElementCount ?? 0) > 0) {
-            sameOriginLoaded = true
+          if (typeof MutationObserver === 'function' && document.documentElement) {
+            observer = new MutationObserver(() => {
+              clearTimeout(settleTimer)
+              settleTimer = setTimeout(finish, quietMs)
+            })
+            observer.observe(document.documentElement, {
+              subtree: true,
+              childList: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-activedescendant'],
+            })
           }
-        } catch {}
-        if (sameOriginLoaded) continue
-        if (typeof entry.el.addEventListener === 'function') {
-          remaining += 1
-          const onLoad = () => {
-            remaining -= 1
-            if (remaining <= 0) schedulePostLoadPaint()
-          }
-          entry.el.addEventListener('load', onLoad, { once: true })
-          loadCleanups.push(() => entry.el.removeEventListener?.('load', onLoad))
+        } catch {
+          // Fall back to the timer when MutationObserver cannot attach.
         }
-      }
-      if (remaining === 0) schedulePostLoadPaint()
-    } else {
-      settleTimer = setTimeout(finish, idleCapMs)
-      try {
-        if (typeof MutationObserver === 'function' && document.documentElement) {
-          observer = new MutationObserver(() => {
-            clearTimeout(settleTimer)
-            settleTimer = setTimeout(finish, quietMs)
-          })
-          observer.observe(document.documentElement, {
-            subtree: true,
-            childList: true,
-            characterData: true,
-            attributes: true,
-            attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-expanded', 'aria-activedescendant'],
-          })
-        }
-      } catch {
-        // Fall back to the timer when MutationObserver cannot attach.
       }
     }
+    const initialPending = scanPendingModalIframes()
+    // An overlay that is already visible (even one settled earlier) is in the
+    // view the model gets, so there is nothing late to wait for.
+    if (hasOpenPopup || initialPending.length > 0 || visibleModalCount > 0 || lateBudgetMs <= 0) {
+      settle(initialPending)
+      return
+    }
+    // Nothing is visible yet. A modal iframe that mounts after the click (the
+    // Docs Share dialog appears a few hundred ms later) is looked for in the
+    // page for a bounded time and then settled like an already-visible one.
+    // This only reads the DOM and sends no input.
+    const pollStartedAt = performance.now()
+    const pollLate = () => {
+      const found = scanPendingModalIframes()
+      const waitedMs = Math.round(performance.now() - pollStartedAt)
+      if (found.length > 0 || waitedMs >= lateBudgetMs) {
+        lateOutcome = { lateModal: found.length > 0 ? 'found' : 'none', waitedMs }
+        settle(found)
+        return
+      }
+      setTimeout(pollLate, 50)
+    }
+    setTimeout(pollLate, 50)
   })
 }
 
@@ -4427,7 +4470,7 @@ function restorePageScroll(x, y) {
   return { x: root.scrollLeft || 0, y: root.scrollTop || 0 }
 }
 
-async function capturePageImage(tab, metrics, request, region) {
+async function capturePageImage(tab, metrics, request) {
   const started = performance.now()
   return withDebugger(tab.id, async () => {
     let cssSize = { width: metrics.viewport.width, height: metrics.viewport.height }
@@ -4442,12 +4485,9 @@ async function capturePageImage(tab, metrics, request, region) {
       clip = { x: 0, y: 0, ...cssSize, scale: 1 }
       captureBeyondViewport = true
     } else {
-      const area = request.scope === 'region'
-        ? { x: docScrollX + region.x, y: docScrollY + region.y, width: region.width, height: region.height }
-        : { x: docScrollX, y: docScrollY, width: metrics.viewport.width, height: metrics.viewport.height }
+      const area = { x: docScrollX, y: docScrollY, width: metrics.viewport.width, height: metrics.viewport.height }
       clip = { ...area, scale: 1 }
       cssSize = { width: area.width, height: area.height }
-      captureBeyondViewport = request.scope === 'region'
     }
     let metricsOverridden = false
     try {
@@ -4497,6 +4537,68 @@ async function capturePageImage(tab, metrics, request, region) {
       }
     }
   })
+}
+
+/**
+ * Region capture: take the whole viewport from the surface with no clip and no
+ * captureBeyondViewport (which resizes the page and left Google Docs canvas
+ * regions blank), then crop the requested viewport-CSS-px rectangle out of the
+ * decoded bitmap. The crop refuses a bitmap that does not span the viewport at
+ * one uniform scale instead of cropping a misplaced rectangle.
+ * @param {chrome.tabs.Tab} tab
+ * @param {{viewport: {width: number, height: number}}} metrics
+ * @param {{x: number, y: number, width: number, height: number}} region viewport CSS pixels
+ */
+async function captureRegionImage(tab, metrics, region) {
+  const started = performance.now()
+  const viewportData = await withDebugger(tab.id, async () => {
+    const captured = await pageScreenshotCommand(tab.id, {
+      format: 'png',
+      fromSurface: true,
+      captureBeyondViewport: false,
+    })
+    if (typeof captured?.data !== 'string' || captured.data.length === 0) {
+      throw new BrowserError('CAPTURE_EMPTY', 'Chrome returned an empty page capture')
+    }
+    return captured.data
+  })
+  let bitmap
+  try {
+    bitmap = await decodeDataUrlBitmap(`data:image/png;base64,${viewportData}`)
+  } catch (error) {
+    throw new BrowserError('CAPTURE_DECODE', `Could not decode the viewport capture: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  try {
+    let crop
+    try {
+      crop = planViewportCrop(bitmap, metrics.viewport, region)
+    } catch (error) {
+      throw new BrowserError(error?.code ?? 'CAPTURE_VIEWPORT_MISMATCH', error instanceof Error ? error.message : String(error))
+    }
+    const canvas = makeCanvas(crop.sw, crop.sh)
+    const context = canvas.getContext('2d')
+    if (!context) throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for the region crop')
+    context.imageSmoothingEnabled = false
+    context.drawImage(bitmap, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, crop.sw, crop.sh)
+    return {
+      dataUrl: await encodeCanvasPngDataUrl(canvas),
+      cssSize: { width: region.width, height: region.height },
+      captureMs: Math.round(performance.now() - started),
+    }
+  } finally {
+    bitmap.close?.()
+  }
+}
+
+async function encodeCanvasPngDataUrl(canvas) {
+  if (typeof canvas.toDataURL === 'function') {
+    const url = canvas.toDataURL('image/png')
+    if (typeof url === 'string' && url.startsWith('data:image/png;base64,')) return url
+  }
+  const blob = typeof canvas.convertToBlob === 'function'
+    ? await canvas.convertToBlob({ type: 'image/png' })
+    : await new Promise((resolve, reject) => canvas.toBlob(value => value ? resolve(value) : reject(new Error('canvas.toBlob returned null')), 'image/png'))
+  return `data:image/png;base64,${bytesToBase64(new Uint8Array(await blob.arrayBuffer()))}`
 }
 
 async function clipboardImageFromCapture(dataUrl) {
@@ -4638,7 +4740,9 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     metrics.labels = labelled.labels
     labelMs = Math.round(performance.now() - labelStarted)
     resolved = resolveScreenshotRegion(tab, metrics, request)
-    captured = await agentCursor.whileHidden(tab.id, () => capturePageImage(tab, metrics, request, resolved.region))
+    captured = await agentCursor.whileHidden(tab.id, () => request.scope === 'region'
+      ? captureRegionImage(tab, metrics, resolved.region)
+      : capturePageImage(tab, metrics, request))
     const tabAfter = await getActiveTab(windowId)
     if ((tabAfter.id !== tab.id || tabAfter.url !== tab.url) && !retried) {
       return snapshot(detail, settings, true, 0, request, overlayOptions)
@@ -7053,10 +7157,16 @@ async function click(settings, args) {
     current = undefined
   }
   const __afterTabGet = performance.now()
+  let lateModal
   if (current?.status === 'loading' || (current?.url ?? '') !== beforeUrl) {
     await waitForTabComplete(tab.id, windowId, 2_500)
   } else if (result.modalIframeOpened === true) {
     await runInTab(tab.id, waitForPaint, [750], 1_600).catch(() => {})
+  } else if (canvasEditor && result.pendingNavigation !== true) {
+    // No overlay was visible at the click result. Docs mounts its Share dialog
+    // iframe a few hundred ms later, after which the model would otherwise be
+    // shown a view without it and click again. Poll the DOM (no input) for it.
+    lateModal = await runInTab(tab.id, waitForPaint, [750, LATE_MODAL_POLL_MS], LATE_MODAL_POLL_MS + 2_000).catch(() => undefined)
   }
   const __afterWait = performance.now()
   const currentAfter = await chrome.tabs.get(tab.id).catch(() => current)
@@ -7135,6 +7245,7 @@ async function click(settings, args) {
       runTabMs: Math.round(__afterClick - __afterLookup),
       sleepMs: Math.round(__afterTabGet - __afterClick),
       waitMs: Math.round(__afterWait - __afterTabGet),
+      ...(lateModal?.lateModal ? { lateModal: lateModal.lateModal, lateModalWaitMs: lateModal.waitedMs } : {}),
       snapshotMs: viewMs,
       tabStatus: current?.status,
     },
@@ -7566,6 +7677,90 @@ export function canvasTypeUnsupportedMessage(canvasEditor) {
   return `${canvasEditor} unlabelled typing inserts at the caret (it may not replace an active canvas selection; press Delete or Backspace first if replacing a selection). Append and empty-text clearing are not verifiable here; use a labelled field, or select the intended range and use Backspace/Delete in a separate action.`
 }
 
+/** Longest text sent as per-character key events while the Docs equation toolbar is active. */
+export const EQUATION_KEYS_MAX_CHARS = 500
+
+/**
+ * Page function: is the Google Docs equation toolbar showing? Docs adds a bar
+ * of equation-symbol menus ("Greek letters", "Miscellaneous operations",
+ * "Relations", "Math operations", "Arrows") only while an equation is being
+ * edited. It counts as active only when at least three of those five controls
+ * are visible, so a single stray label never switches typing mode. Self-contained
+ * page function; exported for unit tests. The class names and tooltips are
+ * not verified against live Docs here.
+ * @returns {{active: boolean, found: string[]}}
+ */
+export function equationToolbarActivePage() {
+  const wanted = ['greek letters', 'miscellaneous operations', 'relations', 'math operations', 'arrows']
+  const found = new Set()
+  try {
+    for (const el of document.querySelectorAll('[aria-label],[data-tooltip],[title]')) {
+      const raw = el.getAttribute('aria-label') ?? el.getAttribute('data-tooltip') ?? el.getAttribute('title') ?? ''
+      const name = String(raw).replace(/\s*\([^)]*\)\s*$/u, '').trim().toLowerCase()
+      if (!wanted.includes(name) || found.has(name)) continue
+      const rect = el.getBoundingClientRect?.()
+      if (!rect || rect.width < 4 || rect.height < 4) continue
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) continue
+      found.add(name)
+    }
+  } catch {
+    return { active: false, found: [] }
+  }
+  return { active: found.size >= 3, found: [...found] }
+}
+
+/**
+ * Plan the per-character key events for text typed while the Docs equation
+ * toolbar is active. Printable ASCII uses its physical key (shifted symbols
+ * such as ^ carry the Shift modifier); other printable characters are sent as
+ * key events that carry their text; line breaks are Enter and tabs are Tab.
+ * Throws before any input is sent for text that is too long or has other
+ * control characters. Pure; exported for unit tests.
+ * @param {string} text
+ * @returns {Array<{spec: {key: string, code: string, keyCode: number, text?: string}, mask: number}>}
+ */
+export function planEquationKeys(text) {
+  const chars = Array.from(String(text ?? ''))
+  if (chars.length > EQUATION_KEYS_MAX_CHARS) {
+    throw new BrowserError('EQUATION_TYPE_TOO_LONG', `While the equation toolbar is active text is sent one key at a time; ${chars.length} characters is over the ${EQUATION_KEYS_MAX_CHARS}-character limit. Type it in shorter pieces.`)
+  }
+  const steps = []
+  for (let index = 0; index < chars.length; index += 1) {
+    const char = chars[index]
+    if (char === '\r' || char === '\n') {
+      if (char === '\r' && chars[index + 1] === '\n') index += 1
+      steps.push({ spec: KEY_SPECS.Enter, mask: 0 })
+      continue
+    }
+    if (char === '\t') {
+      steps.push({ spec: KEY_SPECS.Tab, mask: 0 })
+      continue
+    }
+    if (/[\u0000-\u001f\u007f]/u.test(char)) {
+      throw new BrowserError('EQUATION_TYPE_UNSUPPORTED_CHAR', `Control character U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')} cannot be typed while the equation toolbar is active.`)
+    }
+    const found = keyCharEntry(char)
+    steps.push(found
+      ? {
+          spec: { key: found.entry.key, code: found.entry.code, keyCode: found.entry.keyCode, text: char },
+          mask: found.entry.needsShift === true ? MODIFIER_BITS.shift : 0,
+        }
+      : { spec: { key: char, code: '', keyCode: 0, text: char }, mask: 0 })
+  }
+  return steps
+}
+
+/** True when the Google Docs equation toolbar is showing; any probe failure means "no". */
+async function equationToolbarActive(tabId) {
+  try {
+    const result = await runInTab(tabId, equationToolbarActivePage, [], 1_500)
+    return result?.active === true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Label-less trusted typing: Input.insertText goes to whatever already has
  * focus. On a canvas-editor URL, first check whether focus is actually on a
@@ -7573,7 +7768,10 @@ export function canvasTypeUnsupportedMessage(canvasEditor) {
  * search combobox, Ctrl+K link input, Find bar, or Rename field); if so, run
  * the normal DOM-measurable verification path and report actual valuePreview
  * and changed. Only take the unverified canvas path when focus is on the canvas
- * / hidden event-target iframe (e.g. .docs-texteventtarget-iframe).
+ * / hidden event-target iframe (e.g. .docs-texteventtarget-iframe). That path
+ * sends one Input.insertText string, except while the Google Docs equation
+ * toolbar is active: Docs applies equation shortcuts (such as ^ for a
+ * superscript) only to real key events, so the text is sent one key at a time.
  * @param {number} tabId
  * @param {{text: string}} request
  * @param {string|undefined} canvasEditor
@@ -7591,7 +7789,15 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
   if (canvasEditor && !isRealDomEditableFocus(before?.focus)) {
     const anyObserving = Array.isArray(probeFrames) && probeFrames.some(frame => frame?.result?.observing === true)
     if (anyObserving) await runInAllFrames(tabId, contentProbePage, ['end'], 1_000).catch(() => {})
-    await withDebugger(tabId, () => chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: request.text }))
+    const equationKeys = canvasEditor === 'Google Docs' && await equationToolbarActive(tabId)
+    const keyPlan = equationKeys ? planEquationKeys(request.text) : undefined
+    await withDebugger(tabId, async () => {
+      if (!keyPlan) {
+        await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: request.text })
+        return
+      }
+      for (const step of keyPlan) await dispatchTrustedKey(tabId, step.spec, step.mask)
+    })
     await settleAfterInput(tabId, undefined)
     return {
       method: 'trusted',
@@ -7605,6 +7811,7 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
         measured: 'none',
         canvasEditor: true,
         canvasEditorName: canvasEditor,
+        ...(equationKeys ? { equationKeys: true } : {}),
         fieldChanged: null,
         pageChanged: null,
         targetKind: 'canvas',
@@ -7756,6 +7963,7 @@ async function typeText(settings, args) {
           measured: verdict.measured,
           canvasEditor: verdict.canvasEditor,
           ...(verdict.canvasEditorName ? { canvasEditorName: verdict.canvasEditorName } : {}),
+          ...(verdict.equationKeys === true ? { equationKeys: true } : {}),
           pageChanged: verdict.pageChanged,
           ...(verdict.canvasEditor ? { dispatched: true, verified: false } : { verified: changed === true }),
           ...(verdict.focusEditable === false ? { focusEditable: false, targetKind: verdict.targetKind } : {}),

@@ -1622,9 +1622,11 @@ function typeContent(result) {
     const pageChanged = typeof typed.pageChanged === 'boolean'
       ? ` pageChanged=${typed.pageChanged} is only a hint, not confirmation.`
       : ''
-    const canvasNote = typed.canvasEditorName === 'Google Docs'
-      ? ' Note: unlabelled insertText inserts at the caret and does not replace an active Docs canvas selection (press Delete/Backspace first if replacing a selection).'
-      : ''
+    const canvasNote = typed.equationKeys === true
+      ? ' Note: the Docs equation toolbar was active, so the text was sent as individual key events (equation shortcuts such as ^ can take effect).'
+      : typed.canvasEditorName === 'Google Docs'
+        ? ' Note: unlabelled insertText inserts at the caret and does not replace an active Docs canvas selection (press Delete/Backspace first if replacing a selection).'
+        : ''
     lines.push(`result: input dispatched to the canvas editor; document change is UNVERIFIED.${pageChanged}${canvasNote} Use the returned fresh view for visual confirmation before further input; never retry unverified input blindly.`)
   } else if (result?.changed === false) {
     lines.push('result: NO VISIBLE CHANGE — the field value did not change. Check that the label is an editable field, or click the field first and type into the focused element.')
@@ -3209,7 +3211,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_type',
     rawName: 'browser_type',
-    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter. Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
+    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one; while the Docs equation toolbar is active the text is sent as individual key events instead, so equation shortcuts such as ^ can take effect) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter. Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

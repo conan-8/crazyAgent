@@ -832,6 +832,80 @@ test('waitForPaint settles a newly mounted modal iframe on load once and skips a
   await thirdWait
 })
 
+test('waitForPaint late-mount poll finds an iframe that mounts after the call, stays bounded, and is inert when unused', async t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    modalIframes: globalThis.__crazyagentModalIframes,
+  }
+  t.after(() => {
+    globalThis.window = prev.window
+    globalThis.document = prev.document
+    globalThis.getComputedStyle = prev.getComputedStyle
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame
+    globalThis.__crazyagentModalIframes = prev.modalIframes
+  })
+  globalThis.__crazyagentModalIframes = undefined
+  globalThis.window = { innerWidth: 1280, innerHeight: 800 }
+  globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto' })
+
+  const listeners = new Set()
+  let mounted = false
+  const modalIframe = {
+    tagName: 'IFRAME',
+    getAttribute: name => (name === 'src' ? 'https://modal.example.test/share' : null),
+    closest: sel => (sel.includes('dialog') ? {} : null),
+    getBoundingClientRect: () => ({ left: 300, top: 150, right: 900, bottom: 600, width: 600, height: 450 }),
+    addEventListener: (type, fn) => { if (type === 'load') listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === 'load') listeners.delete(fn) },
+  }
+  globalThis.document = {
+    activeElement: null,
+    documentElement: {},
+    querySelectorAll: sel => (sel === 'iframe' && mounted ? [modalIframe] : []),
+  }
+
+  // No late budget: nothing is polled, so an iframe mounting later is not waited for.
+  const plainStart = Date.now()
+  assert.equal(await waitForPaint(120), undefined)
+  assert.ok(Date.now() - plainStart < 200, 'without a late budget the call stays on the fast path')
+
+  // The iframe mounts 200 ms after the call: it is found, then settled on load.
+  setTimeout(() => { mounted = true }, 200)
+  const lateStart = Date.now()
+  const late = waitForPaint(120, 600)
+  await new Promise(resolve => setTimeout(resolve, 450))
+  assert.equal(listeners.size, 1, 'the late iframe is settled on load like an already-visible one')
+  for (const fn of [...listeners]) fn()
+  const outcome = await late
+  assert.equal(outcome.lateModal, 'found')
+  assert.ok(outcome.waitedMs >= 150 && outcome.waitedMs < 450, `found soon after mounting, not at the ceiling (${outcome.waitedMs} ms)`)
+  assert.ok(Date.now() - lateStart < 1_500)
+  assert.equal(listeners.size, 0)
+
+  // Already visible and settled: nothing is late, so no poll.
+  const settledStart = Date.now()
+  assert.equal(await waitForPaint(120, 600), undefined)
+  assert.ok(Date.now() - settledStart < 200, 'a visible settled modal iframe skips the late poll')
+
+  // Never mounts: the poll ends at its ceiling and falls to the fast path.
+  mounted = false
+  const neverStart = Date.now()
+  const never = await waitForPaint(120, 300)
+  const neverMs = Date.now() - neverStart
+  assert.equal(never.lateModal, 'none')
+  assert.ok(neverMs >= 250 && neverMs < 700, `bounded by the late budget (${neverMs} ms)`)
+
+  // The budget is clamped to 1000 ms.
+  const clampStart = Date.now()
+  const clamped = await waitForPaint(120, 60_000)
+  assert.equal(clamped.lateModal, 'none')
+  assert.ok(Date.now() - clampStart < 1_600, 'late budget is capped')
+})
+
 test('clickLabelled OBSCURED gives a loading-iframe hint instead of advising Escape when covered by an unlabelled iframe', async t => {
   const prev = {
     window: globalThis.window,

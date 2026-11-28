@@ -217,6 +217,7 @@ test('executor attaches clean displayImage on unlabelled viewports and renders z
   const tab = { id: nextTabId++, windowId: 1, index: 0, active: true, title: 'Coord Board', url: 'https://example.test/board', status: 'complete' }
   let bitmapSize = { width: 800, height: 600 }
   const canvasesCreated = []
+  const regionCaptureParams = []
   const stored = new Map()
   const metrics = () => ({
     title: tab.title,
@@ -230,7 +231,14 @@ test('executor attaches clean displayImage on unlabelled viewports and renders z
     knownLabels: [],
     surfaces: [{ kind: 'canvas', x: 0, y: 0, w: 800, h: 600 }],
   })
-  globalThis.createImageBitmap = async () => ({ ...bitmapSize, close: () => {} })
+  // The executor encodes its own crop through the canvas; its blob carries the
+  // cropped pixel size so the following decode reports it.
+  globalThis.createImageBitmap = async blob => {
+    const encoded = /^(?:clean|annotated):(\d+)x(\d+)$/u.exec(blob && typeof blob.text === 'function' ? await blob.text() : '')
+    return encoded
+      ? { width: Number(encoded[1]), height: Number(encoded[2]), close: () => {} }
+      : { ...bitmapSize, close: () => {} }
+  }
   globalThis.OffscreenCanvas = class {
     constructor(width, height) {
       this.width = width
@@ -272,8 +280,9 @@ test('executor attaches clean displayImage on unlabelled viewports and renders z
       onDetach: chromeEvent(),
       sendCommand: async (_target, method, params) => {
         if (method === 'Page.captureScreenshot') {
-          bitmapSize = { width: params.clip.width, height: params.clip.height }
-          return { data: Buffer.from('raw-png-region').toString('base64') }
+          regionCaptureParams.push(params)
+          bitmapSize = { width: 800, height: 600 }
+          return { data: Buffer.from('raw-png-viewport').toString('base64') }
         }
         return {}
       },
@@ -326,7 +335,9 @@ test('executor attaches clean displayImage on unlabelled viewports and renders z
   assert.equal(clipShot.image.width, 100)
   assert.equal(clipShot.image.height, 80)
   const clipRead = await execute('clipboard', { action: 'read' }, {})
-  assert.equal(clipRead.image.data, Buffer.from('raw-png-region').toString('base64'))
+  assert.equal(Buffer.from(clipRead.image.data, 'base64').toString(), 'clean:100x80', 'the clipboard holds the cropped region, not the whole viewport capture')
+  assert.equal(regionCaptureParams.length, 2)
+  assert.ok(regionCaptureParams.every(params => params.clip === undefined && params.captureBeyondViewport === false))
   assert.ok(canvasesCreated.length >= 2)
 })
 

@@ -2,6 +2,7 @@ import { unknownArgumentMessage } from './arg-errors.js'
 export const SCREENSHOT_SCOPES = ['viewport', 'full_page', 'region']
 export const FULL_PAGE_MAX_DIMENSION = 16_384
 export const FULL_PAGE_MAX_PIXELS = 32_000_000
+const VIEWPORT_CROP_SCALE_TOLERANCE = 0.02
 
 function captureError(code, message) {
   const error = new Error(message)
@@ -80,6 +81,38 @@ export function mapScreenshotRegion(region, space, viewport, imageScale = 1) {
     throw captureError('OFF_SCREEN_REGION', `The region must be fully inside the current ${viewportWidth}x${viewportHeight} CSS-pixel viewport; scroll or take a fresh view and measure it again`)
   }
   return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/**
+ * Plan the pixel crop that cuts a viewport-CSS-px region out of an unclipped
+ * viewport capture. Fails closed when the bitmap does not span the viewport at
+ * one uniform scale, so a capture of the wrong surface or size is refused
+ * rather than cropped into a plausible-looking but misplaced rectangle.
+ * @param {{width: number, height: number}} bitmap decoded capture size in device pixels
+ * @param {{width: number, height: number}} viewport layout viewport in CSS pixels
+ * @param {{x: number, y: number, width: number, height: number}} region viewport CSS pixels
+ */
+export function planViewportCrop(bitmap, viewport, region) {
+  const bitmapWidth = Number(bitmap?.width)
+  const bitmapHeight = Number(bitmap?.height)
+  const viewportWidth = Number(viewport?.width)
+  const viewportHeight = Number(viewport?.height)
+  if (![bitmapWidth, bitmapHeight, viewportWidth, viewportHeight].every(value => Number.isFinite(value) && value > 0)) {
+    throw captureError('CAPTURE_VIEWPORT_MISMATCH', 'The viewport capture or the page viewport has no size; no region was cropped')
+  }
+  const scaleX = bitmapWidth / viewportWidth
+  const scaleY = bitmapHeight / viewportHeight
+  if (Math.abs(scaleX - scaleY) / Math.max(scaleX, scaleY) > VIEWPORT_CROP_SCALE_TOLERANCE) {
+    throw captureError('CAPTURE_VIEWPORT_MISMATCH', `The ${bitmapWidth}x${bitmapHeight} capture does not match the ${viewportWidth}x${viewportHeight} CSS-pixel viewport at one scale; no region was cropped. Take a fresh view and try again.`)
+  }
+  const left = Math.max(0, Math.round(Number(region?.x) * scaleX))
+  const top = Math.max(0, Math.round(Number(region?.y) * scaleY))
+  const right = Math.min(bitmapWidth, Math.round((Number(region?.x) + Number(region?.width)) * scaleX))
+  const bottom = Math.min(bitmapHeight, Math.round((Number(region?.y) + Number(region?.height)) * scaleY))
+  if (![left, top, right, bottom].every(Number.isFinite) || right <= left || bottom <= top) {
+    throw captureError('CAPTURE_VIEWPORT_MISMATCH', 'The requested region lies outside the viewport capture; no region was cropped')
+  }
+  return { sx: left, sy: top, sw: right - left, sh: bottom - top, scaleX, scaleY }
 }
 
 export function checkedFullPageSize(width, height) {
