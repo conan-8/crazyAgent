@@ -8,6 +8,8 @@ Keep the model and reasoning effort fixed for comparisons. Acceptance uses **med
 
 ## Independent checks decide
 
+**No benchmaxing.** Benchmarks test general agent and tool capabilities. Never recognize a benchmark prompt or task to inject instructions, expose a hidden checklist, trigger special retries, or rewrite a success label. Score the unchanged run afterward, outside the live agent path; a false `DONE` is a result to record, not a reply to correct.
+
 Logs, screenshots, model reasoning, `turn.ok:true`, `changed:true`, DOM mutations, trusted input, pixel differences, and the agent saying "done" are diagnostics, not proof. Inspect the resulting browser or document state independently of the tool result and final answer. With no checker, ask the user for a verdict: correct, partial, wrong, or blocked. Use console probes only for a specific diagnostic or ground-truth question.
 
 ## Regression gates

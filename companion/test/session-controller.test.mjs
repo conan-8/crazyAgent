@@ -227,7 +227,7 @@ test('provider turn-outcome reaches plan and Docs metadata without annotating tu
     docsVerification: 'unverified',
     docsVerificationReason: 'read-error',
   })
-  runner.current.resolve('Open work remains')
+  runner.current.resolve('DONE: all work completed')
   await turn.done
   const done = frames.find(frame => frame.type === 'chat.done')
   assert.equal(done.planMode, true)
@@ -235,6 +235,8 @@ test('provider turn-outcome reaches plan and Docs metadata without annotating tu
   assert.equal(done.planRevision, 2)
   assert.equal(done.docsVerification, 'unverified')
   assert.equal(done.docsVerificationReason, 'read-error')
+  assert.equal(done.label, 'done')
+  assert.equal(done.text, 'DONE: all work completed')
   assert.deepEqual(bridge.turnModes.at(-1), { id: undefined, planMode: false })
 })
 

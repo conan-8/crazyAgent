@@ -204,6 +204,12 @@ Repeat a writer scenario with a definitely unavailable font. Expect an honest fa
 - Generic Docs typing/key/click content mutations also require final evidence; read-only operations do not.
 - Partial/failed mutations and failed/partial/truncated reads remain unverified, get no repeated nudge loop, and must not be presented as completed.
 
+### E. Full 32-item Feature Test Document benchmark
+
+Run the user's request once under the same conditions as the other Docs scenarios. Save the original prompt, final answer, document URL and final HTML export. Only after the run, score each requested item as met, missed or unverified. Check that the returned link identifies the inspected document.
+
+Use the export for content and formatting (for example, verify the entire alternate-font sentence and the contents of the merged cell). Use independent UI or history evidence for items the export cannot establish, such as sharing permissions, resolved comments and the named version. Without that evidence, record **unverified**. Keep the agent's reported label alongside the score, even when it said `DONE` and missed items.
+
 ## 4. Debug export and cleanup
 
 - Export a debug bundle with screenshots/raw session enabled. Verify `events.jsonl`, summaries, actual captures, and the DSH session. Export-verified skipped Docs captures should have no final JPEG; exact image dedupe should not remove stored captures.

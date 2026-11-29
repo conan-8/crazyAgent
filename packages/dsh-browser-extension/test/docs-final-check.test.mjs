@@ -351,6 +351,17 @@ test('a subsequent full offset-zero Docs read clears dirty evidence', async t =>
   assert.equal(finalLogs(fixture)[0].data.reason, 'full-read')
 })
 
+test('a Docs read cannot submit agent-reported UI evidence', async t => {
+  const fixture = await setup(t)
+  const { error } = await runTool(fixture, {
+    tool: 'browser_docs_read',
+    args: { format: 'html', ui_confirmations: [] },
+    callId: 'read-with-claims',
+  })
+  assert.match(error.message, /unknown argument "ui_confirmations"/)
+  assert.equal(fixture.commands.length, 0)
+})
+
 test('partial mutations and truncated or nonzero-offset reads stay dirty', async t => {
   const fixture = await setup(t, command => {
     if (command.op !== 'docs') return undefined
