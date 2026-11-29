@@ -301,8 +301,8 @@ class BridgeClient {
         cleanup()
         try {
           this.onDocsOutcome?.(command, callId, error, value, sessionId)
-        } catch {
-          // Evidence tracking must not change the tool outcome.
+        } catch (evidenceError) {
+          this.logEvent('docs.evidence.error', { callId, message: String(evidenceError?.message ?? evidenceError) }, 'warn')
         }
         try {
           this.onBridgeResult?.(command, callId, error, value)
@@ -1623,9 +1623,9 @@ function typeContent(result) {
       ? ` pageChanged=${typed.pageChanged} is only a hint, not confirmation.`
       : ''
     const canvasNote = typed.equationKeys === true
-      ? ' Note: the Docs equation toolbar was active, so the text was sent as individual key events (equation shortcuts such as ^ can take effect).'
+      ? ' Note: Docs input focus and enabled equation controls indicated equation mode; text was sent as individual trusted key events, not Input.insertText (equation shortcuts such as ^ can take effect).'
       : typed.canvasEditorName === 'Google Docs'
-        ? ' Note: unlabelled insertText inserts at the caret and does not replace an active Docs canvas selection (press Delete/Backspace first if replacing a selection).'
+        ? ' Note: text was sent with Input.insertText at the caret, not equation key events; it does not replace an active Docs canvas selection (press Delete/Backspace first if replacing a selection).'
         : ''
     lines.push(`result: input dispatched to the canvas editor; document change is UNVERIFIED.${pageChanged}${canvasNote} Use the returned fresh view for visual confirmation before further input; never retry unverified input blindly.`)
   } else if (result?.changed === false) {
@@ -3211,7 +3211,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_type',
     rawName: 'browser_type',
-    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one; while the Docs equation toolbar is active the text is sent as individual key events instead, so equation shortcuts such as ^ can take effect) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter. Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
+    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one; only confirmed equation input focus with enabled symbol controls uses individual key events so shortcuts such as ^ can take effect) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter. Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

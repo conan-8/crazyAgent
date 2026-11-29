@@ -7726,42 +7726,45 @@ export function canvasTypeUnsupportedMessage(canvasEditor) {
   return `${canvasEditor} unlabelled typing inserts at the caret (it may not replace an active canvas selection; press Delete or Backspace first if replacing a selection). Append and empty-text clearing are not verifiable here; use a labelled field, or select the intended range and use Backspace/Delete in a separate action.`
 }
 
-/** Longest text sent as per-character key events while the Docs equation toolbar is active. */
+/** Longest text sent as per-character key events in confirmed Docs equation mode. */
 export const EQUATION_KEYS_MAX_CHARS = 500
 
 /**
- * Page function: is the Google Docs equation toolbar showing? Docs adds a bar
- * of equation-symbol menus ("Greek letters", "Miscellaneous operations",
- * "Relations", "Math operations", "Arrows") only while an equation is being
- * edited. It counts as active only when at least three of those five controls
- * are visible, so a single stray label never switches typing mode. Self-contained
- * page function; exported for unit tests. The class names and tooltips are
- * not verified against live Docs here.
+ * The equation toolbar stays visible outside equations. The recorded Docs UI
+ * enables all five symbol controls in equation mode and disables them in normal
+ * text. Require that contextual signal AND focus on Docs' input proxy. Missing,
+ * mixed, duplicate or unmeasurable controls fail closed to ordinary insertText.
+ * Self-contained page function; exported for unit tests.
  * @returns {{active: boolean, found: string[]}}
  */
 export function equationToolbarActivePage() {
   const wanted = ['greek letters', 'miscellaneous operations', 'relations', 'math operations', 'arrows']
   const found = new Set()
   try {
+    if (!document.activeElement?.matches?.('iframe.docs-texteventtarget-iframe')) return { active: false, found: [] }
     for (const el of document.querySelectorAll('[aria-label],[data-tooltip],[title]')) {
       const raw = el.getAttribute('aria-label') ?? el.getAttribute('data-tooltip') ?? el.getAttribute('title') ?? ''
       const name = String(raw).replace(/\s*\([^)]*\)\s*$/u, '').trim().toLowerCase()
-      if (!wanted.includes(name) || found.has(name)) continue
+      if (!wanted.includes(name)) continue
       const rect = el.getBoundingClientRect?.()
       if (!rect || rect.width < 4 || rect.height < 4) continue
       const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
-      if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) continue
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue
+      const ariaDisabled = el.getAttribute('aria-disabled')
+      const disabled = el.disabled === true || ariaDisabled === 'true' || el.matches(':disabled')
+      const knownEnabled = ariaDisabled === 'false' || (ariaDisabled === null && el.disabled === false)
+      if (disabled || !knownEnabled || found.has(name)) return { active: false, found: [...found] }
       found.add(name)
     }
   } catch {
     return { active: false, found: [] }
   }
-  return { active: found.size >= 3, found: [...found] }
+  return { active: found.size === wanted.length, found: [...found] }
 }
 
 /**
- * Plan the per-character key events for text typed while the Docs equation
- * toolbar is active. Printable ASCII uses its physical key (shifted symbols
+ * Plan per-character key events for confirmed Docs equation input.
+ * Printable ASCII uses its physical key (shifted symbols
  * such as ^ carry the Shift modifier); other printable characters are sent as
  * key events that carry their text; line breaks are Enter and tabs are Tab.
  * Throws before any input is sent for text that is too long or has other
@@ -7772,7 +7775,7 @@ export function equationToolbarActivePage() {
 export function planEquationKeys(text) {
   const chars = Array.from(String(text ?? ''))
   if (chars.length > EQUATION_KEYS_MAX_CHARS) {
-    throw new BrowserError('EQUATION_TYPE_TOO_LONG', `While the equation toolbar is active text is sent one key at a time; ${chars.length} characters is over the ${EQUATION_KEYS_MAX_CHARS}-character limit. Type it in shorter pieces.`)
+    throw new BrowserError('EQUATION_TYPE_TOO_LONG', `In equation mode text is sent one key at a time; ${chars.length} characters is over the ${EQUATION_KEYS_MAX_CHARS}-character limit. Type it in shorter pieces.`)
   }
   const steps = []
   for (let index = 0; index < chars.length; index += 1) {
@@ -7787,7 +7790,7 @@ export function planEquationKeys(text) {
       continue
     }
     if (/[\u0000-\u001f\u007f]/u.test(char)) {
-      throw new BrowserError('EQUATION_TYPE_UNSUPPORTED_CHAR', `Control character U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')} cannot be typed while the equation toolbar is active.`)
+      throw new BrowserError('EQUATION_TYPE_UNSUPPORTED_CHAR', `Control character U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')} cannot be typed in equation mode.`)
     }
     const found = keyCharEntry(char)
     steps.push(found
@@ -7800,7 +7803,7 @@ export function planEquationKeys(text) {
   return steps
 }
 
-/** True when the Google Docs equation toolbar is showing; any probe failure means "no". */
+/** True only with enabled equation controls and Docs input focus; probe failure means "no". */
 async function equationToolbarActive(tabId) {
   try {
     const result = await runInTab(tabId, equationToolbarActivePage, [], 1_500)
@@ -7818,8 +7821,8 @@ async function equationToolbarActive(tabId) {
  * the normal DOM-measurable verification path and report actual valuePreview
  * and changed. Only take the unverified canvas path when focus is on the canvas
  * / hidden event-target iframe (e.g. .docs-texteventtarget-iframe). That path
- * sends one Input.insertText string, except while the Google Docs equation
- * toolbar is active: Docs applies equation shortcuts (such as ^ for a
+ * sends one Input.insertText string, except with confirmed Google Docs equation
+ * input context: Docs applies equation shortcuts (such as ^ for a
  * superscript) only to real key events, so the text is sent one key at a time.
  * @param {number} tabId
  * @param {{text: string}} request
@@ -7838,9 +7841,10 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
   if (canvasEditor && !isRealDomEditableFocus(before?.focus)) {
     const anyObserving = Array.isArray(probeFrames) && probeFrames.some(frame => frame?.result?.observing === true)
     if (anyObserving) await runInAllFrames(tabId, contentProbePage, ['end'], 1_000).catch(() => {})
-    const equationKeys = canvasEditor === 'Google Docs' && await equationToolbarActive(tabId)
-    const keyPlan = equationKeys ? planEquationKeys(request.text) : undefined
+    let equationKeys = false
     await withDebugger(tabId, async () => {
+      equationKeys = canvasEditor === 'Google Docs' && await equationToolbarActive(tabId)
+      const keyPlan = equationKeys ? planEquationKeys(request.text) : undefined
       if (!keyPlan) {
         await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: request.text })
         return

@@ -286,5 +286,51 @@ assert.equal(canvasType.view, 'full', 'the caller receives a fresh visual confir
 assert.equal(canvasType.hasImage, true)
 console.log('PASS canvas typing lands exactly once and stays explicitly UNVERIFIED')
 
+const equationContext = await evaluate(`(async () => { ${prefix}
+  const setState = async (disabled, focused = true) => chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: (disabled, focused) => {
+      let host = document.getElementById('equation-context-fixture')
+      if (!host) {
+        host = document.createElement('div')
+        host.id = 'equation-context-fixture'
+        host.style.cssText = 'position:fixed;top:0;left:0;background:white;z-index:99999'
+        for (const label of ['Greek letters', 'Miscellaneous operations', 'Relations', 'Math operations', 'Arrows']) {
+          const button = document.createElement('button')
+          button.setAttribute('aria-label', label)
+          button.textContent = label
+          host.append(button)
+        }
+        const input = document.createElement('iframe')
+        input.className = 'docs-texteventtarget-iframe'
+        host.append(input, document.createElement('input'))
+        document.body.append(host)
+      }
+      for (const button of host.querySelectorAll('button')) {
+        button.disabled = disabled
+        button.setAttribute('aria-disabled', String(disabled))
+      }
+      host.querySelector(focused ? 'iframe' : 'input').focus()
+    },
+    args: [disabled, focused],
+  })
+  const probe = async () => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: mod.equationToolbarActivePage }))[0].result.active
+  try {
+    await setState(true)
+    const before = await probe()
+    await setState(false)
+    const during = await probe()
+    await setState(true)
+    const after = await probe()
+    await setState(false, false)
+    const elsewhere = await probe()
+    return { before, during, after, elsewhere }
+  } finally {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => document.getElementById('equation-context-fixture')?.remove() })
+  }
+})()`)
+assert.deepEqual(equationContext, { before: false, during: true, after: false, elsewhere: false })
+console.log('PASS equation context: disabled toolbar -> focused enabled controls -> disabled toolbar; other-field focus refuses equation keys')
+
 console.log('\nALL CANVAS CHECKS PASSED')
 panel.close()

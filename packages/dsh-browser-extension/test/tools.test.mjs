@@ -6597,7 +6597,7 @@ test('H4: Google Docs canvas type result and tool description accurately state i
   )
   const text = value.content.map(block => block.text ?? '').join('\n')
   assert.match(text, /result: input dispatched to the canvas editor; document change is UNVERIFIED/)
-  assert.match(text, /unlabelled insertText inserts at the caret and does not replace an active Docs canvas selection/u)
+  assert.match(text, /sent with Input\.insertText at the caret, not equation key events; it does not replace an active Docs canvas selection/u)
   assert.match(text, /press Delete\/Backspace first/u)
   assert.doesNotMatch(text, /delivered|applied|value now/)
 })
@@ -6630,14 +6630,14 @@ test('Google Docs equation-toolbar type result says key events were sent and sta
   t.after(() => fake.dispose())
 
   const typeTool = fake.tools.get('browser_type')
-  assert.match(typeTool.description, /Docs equation toolbar is active the text is sent as individual key events/u)
+  assert.match(typeTool.description, /confirmed equation input focus with enabled symbol controls uses individual key events/u)
   const value = await typeTool.execute(
     { text: 'x^2' },
     { callId: 'c-docs-equation-type', signal: new AbortController().signal },
   )
   const text = value.content.map(block => block.text ?? '').join('\n')
   assert.match(text, /document change is UNVERIFIED/)
-  assert.match(text, /equation toolbar was active, so the text was sent as individual key events/u)
+  assert.match(text, /input focus and enabled equation controls indicated equation mode; text was sent as individual trusted key events, not Input\.insertText/u)
   assert.doesNotMatch(text, /insertText inserts at the caret/u)
 })
 

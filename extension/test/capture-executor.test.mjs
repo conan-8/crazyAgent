@@ -535,7 +535,11 @@ function fakeDocsCanvasTyping(t, { equation }) {
     if (name === 'equationToolbarActivePage') {
       equationProbes.push(name)
       if (equation === 'throw') throw new Error('probe failed')
-      return [{ result: { active: equation === true, found: equation === true ? ['greek letters', 'relations', 'arrows'] : [] } }]
+      const controls = equation === false ? [] : equationNames.map((label, index) => equationControl(label, {
+        disabled: equation === 'stale' || (equation === 'mixed' && index === 2),
+        ariaDisabled: equation === 'unknown' ? null : undefined,
+      }))
+      return [{ result: runEquationProbe(controls, equation !== 'unfocused') }]
     }
     if (name === 'contentProbePage') {
       return [{
@@ -597,12 +601,13 @@ test('Docs equation toolbar: non-ASCII text and line breaks are key events, noth
   assert.ok(keyEvents(fake).every(e => !/^(Backspace|Delete)$/u.test(e.key)))
 })
 
-test('Docs canvas typing without the equation toolbar stays a single Input.insertText', async t => {
-  for (const equation of [false, 'throw']) {
+test('Docs canvas typing without confirmed equation mode stays a single Input.insertText', async t => {
+  for (const equation of [false, 'throw', 'stale', 'mixed', 'unknown', 'unfocused']) {
     const { fake, equationProbes } = fakeDocsCanvasTyping(t, { equation })
-    const result = await execute('type', { text: 'a^2 and more', view: 'full' }, {})
+    const text = 'Ordinary header or suggested sentence. '.repeat(20)
+    const result = await execute('type', { text, view: 'full' }, {})
     assert.equal(equationProbes.length, 1)
-    assert.deepEqual(fake.commands.filter(c => c.method === 'Input.insertText').map(c => c.params.text), ['a^2 and more'], `equation=${equation}`)
+    assert.deepEqual(fake.commands.filter(c => c.method === 'Input.insertText').map(c => c.params.text), [text], `equation=${equation}`)
     assert.equal(keyEvents(fake).length, 0, `equation=${equation} sends no key events`)
     assert.equal(result.typed.equationKeys, undefined)
   }
@@ -630,31 +635,46 @@ test('planEquationKeys maps text to key events without sending anything', () => 
   assert.equal(planEquationKeys('😀').length, 1, 'iterates by code point')
 })
 
-test('equationToolbarActivePage needs at least three visible equation controls', () => {
-  const previous = { document: globalThis.document, getComputedStyle: globalThis.getComputedStyle }
-  const el = (label, { width = 24, height = 24, display = 'block', attr = 'aria-label' } = {}) => ({
-    getAttribute: name => (name === attr ? label : null),
+const equationNames = ['Greek letters', 'Miscellaneous operations', 'Relations', 'Math operations', 'Arrows']
+function equationControl(label, { width = 24, height = 24, display = 'block', attr = 'aria-label', disabled = false, ariaDisabled = undefined, nativeDisabled = undefined } = {}) {
+  return {
+    getAttribute: name => name === 'aria-disabled' ? (ariaDisabled === undefined ? String(disabled) : ariaDisabled) : name === attr ? label : null,
+    matches: selector => selector === ':disabled' && nativeDisabled === true,
+    disabled: nativeDisabled,
     getBoundingClientRect: () => ({ width, height }),
     style: { display, visibility: 'visible', opacity: '1' },
-  })
+  }
+}
+
+function runEquationProbe(elements, focused = true) {
+  const previous = { document: globalThis.document, getComputedStyle: globalThis.getComputedStyle }
   globalThis.getComputedStyle = node => node.style
+  globalThis.document = {
+    activeElement: { matches: selector => focused && selector === 'iframe.docs-texteventtarget-iframe' },
+    querySelectorAll: () => elements,
+  }
   try {
-    const run = elements => {
-      globalThis.document = { querySelectorAll: () => elements }
-      return equationToolbarActivePage()
-    }
-    assert.equal(run([el('Greek letters'), el('Relations')]).active, false, 'two controls are not enough')
-    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows (Ctrl+/)')]).active, true)
-    assert.equal(run([el('Greek letters', { attr: 'data-tooltip' }), el('Relations', { attr: 'title' }), el('Math operations')]).active, true)
-    assert.equal(run([el('Greek letters'), el('Greek letters'), el('Greek letters')]).active, false, 'duplicates count once')
-    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows', { display: 'none' })]).active, false, 'hidden control is ignored')
-    assert.equal(run([el('Greek letters'), el('Relations'), el('Arrows', { width: 0 })]).active, false, 'zero-size control is ignored')
-    globalThis.document = { querySelectorAll: () => { throw new Error('boom') } }
-    assert.deepEqual(equationToolbarActivePage(), { active: false, found: [] })
+    return equationToolbarActivePage()
   } finally {
     globalThis.document = previous.document
     globalThis.getComputedStyle = previous.getComputedStyle
   }
+}
+
+test('equation mode requires focused Docs input and all five visible enabled symbol controls', () => {
+  const controls = equationNames.map(label => equationControl(label))
+  assert.equal(runEquationProbe(controls).active, true)
+  assert.equal(runEquationProbe(controls, false).active, false, 'stale enabled toolbar with focus elsewhere is insufficient')
+  assert.equal(runEquationProbe(controls.slice(0, 3)).active, false, 'missing controls are unknown')
+  assert.equal(runEquationProbe([...controls, equationControl('Greek letters')]).active, false, 'duplicate visible controls are ambiguous')
+  for (const options of [
+    { disabled: true }, { nativeDisabled: true }, { ariaDisabled: null },
+    { ariaDisabled: 'unknown' }, { display: 'none' }, { width: 0 },
+  ]) {
+    assert.equal(runEquationProbe([...controls.slice(0, 4), equationControl('Arrows', options)]).active, false, JSON.stringify(options))
+  }
+  assert.equal(runEquationProbe(equationNames.map(label => equationControl(label, { disabled: true }))).active, false, 'recorded ordinary-text state: visible but disabled')
+  assert.equal(runEquationProbe([...controls.slice(0, 4), equationControl('Arrows (Ctrl+/)', { attr: 'title' })]).active, true)
 })
 
 test('H2: region and full-page captures on an inner-scrolling app use document scroll (0,0) for clip and restore', async t => {
