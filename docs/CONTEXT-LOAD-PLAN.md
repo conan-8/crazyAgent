@@ -132,6 +132,15 @@ Reload the unpacked extension in `edge://extensions` (and restart `crazyagent.se
 
 ## 5. Ranked Next Directions (If Continuing Further)
 
+**Next context-load experiment (2026-11-28).** In two saved DSH transcripts, a small number of model requests immediately following an image/offload event accounted for a large share of the run's uncached input tokens:
+
+| Workflow | Requests after image/offload / all requests | Uncached input on those requests / total | Share |
+|---|---:|---:|---:|
+| Docs `fe3b3422` | 11 / 146 | 107.5K / 233.6K | ~46% |
+| Browser Gauntlet `d508220b`, turn 1 | 11 / 129 | 116.5K / 306.0K | ~38% |
+
+These are whole-request totals, not tokens attributable to images or potential savings. Compare what triggered the screenshots and what input was replayed across both workflows before choosing a change. At fixed model and effort, compare total and uncached input tokens, peak context and step count at comparable independently checked task quality. Preserve canvas and coordinate evidence guards; the measurements alone do not justify suppressing captures.
+
 1. **Live-verify `12b30bf` + `8bb1c2f` and push `main` to `origin/main`** (currently 27 commits ahead).
 2. **Speed via step count & Auto-effort tuning (highest remaining ROI for wall time):**
    - Further context shrinking will not reduce wall time.
