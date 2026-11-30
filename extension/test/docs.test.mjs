@@ -632,6 +632,17 @@ test('Docs font menu filters unusable duplicates and rejects conflicting active 
     rows.push(numbered)
     assert.deepEqual(docsPageProbe('format', { attributes: ['numbered'] }), { ok: true, numbered: true })
 
+    const size = make('input', { label: 'Font size', x: 100 })
+    toolbar.children.push(size)
+    rows.push(size)
+    document.activeElement = { localName: 'iframe' }
+    const clicked = { x: 50, y: 10 }
+    numbered.localName = 'div'
+    assert.deepEqual(docsPageProbe('format', { attributes: ['font_size'], fontSizeClick: clicked }).focusDiagnostic, {
+      active: 'iframe', hitAtClick: 'div', click: clicked, field: { x: 150, y: 10 },
+    })
+    document.activeElement = null
+
     const staleHex = make('input', { label: 'Hex color', hidden: true })
     const activeHex = make('input', { label: 'Hex color' })
     const colorOk = make('div', { label: 'OK', roleName: 'button', x: 20 })
@@ -1454,6 +1465,7 @@ function fakeFormatDocs(options = {}) {
           fontSizeValue: state.fontSizeValue,
           fontSizeFocused: state.fontSizeFocused,
           fontSizePoint: { x: 102, y: 20 },
+          ...args.fontSizeClick && !state.fontSizeFocused ? { focusDiagnostic: { active: 'iframe', hitAtClick: 'div' } } : {},
         })
         else if (attribute === 'font') result.font = state.toolbar
         else result[attribute] = state[attribute]
@@ -1550,9 +1562,13 @@ test('Docs format rejects missing and duplicate text before formatting', async (
 
 test('Docs format never commits font size without verified field focus', async () => {
   const fake = fakeFormatDocs({ sizeFocusFails: true })
+  fake.io.insertTrustedText = () => assert.fail('must not send text without proven field focus')
   await assert.rejects(runFormatDocs(fake, { bold: undefined, font_size: 100 }), error => (
     error.code === 'DOCS_WAIT_TIMEOUT' && error.stage === 'format-size-focus' && error.message.includes('font_size is unverified')
+    && error.message.includes('"active":"iframe","hitAtClick":"div"') && !error.message.includes('match=unknown')
   ))
+  assert.equal(fake.events.filter(event => event === 'click:fontSize').length, 1)
+  assert.equal(fake.events.includes('key:a:2'), false)
   assert.equal(fake.events.some(event => event.startsWith('insert:')), false)
   assert.equal(fake.events.includes('key:Enter:0'), false)
   assert.equal(fake.state.fontSize, 11)

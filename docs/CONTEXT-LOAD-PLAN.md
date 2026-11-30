@@ -118,9 +118,9 @@ Measured across 77 `.dsh-home` workspace sessions since 2026-11-18 (`5,988+` ste
 ### Passed Locally
 - `npm test`: **1639/1639 PASS** (`0` failed).
 - `node scripts/model-eval.mjs --self-test`: **27/27 PASS**.
-- `node scripts/run-e2e-gates.mjs --only chat --only canvas --only expect`: **3/3 suites PASS (`32` cases, `0` failed, incl. `rich-editor.html` Slate/beforeinput fixture)**; `work` passed 16 cases incl. `contenteditable` typing before pre-existing `edge-work-e2e.mjs:420` `wait_for` compact-view default assertion.
+- `node scripts/run-e2e-gates.mjs --only chat --only canvas --only expect`: **3/3 suites PASS (`32` cases, `0` failed, incl. `rich-editor.html` Slate/beforeinput fixture)**.
 - Prior full 8-suite gate at `3878b3e` (`find`, `expect`, `table`, `chat`, `canvas`, `advanced`, `background`, `cursor`): **8/8 suites PASS (`74` cases, `0` failed)**.
-  - *Known pre-existing issues outside scope:* `edge-drag-e2e.mjs:577` expects thrown `DRAG_STALE_TARGET` instead of structured `status=unknown`; `edge-dialog-e2e.mjs` hangs headless.
+- Follow-up on 2026-11-30: the final clean real-extension matrix passes **14/14 suites, 0 failed, 7 excluded**. `work` passes **31/31** with explicit `view:"full"` for its image assertions, native dialogs pass **6/6** after racing trusted-click dispatch against pending-dialog detection, and the complete drag suite passes after updating post-dispatch assertions to the structured `DRAG_STALE_TARGET` result contract.
 
 ### Still Unrun (Live Real-Model)
 Reload the unpacked extension in `edge://extensions` (and restart `crazyagent.service` if not already running `12b30bf`+):
@@ -148,4 +148,4 @@ These are whole-request totals, not tokens attributable to images or potential s
 3. **Remaining Docs table edge cases (only if heavy table workflows remain a focus):**
    - Whole-table single `format` edit timeouts (e.g. 91-cell edit stalling on `format-size-focus` at 1/91, whereas splitting into 7 edits succeeded 56/56).
    - Supporting `merge` inside a table that already contains merges (currently fails closed with `requires an unmerged rectangular table`).
-4. **Test hygiene:** Fix the pre-existing `scripts/edge-drag-e2e.mjs:577` assertion mismatch.
+4. **Test hygiene:** Resolved on 2026-11-30: the drag structured-return assertions, `work` full-view assertions, and trusted-click native-dialog deadlock are fixed and covered by the real-extension suites.

@@ -1,3 +1,74 @@
+# crazyAgent v2.7.0
+
+![Total Time: Full Docs Suite 12m 46s before and 3m 39s after; Table Heavy Docs 32m 54s before and 12m 20s after](docs/assets/v2.7.0/total-time.png)
+
+![Wall Time: Full Docs Suite 10m 56s before and 8m 5s after; Table Heavy Docs 25m 44s before and 13m 45s after](docs/assets/v2.7.0/wall-time.png)
+
+![Prompt Tokens: Full Docs Suite 23.45M before and 11.43M after; Table Heavy Docs 37.05M before and 17.80M after](docs/assets/v2.7.0/prompt-tokens.png)
+
+![Peak Context: Full Docs Suite 231K before and 136.6K after; Table Heavy Docs 261K before and 181K after](docs/assets/v2.7.0/peak-context.png)
+
+![Model Steps: Full Docs Suite 172.5 before and 145 after; Table Heavy Docs 243 before and 182 after](docs/assets/v2.7.0/model-steps.png)
+
+![Failed Calls: Full Docs Suite 13.5 before and 7 after; Table Heavy Docs 29 before and 11 after](docs/assets/v2.7.0/failed-calls.png)
+
+![Independent Export Quality: Full Docs Suite 25 of 27 checks before and 28 of 28 checks after](docs/assets/v2.7.0/independent-export-quality.png)
+
+Recorded before/after results for the full Docs suite and table-heavy Docs workflow. These workflow-specific measurements are not guarantees for every workload; see [Docs measurement details](docs/CONTEXT-LOAD-PLAN.md).
+
+Changes since **v2.6.1**. This release reduces context and token overhead in long browser and Google Docs sessions, improves compound Docs and table editing, adds trusted rich-editor input and better coordinate controls, and refines session rules, streaming, Auto reasoning, and Marathon recovery.
+
+The extension and companion use version `2.7.0`. Android source is unchanged and remains `0.8.0 (7)`; the release carries the same signed APK as v2.6.1, SHA-256 `3c6b02bb216328cdb65fcb8a793c13099fb1a44842d3061b3fd0f665b7998828`.
+
+## Lower context overhead with independently checked Docs quality
+
+- Session-scoped label deltas and compact static headers avoid resending unchanged page chrome. Full anchors remain at page/view changes, periodic refresh, high churn, coordinate refusals, and compaction.
+- Conditional Docs guidance is delivered once per uncompacted session rather than repeated on every turn. Compact/skipped views remain guarded, and verified Docs setup/table operations can omit redundant screenshots.
+- Docs table results omit verified noise while preserving addressed failed, partial, and unattempted work for scoped recovery. Embedded image data uses linear-time summarization rather than a stack-overflow-prone regex.
+- In the Phase 1 comparison, prompt tokens fell from **20.5–21.9M to 10.1–11.1M** and peak context from **218.7–231.3K to 115.4–120.4K**. Later Phase 2 real-model runs passed **3/3 runs with 28/28 independent HTML export checks each**; median prompt use was **11.43M**. These are recorded workflows, not a universal speed or cost guarantee; provider and reasoning-effort latency still dominate some runs.
+
+## Faster, safer Google Docs and table editing
+
+- `browser_docs_table(create)` combines values, merges, and layered styles in one call. Large or custom tables use guarded HTML paste, with in-page, clipboard-preserving, and host-OS staging routes.
+- Existing-table mutations now require an explicit table index from `read` or `create`; no mutation silently defaults to the first table. Closed per-action schemas and clearer validation reject malformed work before browser dispatch.
+- Table writes/formatting improve duplicate-cell and whitespace targeting, Tab-stepped selection proof, cell-background placement, large-table handling, and compact partial reporting. Mutation failures distinguish **no document mutation sent** from possible partial mutation to prevent blind whole-operation retries.
+- Additional fixes cover fonts and named styles, menus/submenus, Find focus, document hashes and tabs, side sheets, modal dialogs, inherited formatting, and preserved prefixes.
+- A recorded table-heavy run reduced `browser_docs_table` calls from **43 to 10** and prompt tokens from **37.05M to 17.80M** versus Phase 1. The signed-in direct-executor table suite passed **13/13 calls with zero failures**, including collateral-cell, reload-persistence, and cleanup checks.
+- Region captures crop an unclipped viewport locally and revalidate viewport geometry around capture, failing closed on drift. Equation typing requires focused input and all five confirmed enabled equation controls; it remains `UNVERIFIED` pending live Docs acceptance.
+
+## Browser editing, coordinates, and navigation
+
+- Rich `contenteditable` hosts use trusted CDP focus, selection, deletion, and text input rather than `execCommand`/`selectNodeContents`, keeping frameworks such as Slate, Lexical, ProseMirror, Draft.js, and Quill synchronized. Isolated real-editor smoke passed **4/4**; a live Discord send remains unrun.
+- Model-only coordinate grids, zoomed region loupes, and missed-click markers improve canvas and unlabelled UI targeting without annotating the user's clean view. Recorded coordinate acceptance passed **18/20 runs**, with **8/8 existing-scenario regressions** also passing.
+- Find scans scrollable/virtualized containers with fail-closed restoration. Scrolling, pointer-follow/hover-growing drags, navigation waits, popup/modal settling, and unfocused-window behavior receive targeted fixes.
+- Trusted clicks race native-dialog detection during CDP dispatch: alerts still auto-accept, while confirm/prompt/beforeunload dialogs return their pending state instead of leaving the executor blocked behind mouse-release input.
+- `browser_places(source:"recently_closed")` reads recently closed tabs/windows only on explicit request. This adds the `sessions` permission; privacy documentation discloses the bounded read-only behavior.
+
+## Session rules, reasoning, streaming, and usage
+
+- `/pin` and `/unpin` manage companion-owned chat-scoped rules. They reset on `/new`, real chat switches/resume, and companion restart; they are UI-only and are not forwarded to Android.
+- Auto reasoning requests `minimal` for direct/trivial/navigation/reactive work, `low` for inspection, and `medium` for synthesis. No-progress escalation and interrupted/`PARTIAL`/`BLOCKED` follow-up floors prevent inappropriate drops to `minimal`; explicit saved choices remain authoritative.
+- Streamed text/reasoning is coalesced in the companion and batched in the panel. Browser results return to the provider before disk/image logging, screenshots write asynchronously, and command deadlines/cancellation prevent late zombie execution.
+- Lifetime costs track which tokens already have pricing, estimate the uncosted historical share when rates are available, and use a documented cache-read fallback without double-counting reasoning. Manual update checks use bounded network/Git timeouts.
+- The desktop service supplies its Wayland/PATH clipboard environment explicitly.
+
+## Marathon recovery and live watch status
+
+- With `watchAutoSteer` enabled, 60 seconds of continuous non-hard deterministic stall signals can inject a bounded advisory without a judge call or second verdict. While those signals persist, Marathon can steer every 60 seconds, capped at 40 per turn; real recovery or higher plan completion resets the chain.
+- Normal turns retain the two-steer/three-minute policy. Hard stalls still alert deterministically and never auto-steer; the watcher has no browser tools and never changes outcomes, plans, or confirmation guards.
+- The sidebar exposes live waiting/cooldown/manual-watch status and expandable steering history. Focused runtime tests and real watcher fixtures pass, but live multi-minute real-model recovery remains unrun.
+
+## Verification
+
+- Clean `npm ci` and `npm run setup` pass; **1670/1670 Node tests** and model-harness self-test **27/27 scenarios** pass at the release head.
+- Real-extension gate runner: **14/14 suites passed, 0 failed, 7 excluded**, including native dialogs **6/6**, work **31/31**, files **14/14**, canvas **12/12**, background **13/13**, cursor **11/11**, and the complete drag and region fixtures. These are isolated direct-executor checks, not real-model acceptance.
+- Real-panel mock-bridge `slash`, `turn`, `watch`, `usage`, `update`, and `modals` scenarios pass with inspected screenshots, including session-rule pills, narrow layouts, Watch Card history, and the corrected Auto effort hint.
+- Prompt composition is **17,014 / 17,100 guidance characters** (core **11,325** + conditional Docs **5,689**). Fresh `npm audit` reports **0 vulnerabilities**.
+- Android source is unchanged; the release carries the previously signature-verified APK noted above. No new live-model acceptance was run during final release packaging. Live Discord, Docs equation/Share/region, multi-minute watcher recovery, docked-panel visuals, and on-device checks remain open; the recorded Phase 1/2 evidence above is retained separately.
+- Activation remains: reload the unpacked extension and reopen its panel, then restart the companion.
+
+---
+
 # crazyAgent v2.6.1
 
 Changes since **v2.6.0**. This release adds a privacy-bounded user Diary, a redesigned sidebar with interactive and speech-reactive visuals, and another field-driven round of browser and Google Docs reliability fixes.

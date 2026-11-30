@@ -988,9 +988,11 @@ async function glideToLabel(tab, target, options) {
 async function trustedClick(tabId, x, y, { glideMs } = {}) {
   void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: glideMs ?? 140 })
   const base = { x, y, button: 'left', clickCount: 1 }
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
+  await dialogManager.racePending(tabId, (async () => {
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
+  })())
 }
 
 /**
@@ -10155,12 +10157,22 @@ export function docsPageProbe(command, args = {}) {
     if (options.length > 1) return failure('AMBIGUOUS_CONTROL', `Expected at most one Font size list option, found ${options.length}`)
     const match = options.length === 1 ? /^Font size list\.\s+(\d+(?:\.\d+)?)\s+selected\.$/u.exec(name(options[0])) : undefined
     const value = String(control.element.value ?? '').trim()
+    const focused = document.activeElement === control.element
+    const fieldPoint = point(control.element)
+    let focusDiagnostic
+    if (!focused && args.fontSizeClick) {
+      const { x, y } = args.fontSizeClick
+      const hit = document.elementFromPoint(x, y)
+      const identity = element => element === control.element ? 'font-size field' : element?.localName?.slice(0, 40) ?? 'none'
+      focusDiagnostic = { active: identity(document.activeElement), hitAtClick: identity(hit), click: { x, y }, field: fieldPoint }
+    }
     return {
       ok: true,
       fontSize: match ? Number(match[1]) : /^\d+(?:\.\d+)?$/u.test(value) ? Number(value) : undefined,
       fontSizeValue: value,
-      fontSizeFocused: document.activeElement === control.element,
-      fontSizePoint: disabled(control.element) ? undefined : point(control.element),
+      fontSizeFocused: focused,
+      fontSizePoint: disabled(control.element) ? undefined : fieldPoint,
+      ...focusDiagnostic ? { focusDiagnostic } : {},
     }
   }
   const toggleState = attribute => {
@@ -10349,19 +10361,19 @@ export function docsPageProbe(command, args = {}) {
         } catch {}
       }
     }
-    if (boxes.length !== 1) return failure('DOC_CONTENT_AMBIGUOUS', `Expected one Document content editor, found ${boxes.length}`)
+    if (boxes.length !== 1) return { ...failure('DOC_CONTENT_AMBIGUOUS', `Expected one Document content editor, found ${boxes.length}`), mutationPossible: false }
     const box = boxes[0]
     box.focus({ preventScroll: true })
     const win = box.ownerDocument?.defaultView ?? window
     if (typeof win?.DataTransfer !== 'function' || typeof win?.ClipboardEvent !== 'function') {
-      return { ok: true, handled: false, reason: 'clipboard-event-unavailable' }
+      return { ok: true, handled: false, reason: 'clipboard-event-unavailable', mutationPossible: false }
     }
     const transfer = new win.DataTransfer()
     transfer.setData('text/html', String(html ?? ''))
     transfer.setData('text/plain', String(text ?? ''))
     const event = new win.ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer })
     box.dispatchEvent(event)
-    return { ok: true, handled: event.defaultPrevented === true }
+    return { ok: true, handled: event.defaultPrevented === true, mutationPossible: true }
   }
   // The editor's contenteditable mirror carries the real document selection.
   // Find keeps the PREVIOUS match selected while its bar is open and moves the
@@ -10733,11 +10745,24 @@ async function docsCurrent(context, stage) {
   return current
 }
 
+async function docsDispatchProbe(context, stage, command, dispatch) {
+  const mayPaste = context.action === 'table' && command === 'pasteHtml'
+  if (mayPaste) {
+    await docsCurrent(context, stage)
+    context.tableMutationDispatches += 1
+  }
+  const result = await dispatch()
+  // Only a response proving that no paste event was sent can clear this
+  // dispatch. An unhandled event or a lost response is not that proof.
+  if (mayPaste && result?.mutationPossible === false) context.tableMutationDispatches -= 1
+  return result
+}
+
 async function docsProbe(context, stage, command, args = {}) {
   docsCheckDeadline(context, stage)
   let result
   try {
-    result = await context.driver.runInTab(context.tab.id, docsPageProbe, [command, args], 4_000)
+    result = await docsDispatchProbe(context, stage, command, () => context.driver.runInTab(context.tab.id, docsPageProbe, [command, args], 4_000))
   } catch (error) {
     throw docsDriverError(stage, 'DOCS_PROBE_FAILED', error)
   }
@@ -10836,24 +10861,28 @@ async function docsVerifyInitialSettle(context, verificationEnd) {
   }
 }
 
-async function docsKey(context, stage, spec, mask = 0) {
+async function docsDispatchInput(context, stage, changesDocument, dispatch) {
   await docsCurrent(context, stage)
   try {
-    await context.driver.withDebugger(context.tab.id, () => context.driver.dispatchTrustedKey(context.tab.id, spec, mask))
+    await context.driver.withDebugger(context.tab.id, () => {
+      if (context.action === 'table' && changesDocument) {
+        docsCheckDeadline(context, stage)
+        context.tableMutationDispatches += 1
+      }
+      return dispatch(context.tab.id)
+    })
   } catch (error) {
     throw docsDriverError(stage, 'DOCS_INPUT_FAILED', error)
   }
   docsCheckDeadline(context, stage)
 }
 
-async function docsInsertText(context, stage, text) {
-  await docsCurrent(context, stage)
-  try {
-    await context.driver.withDebugger(context.tab.id, () => context.driver.insertTrustedText(context.tab.id, text))
-  } catch (error) {
-    throw docsDriverError(stage, 'DOCS_INPUT_FAILED', error)
-  }
-  docsCheckDeadline(context, stage)
+async function docsKey(context, stage, spec, mask = 0, changesDocument = false) {
+  return docsDispatchInput(context, stage, changesDocument, id => context.driver.dispatchTrustedKey(id, spec, mask))
+}
+
+async function docsInsertText(context, stage, text, changesDocument = false) {
+  return docsDispatchInput(context, stage, changesDocument, id => context.driver.insertTrustedText(id, text))
 }
 
 async function docsNativeText(context, stage, command, value) {
@@ -10870,8 +10899,7 @@ async function docsNativeMenuCommand(context, label) {
   const table = await docsWait(context, 'table-submenu-open', 'tableMenu', {}, state => state.present && !state.disabled && state.point)
   await docsHover(context, 'table-submenu-open', table.point)
   const item = await docsWait(context, 'table-native-menu-item', 'tableMenuItem', { name: label }, state => state.present && !state.disabled && state.point)
-  context.menuMutationPossible = true
-  await docsClick(context, 'table-native-menu-command', item.point)
+  await docsClick(context, 'table-native-menu-command', item.point, label !== 'Table options')
 }
 
 async function docsMenuCommand(context, label) {
@@ -10893,25 +10921,18 @@ async function docsMenuCommand(context, label) {
       await docsNativeMenuCommand(context, label)
       return
     }
-    context.menuMutationPossible = true
-    await docsClick(context, 'table-menu-command', item.point)
+    await docsClick(context, 'table-menu-command', item.point, label !== 'Table options')
   } catch (error) {
     try { await docsKey(context, 'table-menu-dismiss', KEY_SPECS.Escape) } catch {}
     throw error
   }
 }
 
-async function docsClick(context, stage, target) {
+async function docsClick(context, stage, target, changesDocument = false) {
   if (!target || !Number.isFinite(target.x) || !Number.isFinite(target.y)) {
     throw docsFailure(stage, 'DOCS_CONTROL_UNAVAILABLE', 'The exact Docs control is missing or disabled')
   }
-  await docsCurrent(context, stage)
-  try {
-    await context.driver.withDebugger(context.tab.id, () => context.driver.trustedClick(context.tab.id, target.x, target.y))
-  } catch (error) {
-    throw docsDriverError(stage, 'DOCS_INPUT_FAILED', error)
-  }
-  docsCheckDeadline(context, stage)
+  return docsDispatchInput(context, stage, changesDocument, id => context.driver.trustedClick(id, target.x, target.y))
 }
 
 async function docsHover(context, stage, target) {
@@ -10936,7 +10957,8 @@ async function docsWait(context, stage, command, args, predicate, timeoutMs = 3_
     if (predicate(latest)) return latest
     await context.driver.sleep(60)
   }
-  const observed = latest ? ` (open=${latest.open}, match=${latest.match?.text ?? 'unknown'})` : ''
+  const observed = latest?.focusDiagnostic ? ` (focus: ${JSON.stringify(latest.focusDiagnostic)})`
+    : latest ? ` (open=${latest.open}, match=${latest.match?.text ?? 'unknown'})` : ''
   throw docsFailure(stage, 'DOCS_WAIT_TIMEOUT', `Docs did not reach the required ${stage} state${observed}`)
 }
 
@@ -11131,7 +11153,7 @@ async function docsAddAndApply(context, text) {
         const control = await docsProbe(context, 'reopen-font-menu', 'fontControl')
         await docsClick(context, 'reopen-font-menu', control.point)
         const menu = await docsWait(context, 'reopen-font-menu', 'fontMenu', { font }, next => next.found)
-        await docsClick(context, 'apply-added-font', menu.point)
+        await docsClick(context, 'apply-added-font', menu.point, true)
         return docsVerifyFont(context, font, true)
       }
       if (state.noFonts) return docsMissingFont(context, text, context.removeIfMissing)
@@ -11418,7 +11440,7 @@ async function docsApplyFont(context, text) {
   await docsClick(context, 'open-font-menu', control.point)
   const menu = await docsWait(context, 'open-font-menu', 'fontMenu', { font: context.font }, next => next.found || next.moreFonts)
   if (menu.found) {
-    await docsClick(context, 'apply-font', menu.point)
+    await docsClick(context, 'apply-font', menu.point, true)
     return docsVerifyFont(context, context.font, false)
   }
   if (!menu.moreFonts) throw docsFailure('open-font-menu', 'DOCS_FONT_MISSING', `Font ${context.font} is absent and More fonts is unavailable`)
@@ -11578,7 +11600,7 @@ async function docsApplyParagraphStyle(context, value) {
   const control = await docsProbe(context, 'format-style-open', 'format', { attributes: ['paragraph_style'] })
   await docsClick(context, 'format-style-open', control.paragraphStylePoint)
   const menu = await docsWait(context, 'format-style-menu', 'formatStyleMenu', { style: value }, state => state.open && state.point)
-  await docsClick(context, 'format-style-apply', menu.point)
+  await docsClick(context, 'format-style-apply', menu.point, true)
   await docsWaitFormat(context, 'format-style-verify', ['paragraph_style'], { paragraph_style: value })
   return docsFormatResult('paragraph_style', value, 'applied')
 }
@@ -11586,10 +11608,10 @@ async function docsApplyParagraphStyle(context, value) {
 async function docsApplyFontSize(context, value) {
   const control = await docsProbe(context, 'format-size-focus', 'format', { attributes: ['font_size'] })
   await docsClick(context, 'format-size-focus', control.fontSizePoint)
-  await docsWait(context, 'format-size-focus', 'format', { attributes: ['font_size'] }, state => state.fontSizeFocused)
+  await docsWait(context, 'format-size-focus', 'format', { attributes: ['font_size'], fontSizeClick: control.fontSizePoint }, state => state.fontSizeFocused)
   await docsKey(context, 'format-size-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
   const wanted = String(value)
-  await docsInsertText(context, 'format-size-input', wanted)
+  await docsInsertText(context, 'format-size-input', wanted, true)
   await docsWait(context, 'format-size-input', 'format', { attributes: ['font_size'] }, state => state.fontSizeFocused && state.fontSizeValue === wanted)
   await docsKey(context, 'format-size-commit', KEY_SPECS.Enter)
   await docsWaitFormat(context, 'format-size-verify', ['font_size'], { font_size: value })
@@ -11602,7 +11624,7 @@ async function docsApplyToggle(context, attribute, value, baselineExport = false
     italic: { key: 'i', code: 'KeyI', keyCode: 73 },
     underline: { key: 'u', code: 'KeyU', keyCode: 85 },
   }
-  await docsKey(context, `format-${attribute}`, specs[attribute], MODIFIER_BITS.ctrl)
+  await docsKey(context, `format-${attribute}`, specs[attribute], MODIFIER_BITS.ctrl, true)
   if (!baselineExport) await docsWaitFormat(context, `format-${attribute}-verify`, [attribute], { [attribute]: value })
   return docsFormatResult(attribute, value, 'applied', baselineExport ? 'baseline-export' : 'toolbar-pressed')
 }
@@ -11863,6 +11885,7 @@ async function docsFormatManyFlow(context, edits, options = {}) {
         context.attemptedCount = attemptedCount
         const editResult = results[index]
         const plan = plans[index]
+        const mutationStart = context.tableMutationDispatches
         let attributeResults = []
         let editFailure
         let failedAttribute
@@ -11925,18 +11948,24 @@ async function docsFormatManyFlow(context, edits, options = {}) {
           failedAttribute = error?.failedAttribute
           if (failedAttribute) {
             attributeResults = error.priorResults ?? attributeResults
-            mutationPossible = true
-            context.mutationPossible = true
+            if (context.action !== 'table') {
+              mutationPossible = true
+              context.mutationPossible = true
+            }
           }
           if (DOCS_FORMAT_MANY_INFRASTRUCTURE_ERRORS.has(error?.code)) throw error
           editFailure = docsFormatManyFailure(index, edit, error, failedAttribute)
         }
         mutationPossible = mutationPossible || attributeResults.some(result => result.status === 'applied')
+          || (context.action === 'table' && context.tableMutationDispatches > mutationStart)
         context.mutationPossible = mutationPossible
         editResult.results = docsFormatManyAttributeResults(edit, attributeResults, failedAttribute)
         editResult.status = docsFormatManyEditStatus(editResult.results, Boolean(editFailure))
         if (editFailure) {
-          failure = editFailure
+          failure = {
+            ...editFailure,
+            ...context.action === 'table' ? { mutationPossible: context.tableMutationDispatches > mutationStart } : {},
+          }
           break
         }
       }
@@ -12015,6 +12044,7 @@ async function docsFormatManyFlow(context, edits, options = {}) {
     return await docsFinish(context, details)
   } catch (error) {
     if (error instanceof Error && !error.formatMany) {
+      if (context.action === 'table') mutationPossible = context.tableMutationDispatches > 0
       error.formatMany = {
         action: 'format_many',
         editCount: edits.length,
@@ -12027,7 +12057,7 @@ async function docsFormatManyFlow(context, edits, options = {}) {
       }
       error.message += `; format_many attempted ${attemptedCount}/${edits.length} edit(s); ${mutationPossible
         ? 'formatting may have changed an earlier prefix and final export verification is incomplete; use browser_docs_read before any retry'
-        : 'no formatting mutation was confirmed before this failure'}`
+        : context.action === 'table' ? 'no document mutation was sent' : 'no formatting mutation was confirmed before this failure'}`
     }
     throw error
   }
@@ -12450,7 +12480,7 @@ async function docsApplyWriteColor(context, attribute, value, options = {}) {
   await docsClick(context, `${prefix}-${attribute}-open`, control.point)
   if (attribute === 'highlight' && value === 'none') {
     const menu = await docsWait(context, `${prefix}-highlight-none`, 'colorMenu', { attribute }, state => state.nonePoint)
-    await docsClick(context, `${prefix}-highlight-none`, menu.nonePoint)
+    await docsClick(context, `${prefix}-highlight-none`, menu.nonePoint, true)
     await docsWait(context, `${prefix}-highlight-none-close`, 'colorMenu', { attribute }, state => !state.open)
     if (cache) context.writeColors[attribute] = value
     return 'color-menu'
@@ -12460,7 +12490,7 @@ async function docsApplyWriteColor(context, attribute, value, options = {}) {
   if (menu.presetPoint) {
     const stable = await docsWaitPaletteStable(context, `${prefix}-${attribute}-preset`, attribute, value)
     if (stable.presetPoint) {
-      await docsClick(context, `${prefix}-${attribute}-preset`, stable.presetPoint)
+      await docsClick(context, `${prefix}-${attribute}-preset`, stable.presetPoint, true)
       await docsWait(context, `${prefix}-${attribute}-preset-close`, 'colorMenu', { attribute }, state => !state.open)
       if (cache) context.writeColors[attribute] = value
       return 'color-menu'
@@ -12476,7 +12506,7 @@ async function docsApplyWriteColor(context, attribute, value, options = {}) {
   await docsWait(context, `${prefix}-${attribute}-focus`, 'colorDialog', {}, state => state.focused)
   await docsKey(context, `${prefix}-${attribute}-select`, { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
   const committed = await docsEnterCustomColor(context, `${prefix}-${attribute}`, value)
-  await docsClick(context, `${prefix}-${attribute}-commit`, committed.okPoint)
+  await docsClick(context, `${prefix}-${attribute}-commit`, committed.okPoint, true)
   await docsWait(context, `${prefix}-${attribute}-close`, 'colorDialog', {}, state => !state.open)
   if (cache) context.writeColors[attribute] = value
   return 'color-dialog'
@@ -12797,7 +12827,7 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
 async function docsFrameProbe(context, frameId, stage, command, args = {}) {
   await docsCurrent(context, stage)
   try {
-    const result = await runInFrame(context.tab.id, frameId, docsPageProbe, [command, args])
+    const result = await docsDispatchProbe(context, stage, command, () => runInFrame(context.tab.id, frameId, docsPageProbe, [command, args]))
     await docsCurrent(context, stage)
     if (!result?.ok) throw docsFailure(stage, result?.code ?? 'DOCS_PROBE_FAILED', result?.message ?? 'The Docs frame probe returned no result')
     return result
@@ -12921,16 +12951,16 @@ async function docsWriteStart(context, baseline) {
   await docsKey(context, 'write-document-end', { ...KEY_SPECS.End }, MODIFIER_BITS.ctrl)
   if (last?.kind === 'para' && last.style === 'LI') {
     if (last.text.trim()) {
-      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
-      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
+      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter, 0, true)
+      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter, 0, true)
     } else {
-      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter)
+      await docsKey(context, 'write-list-exit', KEY_SPECS.Enter, 0, true)
       reused = true
     }
     mutated = true
   } else if (last?.kind === 'para' && !last.text.trim()) reused = true
   else if (last) {
-    await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter)
+    await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter, 0, true)
     mutated = true
   }
   return { prefix: reused ? baseline.slice(0, -1) : baseline, reused, mutated }
@@ -13319,7 +13349,7 @@ async function docsTableCreateNative(context, args, grid) {
     state.open && state.rows === args.rows && state.columns === args.columns && state.point
   ))
   context.attemptedCount = 1
-  await docsClick(context, 'table-create-grid-commit', selected.point)
+  await docsClick(context, 'table-create-grid-commit', selected.point, true)
   await docsWait(context, 'table-create-grid-close', 'tableCreateGrid', args, state => !state.open)
   const values = args.values ?? Array.from({ length: args.rows }, () => Array(args.columns).fill(''))
   for (const [rowIndex, row] of values.entries()) {
@@ -13350,7 +13380,7 @@ async function docsTableCreateClipboard(context, args, baseline, knownPrefix) {
       throw docsDriverError('table-create-stage', error?.code ?? 'DOCS_CLIPBOARD_FAILED', error)
     }
     context.attemptedCount = 1
-    await docsKey(context, 'table-create-paste', { key: 'v', code: 'KeyV', keyCode: 86 }, MODIFIER_BITS.ctrl)
+    await docsKey(context, 'table-create-paste', { key: 'v', code: 'KeyV', keyCode: 86 }, MODIFIER_BITS.ctrl, true)
   } catch (error) {
     pasteError = error
   }
@@ -13391,7 +13421,7 @@ async function docsTableCreateOsStaged(context, baseline) {
   await docsFocusDocument(context)
   const prefix = (await docsWriteStart(context, baseline)).prefix
   context.attemptedCount = 1
-  await docsKey(context, 'table-create-paste', { key: 'v', code: 'KeyV', keyCode: 86 }, MODIFIER_BITS.ctrl)
+  await docsKey(context, 'table-create-paste', { key: 'v', code: 'KeyV', keyCode: 86 }, MODIFIER_BITS.ctrl, true)
   return { prefix }
 }
 
@@ -13639,6 +13669,7 @@ async function docsTableWriteFlow(context, args) {
       attemptedCount = index + 1
       context.attemptedCount = attemptedCount
       const result = results[index]
+      const mutationStart = context.tableMutationDispatches
       try {
         const table = selectDocsTable(predicted, args.table)
         const planned = planDocsTableWrite(table, [edit])[0]
@@ -13698,7 +13729,6 @@ async function docsTableWriteFlow(context, args) {
           if (chosen.candidate.steps !== 0) await docsStepTableCells(context, chosen.candidate.steps, 'table-cell-navigate')
         }
         result.attempted = true
-        result.mutationPossible = true
         invalidateDocsExportCache(context.initialUrl)
         if (planned.before) {
           // The proven selection covers the cell's existing text. Input.insertText
@@ -13706,9 +13736,10 @@ async function docsTableWriteFlow(context, args) {
           // (measured live: 'X' into a proven 'alpha' selection gave 'Xalpha'),
           // so delete the proven selection first, then insert into the empty cell.
           // Delete is a document-selection operation, like the format toggles.
-          await docsKey(context, 'table-cell-clear', KEY_SPECS.Delete)
+          await docsKey(context, 'table-cell-clear', KEY_SPECS.Delete, 0, true)
         }
-        if (edit.value) await docsInsertText(context, 'table-cell-write', edit.value)
+        if (edit.value) await docsInsertText(context, 'table-cell-write', edit.value, true)
+        result.mutationPossible = context.tableMutationDispatches > mutationStart
         caretCellIndex = tabSteppable ? targetIndex : undefined
         const predictedCell = table.rows[edit.row - 1][edit.column - 1]
         const prevRun = predictedCell.paragraphs[0]?.runs?.[0]
@@ -13724,6 +13755,7 @@ async function docsTableWriteFlow(context, args) {
       } catch (error) {
         caretCellIndex = undefined
         result.status = 'failed'
+        result.mutationPossible = context.tableMutationDispatches > mutationStart
         result.error = { code: error?.code ?? 'DOCS_TABLE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
         failure = { index, ...result.error, mutationPossible: result.mutationPossible }
         break
@@ -13781,6 +13813,7 @@ async function docsTableWriteFlow(context, args) {
   try { tables = [publicDocsTable(selectDocsTable(latest, args.table))] } catch {}
   return docsTableResult(context, {
     tableAction: 'write',
+    tableIndex: initialTable.index,
     status,
     editCount: args.edits.length,
     attemptedCount,
@@ -13900,8 +13933,7 @@ async function docsApplyCellBackgroundFromPanel(context, panelState, edit) {
   await docsClick(context, 'table-cell-background-open', panelState.backgroundPoint)
   const menu = await docsWaitPaletteStable(context, 'table-cell-background-menu', 'color', edit.value)
   if (menu.presetPoint) {
-    context.menuMutationPossible = true
-    await docsClick(context, 'table-cell-background-preset', menu.presetPoint)
+    await docsClick(context, 'table-cell-background-preset', menu.presetPoint, true)
     await docsWait(context, 'table-cell-background-close-menu', 'colorMenu', { attribute: 'color' }, current => !current.open)
     return
   }
@@ -13914,8 +13946,7 @@ async function docsApplyCellBackgroundFromPanel(context, panelState, edit) {
   await docsWait(context, 'table-cell-background-focus', 'colorDialog', {}, current => current.focused)
   await docsKey(context, 'table-cell-background-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
   const committed = await docsEnterCustomColor(context, 'table-cell-background', edit.value)
-  context.menuMutationPossible = true
-  await docsClick(context, 'table-cell-background-commit', committed.okPoint)
+  await docsClick(context, 'table-cell-background-commit', committed.okPoint, true)
   await docsWait(context, 'table-cell-background-close-dialog', 'colorDialog', {}, current => !current.open)
 }
 
@@ -13993,7 +14024,7 @@ async function docsTableCellBackgroundFlow(context, args, options = {}) {
         }
         attemptedCount = next
         context.attemptedCount = attemptedCount
-        context.menuMutationPossible = false
+        const mutationStart = context.tableMutationDispatches
         try {
           await docsPositionCellBackgroundTarget(context, baseline, table, edit, group.length, caretCellIndex)
           const panelState = await docsEnsureCellBackgroundPanelOpen(context)
@@ -14004,8 +14035,9 @@ async function docsTableCellBackgroundFlow(context, args, options = {}) {
           if (edit.cellIndex !== undefined) caretCellIndex = group.length > 1 ? undefined : edit.cellIndex
         } catch (error) {
           const detail = { code: error?.code ?? 'DOCS_TABLE_CELL_BACKGROUND_FAILED', message: error instanceof Error ? error.message : String(error) }
-          for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail })
-          failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible: context.menuMutationPossible === true }
+          const mutationPossible = context.tableMutationDispatches > mutationStart
+          for (const item of group) Object.assign(results[item.index], { status: 'failed', error: detail, mutationPossible })
+          failure = { index: cursor, indexes: group.map(item => item.index), row: edit.row, column: edit.column, ...detail, mutationPossible }
           break
         }
         cursor = next
@@ -14287,7 +14319,7 @@ async function docsTableStructureFlow(context, args) {
   let failure
   for (const [index, operation] of operations.entries()) {
     context.attemptedCount = index + 1
-    context.menuMutationPossible = false
+    const mutationStart = context.tableMutationDispatches
     try {
       const table = selectDocsTable(predicted, args.table)
       const merging = operation.action === 'merge' || operation.action === 'unmerge'
@@ -14316,7 +14348,7 @@ async function docsTableStructureFlow(context, args) {
       executedUiCount += 1
       applyPredictedStructureOperation(predicted, args.table, operation)
     } catch (error) {
-      failure = { index, code: error?.code ?? 'DOCS_TABLE_STRUCTURE_FAILED', message: error instanceof Error ? error.message : String(error), mutationPossible: context.menuMutationPossible === true }
+      failure = { index, code: error?.code ?? 'DOCS_TABLE_STRUCTURE_FAILED', message: error instanceof Error ? error.message : String(error), mutationPossible: context.tableMutationDispatches > mutationStart }
       break
     }
   }
@@ -14376,6 +14408,7 @@ async function docsTableLocked(settings, args, tab, driver) {
     initialUrl: tab.url,
     deadline: driver.now() + DOCS_TABLE_DEADLINE_MS,
     deadlineMs: DOCS_TABLE_DEADLINE_MS,
+    tableMutationDispatches: 0,
     attemptedCount: 0,
     mutationPossible: false,
   }
@@ -14387,6 +14420,14 @@ async function docsTableLocked(settings, args, tab, driver) {
         timer = setTimeout(() => reject(docsFailure('deadline', 'DOCS_DEADLINE', `The Docs table operation exceeded ${DOCS_TABLE_DEADLINE_MS / 1000}s`)), DOCS_TABLE_DEADLINE_MS)
       }),
     ])
+  } catch (error) {
+    if (args.action !== 'read' && error instanceof Error) {
+      error.mutationPossible = context.tableMutationDispatches > 0
+      error.message += error.mutationPossible
+        ? '; Docs table mutation state may be partial; inspect the document and do not retry the whole operation blindly'
+        : '; no document mutation was sent'
+    }
+    throw error
   } finally {
     clearTimeout(timer)
   }
@@ -14416,9 +14457,6 @@ export async function docsTable(settings, args, io = {}) {
   docsTabLocks.set(tab.id, gate)
   try {
     return await run
-  } catch (error) {
-    if (error instanceof Error) error.message += '; Docs table mutation state may be partial; inspect the document and do not retry the whole operation blindly'
-    throw error
   } finally {
     if (docsTabLocks.get(tab.id) === gate) docsTabLocks.delete(tab.id)
   }

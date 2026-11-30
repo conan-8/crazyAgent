@@ -36,6 +36,9 @@ function checkKeys(value, allowed, label) {
 
 function optionalTable(args) {
   if (args.table !== undefined) boundedIndex(args.table, 1_000, 'table')
+  else if (['write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table'].includes(args.action)) {
+    throw tableFailure('DOCS_TABLE_REQUIRED', `${args.action} requires an explicit one-based table index from read or create; no mutation sent`)
+  }
 }
 
 function validateValue(value, label) {

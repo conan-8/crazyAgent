@@ -3914,7 +3914,7 @@ async function main() {
     assert.equal(settingsScroll.active, 'setting-apikey', 'A configured setup should focus without scrolling away from the top')
     assert.equal(await page.evaluate(`document.querySelector('[data-effort][aria-pressed="true"]').dataset.effort`), 'medium', 'the saved explicit Medium choice survives the Auto default')
     await page.evaluate(`document.querySelector('[data-effort="auto"]').click()`)
-    assert.equal(await page.evaluate(`document.getElementById('effort-hint').textContent`), 'Low for actions; medium for reading and synthesis')
+    assert.equal(await page.evaluate(`document.getElementById('effort-hint').textContent`), 'Minimal for actions; low for inspection; medium for synthesis')
     const initialAbout = await page.evaluate(`(() => ({
       version: document.getElementById('settings-version').textContent,
       manifest: chrome.runtime.getManifest().version,

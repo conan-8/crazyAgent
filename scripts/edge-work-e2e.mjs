@@ -404,7 +404,7 @@ console.log('PASS places lookup — bookmark + recent history + shortcuts, exact
 
 const waitFound = await evaluate(`(async () => { ${prefix}
   await mod.execute('navigate', { url: '${BASE}/form.html?late=5000' }, settings)
-  const result = await mod.execute('wait_for', { text: 'late content ready', timeout_ms: 10000 }, settings)
+  const result = await mod.execute('wait_for', { text: 'late content ready', timeout_ms: 10000, view: 'full' }, settings)
   return {
     op: result.op,
     waited: result.waited,
@@ -422,7 +422,7 @@ assert.match(waitFound.text, /late content ready/, 'late content is in the page 
 console.log(`PASS wait_for text found — ${waitFound.waited.elapsedMs}ms elapsed`)
 
 const waitMissing = await evaluate(`(async () => { ${prefix}
-  const result = await mod.execute('wait_for', { text: 'never-appears-zzz', timeout_ms: 1200 }, settings)
+  const result = await mod.execute('wait_for', { text: 'never-appears-zzz', timeout_ms: 1200, view: 'full' }, settings)
   return { waited: result.waited, image: result.image ? { width: result.image.width } : null }
 })()`)
 assert.equal(waitMissing.waited.found, false, 'missing text is not found')

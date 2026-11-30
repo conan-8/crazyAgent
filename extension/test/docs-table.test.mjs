@@ -502,24 +502,141 @@ test('Docs table arguments validate every action before browser access', () => {
   assert.deepEqual(parseDocsTableArgs({ action: 'create', rows: 2, columns: 2, values: [['a', 'b'], ['c', 'd']] }), {
     action: 'create', rows: 2, columns: 2, values: [['a', 'b'], ['c', 'd']],
   })
-  assert.deepEqual(parseDocsTableArgs({ action: 'insert_rows', row: 2, count: 2 }), { action: 'insert_rows', table: undefined, row: 2, position: 'after', count: 2 })
-  assert.deepEqual(parseDocsTableArgs({ action: 'delete_columns', columns: [3, 1] }), { action: 'delete_columns', table: undefined, columns: [3, 1] })
-  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, bold: true, highlight: '#FFFF00' }] }), { action: 'format', table: undefined, edits: [{ row: 1, bold: true, highlight: '#ffff00' }] })
-  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }] }), { action: 'format', table: undefined, edits: [{ row: 1, cell_background: '#cccccc' }] })
-  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }), { action: 'format', table: undefined, edits: [{ row: 1, bold: true, cell_background: '#cccccc' }] })
-  assert.deepEqual(parseDocsTableArgs({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }), { action: 'format', table: undefined, edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'insert_rows', table: 1, row: 2, count: 2 }), { action: 'insert_rows', table: 1, row: 2, position: 'after', count: 2 })
+  assert.deepEqual(parseDocsTableArgs({ action: 'delete_columns', table: 1, columns: [3, 1] }), { action: 'delete_columns', table: 1, columns: [3, 1] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', table: 1, edits: [{ row: 1, bold: true, highlight: '#FFFF00' }] }), { action: 'format', table: 1, edits: [{ row: 1, bold: true, highlight: '#ffff00' }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#CCCCCC' }] }), { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#cccccc' }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', table: 1, edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }), { action: 'format', table: 1, edits: [{ row: 1, bold: true, cell_background: '#cccccc' }] })
+  assert.deepEqual(parseDocsTableArgs({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }), { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }] })
   const invalid = [
     {}, { action: 'unknown' }, { action: 'create', rows: 0, columns: 2 },
     { action: 'create', rows: 2, columns: 2, values: [['only one']] },
-    { action: 'write', edits: [{ row: 1, column: 1, value: 'bad\nvalue' }] },
-    { action: 'write', edits: [{ row: 1, column: 1, value: 'x' }, { row: 1, column: 1, value: 'y' }], surprise: true },
-    { action: 'format', edits: [{ row: 1 }] },
-    { action: 'format', edits: [{ row: 1, cell_background: '#fff' }] },
-    { action: 'insert_rows', position: 'middle' },
-    { action: 'delete_rows', rows: [1, 1] },
-    { action: 'delete_columns', columns: [] },
+    { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'bad\nvalue' }] },
+    { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'x' }, { row: 1, column: 1, value: 'y' }], surprise: true },
+    { action: 'format', table: 1, edits: [{ row: 1 }] },
+    { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#fff' }] },
+    { action: 'insert_rows', table: 1, position: 'middle' },
+    { action: 'delete_rows', table: 1, rows: [1, 1] },
+    { action: 'delete_columns', table: 1, columns: [] },
   ]
   for (const args of invalid) assert.throws(() => parseDocsTableArgs(args), error => error.code.startsWith('DOCS_TABLE_'))
+})
+
+test('Docs table mutations require an explicit table index before browser access', async () => {
+  let browserCalls = 0
+  const io = { getWindowId: async () => { browserCalls += 1 } }
+  for (const action of ['write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table']) {
+    await assert.rejects(docsTable({}, { action }, io), error => error.code === 'DOCS_TABLE_REQUIRED')
+    await assert.rejects(docsTable({}, { action: 'table', tableAction: action }, io), error => error.code === 'DOCS_TABLE_REQUIRED')
+  }
+  assert.equal(browserCalls, 0)
+})
+
+test('Docs table creation distinguishes preflight clipboard failure from a prior paragraph mutation', async () => {
+  for (const text of ['', 'Sentinel']) {
+    const fake = fakeDocs([para(text)])
+    const original = fake.io.runInTab
+    fake.io.runInTab = async (id, fn, [command, args]) => command === 'pasteHtml'
+      ? { ok: true, handled: false, mutationPossible: false }
+      : original(id, fn, [command, args])
+    fake.io.preserveClipboard = async () => { throw new Error('Document is not focused') }
+    await assert.rejects(docsTable({}, {
+      action: 'create', rows: 12, columns: 1,
+    }, fake.io), error => {
+      assert.equal(error.code, 'DOCS_CLIPBOARD_FAILED')
+      assert.equal(error.mutationPossible, Boolean(text))
+      if (text) assert.match(error.message, /may be partial/)
+      else {
+        assert.match(error.message, /no document mutation was sent/)
+        assert.doesNotMatch(error.message, /may be partial/)
+      }
+      return true
+    })
+    assert.deepEqual(fake.state.blocks.map(block => block.text), text ? [text, ''] : [''])
+  }
+})
+
+test('Docs table creation treats a lost or unhandled paste response as possible mutation', async () => {
+  for (const lostResponse of [false, true]) {
+    const fake = fakeDocs([para()])
+    const original = fake.io.runInTab
+    fake.io.runInTab = async (id, fn, [command, args]) => {
+      if (command !== 'pasteHtml') return original(id, fn, [command, args])
+      fake.state.blocks.push(table([['landed']]))
+      if (lostResponse) throw new Error('paste response lost')
+      return { ok: true, handled: false, mutationPossible: true }
+    }
+    fake.io.preserveClipboard = async () => { throw new Error('Document is not focused') }
+    await assert.rejects(docsTable({}, { action: 'create', rows: 12, columns: 1 }, fake.io), error => {
+      assert.equal(error.code, 'DOCS_CLIPBOARD_FAILED')
+      assert.equal(error.mutationPossible, true)
+      assert.match(error.message, /may be partial/)
+      assert.doesNotMatch(error.message, /no document mutation was sent/)
+      return true
+    })
+    assert.equal(selectDocsTable(fake.state.blocks).rows[0][0].text, 'landed')
+  }
+})
+
+test('Docs table write distinguishes debugger preflight failure from dispatched input failure', async () => {
+  for (const afterDispatch of [false, true]) {
+    const fake = fakeDocs([table([['before']])])
+    const original = fake.io.runInTab
+    let selected = false
+    fake.io.runInTab = async (id, fn, [command, args]) => {
+      const result = await original(id, fn, [command, args])
+      if (command === 'documentSelection' && result.text === 'before') selected = true
+      return result
+    }
+    fake.io.withDebugger = async (_id, fn) => {
+      if (selected && !afterDispatch) throw new Error('debugger unavailable')
+      return fn()
+    }
+    const originalKey = fake.io.dispatchTrustedKey
+    fake.io.dispatchTrustedKey = async (id, spec, mask) => {
+      await originalKey(id, spec, mask)
+      if (spec.key === 'Delete') throw new Error('response lost after clearing the cell')
+    }
+    const result = await docsTable({}, { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'after' }] }, fake.io)
+    assert.equal(result.docs.status, 'failed')
+    assert.equal(result.docs.failure.mutationPossible, afterDispatch)
+    assert.equal(result.docs.results[0].mutationPossible, afterDispatch)
+    assert.equal(selectDocsTable(fake.state.blocks).rows[0][0].paragraphs[0].text, afterDispatch ? '' : 'before')
+  }
+})
+
+test('Docs table size-focus refusal reports no mutation for that edit and leaves mixed-format work unattempted', async () => {
+  for (const earlierEdit of [false, true]) {
+    const fake = fakeDocs([table([['first', 'second']])])
+    const original = fake.io.runInTab
+    fake.io.runInTab = async (id, fn, [command, args]) => command === 'format' && args.attributes?.includes('font_size')
+      ? {
+        ok: true, fontSize: 11, fontSizePoint: { x: 40, y: 20 }, fontSizeFocused: false,
+        ...args.fontSizeClick ? { focusDiagnostic: { active: 'iframe', hitAtClick: 'div' } } : {},
+      }
+      : original(id, fn, [command, args])
+    const click = fake.io.trustedClick
+    fake.io.trustedClick = async (id, x, y) => x === 40 ? undefined : click(id, x, y)
+    const result = await docsTable({}, {
+      action: 'format', table: 1,
+      edits: [
+        ...earlierEdit ? [{ row: 1, column: 1, bold: true }] : [],
+        { row: 1, column: 2, font_size: 12, cell_background: '#cccccc' },
+      ],
+    }, fake.io)
+    assert.equal(result.docs.status, earlierEdit ? 'partial' : 'failed')
+    assert.equal(result.docs.failure.stage, 'format-size-focus')
+    assert.equal(result.docs.failure.mutationPossible, false)
+    assert.match(result.docs.failure.message, /"active":"iframe","hitAtClick":"div"/)
+    assert.equal(result.docs.verifiedCount, earlierEdit ? 1 : 0)
+    assert.equal(result.docs.results.at(-1).status, 'unattempted')
+    assert.equal(result.docs.results.at(-1).phase, 'cell_background')
+    const cells = selectDocsTable(fake.state.blocks).rows[0]
+    assert.equal(cells[0].paragraphs[0].runs[0].bold, earlierEdit)
+    assert.equal(cells[1].paragraphs[0].runs[0].fontSize, undefined)
+    assert.equal(cells[1].background, 'none')
+    assert.equal(fake.state.inserts, 0, 'focus refusal must precede all text input')
+  }
 })
 
 test('Docs table Find plans distinguish duplicate cells and navigate to an empty target', () => {
@@ -649,7 +766,7 @@ test('Docs table write replaces duplicate and empty cells with per-cell export v
     staleBody = exportHtml(fake.state.blocks)
     return fetchExport()
   }
-  const result = await docsTable({}, { action: 'write', edits: [
+  const result = await docsTable({}, { action: 'write', table: 1, edits: [
     { row: 1, column: 1, value: 'first' },
     { row: 1, column: 2, value: 'first' },
     { row: 1, column: 3, value: 'third' },
@@ -667,17 +784,17 @@ test('Docs table write deletes the proven selection before inserting (insertText
   // Delete-before-insert step the cell would read 'KerfuffleBumbershoot' and
   // the export verification would fail; with it the exact value lands.
   const fake = fakeDocs([table([['Bumbershoot', 'keep'], ['x', 'y']])], { insertTextAppends: true })
-  const result = await docsTable({}, { action: 'write', edits: [{ row: 1, column: 1, value: 'Kerfuffle' }] }, fake.io)
+  const result = await docsTable({}, { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'Kerfuffle' }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(row => row.map(item => item.text)), [['Kerfuffle', 'keep'], ['x', 'y']])
 })
 
 test('Docs table write validates all targets before input and fails closed on an unanchored empty table', async () => {
   const duplicate = fakeDocs([table([['a', 'b']])])
-  await assert.rejects(docsTable({}, { action: 'write', edits: [{ row: 1, column: 1, value: 'x' }, { row: 1, column: 1, value: 'y' }] }, duplicate.io), error => error.code === 'DOCS_TABLE_DUPLICATE_TARGET')
+  await assert.rejects(docsTable({}, { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'x' }, { row: 1, column: 1, value: 'y' }] }, duplicate.io), error => error.code === 'DOCS_TABLE_DUPLICATE_TARGET')
   assert.equal(duplicate.state.inserts, 0)
   const empty = fakeDocs([table([['', '']])])
-  const result = await docsTable({}, { action: 'write', edits: [{ row: 1, column: 2, value: 'x' }] }, empty.io)
+  const result = await docsTable({}, { action: 'write', table: 1, edits: [{ row: 1, column: 2, value: 'x' }] }, empty.io)
   assert.equal(result.docs.status, 'failed')
   assert.equal(result.docs.failure.code, 'DOCS_TABLE_UNANCHORED')
   assert.equal(empty.state.inserts, 0)
@@ -685,7 +802,7 @@ test('Docs table write validates all targets before input and fails closed on an
 
 test('Docs table formats a header row without changing data rows', async () => {
   const fake = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])])
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, fake.io)
   assert.equal(result.docs.status, 'completed')
   assert.equal(result.docs.tableAction, 'format')
   const actual = selectDocsTable(fake.state.blocks)
@@ -698,7 +815,7 @@ test('Docs table formatting uses exact baseline toggle evidence when the toolbar
   const plans = planDocsFormatEdits(initial, [{ text: 'H1', bold: true }])
   assert.deepEqual(docsFormatToggleEvidence(initial, plans[0]), { bold: false, italic: false, underline: false })
   const fake = fakeDocs(initial, { toolbarUnavailable: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   const actual = selectDocsTable(fake.state.blocks)
   assert.ok(actual.rows[0].every(item => item.paragraphs[0].runs.every(run => run.bold)))
@@ -709,7 +826,7 @@ test('Docs table already-applied formatting reports baseline export evidence wit
   const initial = [table([['H1', 'H2'], ['D1', 'D2']])]
   for (const target of initial[0].rows[0]) for (const run of target.paragraphs[0].runs) run.bold = true
   const fake = fakeDocs(initial, { toolbarUnavailable: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, fake.io)
   assert.equal(result.docs.status, 'already_applied', JSON.stringify(result.docs))
   assert.equal(result.docs.verifiedBy, 'baseline-export')
   assert.equal(result.docs.verifiedCount, 2)
@@ -730,7 +847,7 @@ test('Docs table formatting waits for document focus before trusting the selecte
     if (command === 'format' && staleToolbar && fake.state.findValue !== 'H1') return { ok: true, bold: true }
     return runInTab(tabId, func, [command, args])
   }
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.ok(selectDocsTable(fake.state.blocks).rows[0].every(item => item.paragraphs[0].runs.every(run => run.bold)))
   assert.equal(focusProbes, 6)
@@ -738,7 +855,7 @@ test('Docs table formatting waits for document focus before trusting the selecte
 
 test('Docs table applies exact cell backgrounds without changing text highlights or data cells', async () => {
   const fake = fakeDocs([table([['H1', 'H2', 'H3'], ['D1', 'D2', 'D3']])])
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#CCCCCC' }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.equal(result.docs.verifiedCount, 3)
   assert.equal(result.docs.appliedCount, 3)
@@ -752,7 +869,7 @@ test('Docs table applies exact cell backgrounds without changing text highlights
 
 test('Docs table applies an exact visible background preset without opening the custom dialog', async () => {
   const fake = fakeDocs([table([['H1', 'H2', 'H3'], ['D1', 'D2', 'D3']])], { backgroundPresetOnly: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, cell_background: '#D9D9D9' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#D9D9D9' }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.equal(result.docs.verifiedCount, 3)
   assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(row => row.map(item => item.background)), [['#d9d9d9', '#d9d9d9', '#d9d9d9'], ['none', 'none', 'none']])
@@ -767,7 +884,7 @@ test('Docs table waits for the reflowing palette to settle before clicking the e
   // for the first probes. The flow must click only the settled point (x=63),
   // never a moving one, and still apply the exact colour to every target cell.
   const fake = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true, paletteReflowProbes: 3 })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, cell_background: '#D9D9D9' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#D9D9D9' }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(row => row.map(item => item.background)), [['#d9d9d9', '#d9d9d9'], ['none', 'none']])
   assert.equal(fake.state.clicks.filter(x => x === 63).length, 1)
@@ -777,7 +894,7 @@ test('Docs table waits for the reflowing palette to settle before clicking the e
 
 test('Docs table batches whole-table backgrounds once per row', async () => {
   const fake = fakeDocs([table([['A1', 'A2', 'A3'], ['B1', 'B2', 'B3'], ['C1', 'C2', 'C3']])], { backgroundPresetOnly: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ cell_background: '#D9D9D9' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ cell_background: '#D9D9D9' }] }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.equal(result.docs.verifiedCount, 9)
   assert.equal(result.docs.appliedCount, 9)
@@ -788,10 +905,13 @@ test('Docs table batches whole-table backgrounds once per row', async () => {
 
 test('Docs table overlapping background regions fail during planning with a scoped correction', async () => {
   const fake = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
-  await assert.rejects(docsTable({}, { action: 'format', edits: [{ cell_background: '#d9d9d9' }, { cell_background: '#d9d9d9' }] }, fake.io), error => {
+  await assert.rejects(docsTable({}, { action: 'format', table: 1, edits: [{ cell_background: '#d9d9d9' }, { cell_background: '#d9d9d9' }] }, fake.io), error => {
     assert.equal(error.code, 'DOCS_TABLE_DUPLICATE_TARGET')
     assert.match(error.message, /use one edit per region/)
     assert.match(error.message, /planning failed before any background mutation/)
+    assert.equal(error.mutationPossible, false)
+    assert.match(error.message, /no document mutation was sent/)
+    assert.doesNotMatch(error.message, /may be partial/)
     return true
   })
   assert.equal(fake.state.exports, 1)
@@ -801,7 +921,7 @@ test('Docs table overlapping background regions fail during planning with a scop
 
 test('Docs table fails closed when the palette never settles on a stable point', async () => {
   const fake = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true, paletteNeverStable: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, column: 1, cell_background: '#D9D9D9' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, column: 1, cell_background: '#D9D9D9' }] }, fake.io)
   assert.equal(result.docs.status, 'failed')
   assert.equal(result.docs.failure.code, 'DOCS_WAIT_TIMEOUT')
   assert.equal(fake.state.clicks.some(x => x >= 100), false)
@@ -811,9 +931,10 @@ test('Docs table fails closed when the palette never settles on a stable point',
 
 test('Docs table rejects an unavailable background instead of substituting a preset', async () => {
   const fake = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
-  const result = await docsTable({}, { action: 'format', edits: [{ row: 1, column: 1, cell_background: '#D9E2F3' }] }, fake.io)
+  const result = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, column: 1, cell_background: '#D9E2F3' }] }, fake.io)
   assert.equal(result.docs.status, 'failed')
   assert.equal(result.docs.failure.code, 'DOCS_TABLE_COLOR_UNAVAILABLE')
+  assert.equal(result.docs.failure.mutationPossible, false)
   assert.equal(fake.state.clicks.includes(63), false)
   assert.equal(fake.state.clicks.includes(12), false)
   assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(row => row.map(item => item.background)), [['none', 'none'], ['none', 'none']])
@@ -836,22 +957,22 @@ test('Docs table cell-background verification detects wrong values and collatera
 
 test('Docs table inserts and deletes rows and columns through exact native commands', async () => {
   const fake = fakeDocs([table([['a', 'b'], ['c', 'd']])])
-  const insertedRows = await docsTable({}, { action: 'insert_rows', count: 2 }, fake.io)
+  const insertedRows = await docsTable({}, { action: 'insert_rows', table: 1, count: 2 }, fake.io)
   assert.equal(insertedRows.docs.status, 'completed')
   assert.equal(insertedRows.tables[0].rows, 4)
-  const insertedColumns = await docsTable({}, { action: 'insert_columns', column: 1, position: 'before' }, fake.io)
+  const insertedColumns = await docsTable({}, { action: 'insert_columns', table: 1, column: 1, position: 'before' }, fake.io)
   assert.equal(insertedColumns.docs.status, 'completed')
   assert.equal(insertedColumns.tables[0].columns, 3)
-  const populated = await docsTable({}, { action: 'write', edits: [
+  const populated = await docsTable({}, { action: 'write', table: 1, edits: [
     { row: 1, column: 1, value: 'u' }, { row: 2, column: 1, value: 'v' },
     { row: 3, column: 1, value: 'e' }, { row: 3, column: 2, value: 'f' }, { row: 3, column: 3, value: 'g' },
     { row: 4, column: 1, value: 'h' }, { row: 4, column: 2, value: 'i' }, { row: 4, column: 3, value: 'j' },
   ] }, fake.io)
   assert.equal(populated.docs.status, 'completed', JSON.stringify(populated.docs))
-  const deletedRows = await docsTable({}, { action: 'delete_rows', rows: [3, 4] }, fake.io)
+  const deletedRows = await docsTable({}, { action: 'delete_rows', table: 1, rows: [3, 4] }, fake.io)
   assert.equal(deletedRows.docs.status, 'completed', JSON.stringify(deletedRows.docs))
   assert.equal(deletedRows.tables[0].rows, 2)
-  const deletedColumns = await docsTable({}, { action: 'delete_columns', columns: [1] }, fake.io)
+  const deletedColumns = await docsTable({}, { action: 'delete_columns', table: 1, columns: [1] }, fake.io)
   assert.equal(deletedColumns.docs.status, 'completed')
   assert.deepEqual(deletedColumns.tables[0].cells.map(row => row.map(item => item.value)), [['a', 'b'], ['c', 'd']])
   assert.ok(fake.state.clicks.every(x => x === 50))
@@ -864,7 +985,7 @@ test('Docs table merges and unmerges an exact last-row pair with collateral veri
     ['Beta', '34', 'Second sample'],
     ['Total', '46', ''],
   ])])
-  const merged = await docsTable({}, { action: 'merge', row: 4, column: 2 }, fake.io)
+  const merged = await docsTable({}, { action: 'merge', table: 1, row: 4, column: 2 }, fake.io)
   assert.equal(merged.docs.status, 'completed', JSON.stringify(merged.docs))
   const mergedTable = selectDocsTable(fake.state.blocks)
   assert.equal(mergedTable.rows[3].length, 2)
@@ -872,7 +993,7 @@ test('Docs table merges and unmerges an exact last-row pair with collateral veri
   assert.equal(mergedTable.rows[3][1].text, '46')
   assert.deepEqual(mergedTable.rows[0].map(item => item.text), ['Name', 'Value', 'Notes'])
 
-  const unmerged = await docsTable({}, { action: 'unmerge', row: 4, column: 2 }, fake.io)
+  const unmerged = await docsTable({}, { action: 'unmerge', table: 1, row: 4, column: 2 }, fake.io)
   assert.equal(unmerged.docs.status, 'completed', JSON.stringify(unmerged.docs))
   const restored = selectDocsTable(fake.state.blocks)
   assert.deepEqual(restored.rows[3].map(item => item.text), ['Total', '46', ''])
@@ -881,7 +1002,7 @@ test('Docs table merges and unmerges an exact last-row pair with collateral veri
 
 test('Docs table merge falls back to exact native menus when menu search does not open', async () => {
   const fake = fakeDocs([table([['A', 'B'], ['C', 'D']])], { menuSearch: false })
-  const result = await docsTable({}, { action: 'merge', row: 1, column: 1 }, fake.io)
+  const result = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 1 }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   const actual = selectDocsTable(fake.state.blocks)
   assert.equal(actual.rows[0].length, 1)
@@ -910,7 +1031,7 @@ test('Docs table unmerge refuses unsupported merged shapes before any table comm
     const fake = fakeDocs([blocks_])
     const before = JSON.stringify(fake.state.blocks)
     await assert.rejects(
-      docsTable({}, { action: 'unmerge', row, column }, fake.io),
+      docsTable({}, { action: 'unmerge', table: 1, row, column }, fake.io),
       error => error.code === 'DOCS_TABLE_MERGED_UNSUPPORTED' && /no table command was sent/u.test(error.message),
     )
     assert.equal(fake.state.clicks.length, 0)
@@ -924,18 +1045,18 @@ test('Docs table unmerge refuses a row/column that does not address the only mer
   blocks_.rows[0][1].colspan = 2
   for (const [row, column] of [[1, 1], [1, 3], [2, 1]]) {
     const fake = fakeDocs([blocks_])
-    await assert.rejects(docsTable({}, { action: 'unmerge', row, column }, fake.io), error => error.code === 'DOCS_TABLE_TARGET_NOT_FOUND')
+    await assert.rejects(docsTable({}, { action: 'unmerge', table: 1, row, column }, fake.io), error => error.code === 'DOCS_TABLE_TARGET_NOT_FOUND')
     assert.equal(fake.state.clicks.length, 0)
   }
 })
 
 test('Docs table unmerges a supported middle-of-row two-cell merge with exact row verification', async () => {
   const fake = fakeDocs([table([['X', 'A', 'B', 'Y']])])
-  const merged = await docsTable({}, { action: 'merge', row: 1, column: 2 }, fake.io)
+  const merged = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 2 }, fake.io)
   assert.equal(merged.docs.status, 'completed', JSON.stringify(merged.docs))
   const mergedRow = selectDocsTable(fake.state.blocks).rows[0]
   assert.deepEqual(mergedRow.map(item => [item.text, item.colspan]), [['X', 1], ['A\nB', 2], ['Y', 1]])
-  const unmerged = await docsTable({}, { action: 'unmerge', row: 1, column: 2 }, fake.io)
+  const unmerged = await docsTable({}, { action: 'unmerge', table: 1, row: 1, column: 2 }, fake.io)
   assert.equal(unmerged.docs.status, 'completed', JSON.stringify(unmerged.docs))
   const restoredRow = selectDocsTable(fake.state.blocks).rows[0]
   assert.deepEqual(restoredRow.map(item => [item.text, item.colspan, item.rowspan]), [
@@ -945,7 +1066,7 @@ test('Docs table unmerges a supported middle-of-row two-cell merge with exact ro
 
 test('Docs table merge requires the two-cell selection extension', async () => {
   const fake = fakeDocs([table([['A', 'B'], ['C', 'D']])], { shiftExtend: false })
-  const result = await docsTable({}, { action: 'merge', row: 1, column: 1 }, fake.io)
+  const result = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 1 }, fake.io)
   assert.equal(result.docs.status, 'failed')
   assert.equal(result.docs.failure.code, 'DOCS_WAIT_TIMEOUT')
   assert.equal(fake.state.clicks.length, 0)
@@ -957,7 +1078,7 @@ test('Docs table merge collapses the cell selection before extending across cell
   // collapsed selection extends by cells. Without the collapse step the span
   // never reaches two cells and "Merge cells" stays disabled (DOCS_WAIT_TIMEOUT).
   const fake = fakeDocs([table([['A', 'B'], ['C', 'D']])], { mergeNeedsCollapse: true })
-  const result = await docsTable({}, { action: 'merge', row: 1, column: 1 }, fake.io)
+  const result = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 1 }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   const rows = selectDocsTable(fake.state.blocks).rows
   assert.equal(rows[0][0].colspan, 2)
@@ -966,7 +1087,7 @@ test('Docs table merge collapses the cell selection before extending across cell
 
 test('Docs table merge refuses an empty left target before any native command', async () => {
   const fake = fakeDocs([table([['', 'B']])])
-  const result = await docsTable({}, { action: 'merge', row: 1, column: 1 }, fake.io)
+  const result = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 1 }, fake.io)
   assert.equal(result.docs.status, 'failed')
   assert.equal(result.docs.failure.code, 'DOCS_TABLE_UNMAPPABLE')
   assert.equal(fake.state.clicks.length, 0)
@@ -1024,7 +1145,7 @@ test('Docs table unmerge verification rejects a wrong second cell and damaged ne
 
 test('Docs table delete removes only the selected table', async () => {
   const fake = fakeDocs([para('before'), table([['a']]), para('after')])
-  const result = await docsTable({}, { action: 'delete_table' }, fake.io)
+  const result = await docsTable({}, { action: 'delete_table', table: 1 }, fake.io)
   assert.equal(result.docs.status, 'completed')
   assert.equal(fake.state.blocks.some(block => block.kind === 'table'), false)
   assert.deepEqual(fake.state.blocks.map(block => block.text), ['before', 'after'])
@@ -1149,7 +1270,7 @@ test('Docs table menu command falls back to Format > Table when Alt+/ search ope
     }
     return origRun(tabId, func, payload)
   }
-  const result = await docsTable({}, { action: 'merge', row: 1, column: 1 }, fake.io)
+  const result = await docsTable({}, { action: 'merge', table: 1, row: 1, column: 1 }, fake.io)
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
   assert.ok(fake.state.clicks.includes(70), 'fell back to native Format menu')
   assert.ok(fake.state.hovers.includes(71), 'hovered native Table submenu')
@@ -1171,7 +1292,7 @@ test('Docs table anchor selectors prefer unique fewest-occurrence cells', () => 
 
 test('Docs table cell backgrounds shade empty cells via Tab and fail closed on wholly empty tables', async () => {
   const halfEmpty = fakeDocs([table([['Anchor', ''], ['B1', '']])])
-  const okRes = await docsTable({}, { action: 'format', edits: [{ column: 2, cell_background: '#D9D9D9' }] }, halfEmpty.io)
+  const okRes = await docsTable({}, { action: 'format', table: 1, edits: [{ column: 2, cell_background: '#D9D9D9' }] }, halfEmpty.io)
   assert.equal(okRes.docs.status, 'completed', JSON.stringify(okRes.docs))
   assert.equal(halfEmpty.state.exports, 2)
   assert.equal(halfEmpty.state.clicks.filter(x => x === 50).length, 1, 'opens Table options only once')
@@ -1182,7 +1303,7 @@ test('Docs table cell backgrounds shade empty cells via Tab and fail closed on w
 
   const allEmpty = fakeDocs([table([['', ''], ['', '']])])
   await assert.rejects(
-    docsTable({}, { action: 'format', edits: [{ row: 1, cell_background: '#D9D9D9' }] }, allEmpty.io),
+    docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#D9D9D9' }] }, allEmpty.io),
     error => error.code === 'DOCS_TABLE_UNANCHORED',
   )
   assert.equal(allEmpty.state.clicks.length, 0)
@@ -1199,9 +1320,10 @@ test('Docs table cell background keeps panel open across groups and closes it in
     }
     return origClick(tabId, x, y)
   }
-  const res = await docsTable({}, { action: 'format', edits: [{ column: 1, cell_background: '#B4C6E7' }] }, fake.io)
+  const res = await docsTable({}, { action: 'format', table: 1, edits: [{ column: 1, cell_background: '#B4C6E7' }] }, fake.io)
   assert.equal(res.docs.status, 'partial', JSON.stringify(res.docs))
   assert.equal(res.docs.verifiedCount, 1)
+  assert.equal(res.docs.failure.mutationPossible, true)
   assert.equal(fake.state.cellPanelOpen, false, 'side sheet closed in finally after error')
   assert.equal(fake.state.exports, 2, '1 baseline + 1 final partial batch verify')
 })
@@ -1214,7 +1336,7 @@ test('Docs table format uses Tab stepping after one anchor and falls back cleanl
     if (spec.key.toLowerCase() === 'f' && mask === 2) findOpens += 1
     return origKey(tabId, spec, mask)
   }
-  const fastRes = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, tabStepped.io)
+  const fastRes = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, tabStepped.io)
   assert.equal(fastRes.docs.status, 'completed')
   assert.equal(tabStepped.state.exports, 2, 'single baseline export shared with docsFormatManyFlow + single verify')
   assert.equal(findOpens, 1, 'Find opened only once to anchor Tab stepping')
@@ -1226,7 +1348,7 @@ test('Docs table format uses Tab stepping after one anchor and falls back cleanl
     if (spec.key.toLowerCase() === 'f' && mask === 2) fallbackFindOpens += 1
     return origFallbackKey(tabId, spec, mask)
   }
-  const fbRes = await docsTable({}, { action: 'format', edits: [{ row: 1, bold: true }] }, fallback.io)
+  const fbRes = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, bold: true }] }, fallback.io)
   assert.equal(fbRes.docs.status, 'completed', JSON.stringify(fbRes.docs))
   assert.ok(fallbackFindOpens >= 2, 'fell back to Find when Tab selection could not be proven')
   assert.ok(selectDocsTable(fallback.state.blocks).rows[0].every(item => item.paragraphs[0].runs.every(run => run.bold)))
@@ -1235,7 +1357,7 @@ test('Docs table format uses Tab stepping after one anchor and falls back cleanl
 test('Docs table multi-edit write and multi-op structure each run one final batch export verification', async () => {
   const writer = fakeDocs([table([['A', ''], ['C', '']])])
   const writeRes = await docsTable({}, {
-    action: 'write',
+    action: 'write', table: 1,
     edits: [
       { row: 1, column: 2, value: 'B' },
       { row: 2, column: 2, value: 'D' },
@@ -1248,7 +1370,7 @@ test('Docs table multi-edit write and multi-op structure each run one final batc
   assert.deepEqual(selectDocsTable(writer.state.blocks).rows.map(row => row.map(c => c.text)), [['A2', 'B'], ['C', 'D']])
 
   const struct = fakeDocs([table([['r1c1', 'r1c2'], ['r2c1', 'r2c2'], ['r3c1', 'r3c2']])])
-  const insRes = await docsTable({}, { action: 'insert_rows', row: 2, position: 'before', count: 2 }, struct.io)
+  const insRes = await docsTable({}, { action: 'insert_rows', table: 1, row: 2, position: 'before', count: 2 }, struct.io)
   assert.equal(insRes.docs.status, 'completed', JSON.stringify(insRes.docs))
   assert.equal(insRes.docs.completedCount, 2)
   assert.equal(struct.state.exports, 2, '1 baseline + 1 final structure export')
@@ -1376,7 +1498,7 @@ test('Docs table multi-tab anchor fallback sends Ctrl+Home, skips cross-tab coll
     return origRun(tabId, func, [command, args])
   }
 
-  const bgRes = await docsTable({}, { action: 'format', edits: [{ column: 2, cell_background: '#B4C6E7' }] }, fake.io)
+  const bgRes = await docsTable({}, { action: 'format', table: 1, edits: [{ column: 2, cell_background: '#B4C6E7' }] }, fake.io)
   assert.equal(bgRes.docs.status, 'completed', JSON.stringify(bgRes.docs))
   assert.deepEqual(selectDocsTable(fake.state.blocks).rows.map(r => r.map(c => c.background)), [
     ['none', '#b4c6e7', 'none'],
@@ -1385,7 +1507,7 @@ test('Docs table multi-tab anchor fallback sends Ctrl+Home, skips cross-tab coll
   assert.ok(keys.some(k => k.key === 'Home' && k.mask === 2), 'sent Ctrl+Home on ?tab=t.0 URL')
   assert.equal(enterCount, 0, 'did not navigate inside colliding Academic matches')
 
-  const fmtRes = await docsTable({}, { action: 'format', edits: [{ row: 1, column: 1, bold: true }] }, fake.io)
+  const fmtRes = await docsTable({}, { action: 'format', table: 1, edits: [{ row: 1, column: 1, bold: true }] }, fake.io)
   assert.equal(fmtRes.docs.status, 'completed', JSON.stringify(fmtRes.docs))
   assert.equal(selectDocsTable(fake.state.blocks).rows[0][0].paragraphs[0].runs[0].bold, true)
 })
@@ -1477,7 +1599,7 @@ test('Docs table write Tab-steps sequential duplicate cells with selection proof
       edits.push({ row: r, column: c, value: `v${r}c${c}` })
     }
   }
-  const res = await docsTable({}, { action: 'write', edits }, fake.io)
+  const res = await docsTable({}, { action: 'write', table: 1, edits }, fake.io)
   assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
   assert.equal(res.docs.verifiedCount, 20)
   assert.equal(findOpens, 1, 'opens Find once to anchor, then Tab-steps remaining 19 cells')
@@ -1503,7 +1625,7 @@ test('Docs table write Tab-steps sequential duplicate cells with selection proof
     return origFbKey(tabId, spec, mask)
   }
   const fbRes = await docsTable({}, {
-    action: 'write',
+    action: 'write', table: 1,
     edits: [
       { row: 1, column: 1, value: 'a1' },
       { row: 1, column: 2, value: 'a2' },
@@ -1565,11 +1687,11 @@ test('Docs table format and cell_background allow up to 200 expanded cells while
     return origKey(tabId, spec, mask)
   }
 
-  const fmt60 = await docsTable({}, { action: 'format', edits: [{ font_size: 8 }] }, fake.io)
+  const fmt60 = await docsTable({}, { action: 'format', table: 1, edits: [{ font_size: 8 }] }, fake.io)
   assert.equal(fmt60.docs.status, 'completed', JSON.stringify(fmt60.docs))
   assert.equal(fmt60.docs.verifiedCount, 60)
 
-  const bg60 = await docsTable({}, { action: 'format', edits: [{ cell_background: '#F4F1E8' }] }, fake.io)
+  const bg60 = await docsTable({}, { action: 'format', table: 1, edits: [{ cell_background: '#F4F1E8' }] }, fake.io)
   assert.equal(bg60.docs.status, 'completed', JSON.stringify(bg60.docs))
   assert.equal(bg60.docs.verifiedCount, 60)
 
@@ -1583,7 +1705,7 @@ test('Docs table format supports mixed text attributes and cell_background in on
   // 1) Single edit carrying both bold and cell_background applies and verifies both.
   const single = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
   const singleRes = await docsTable({}, {
-    action: 'format',
+    action: 'format', table: 1,
     edits: [{ row: 1, bold: true, cell_background: '#D9D9D9' }],
   }, single.io)
   assert.equal(singleRes.docs.status, 'completed', JSON.stringify(singleRes.docs))
@@ -1596,7 +1718,7 @@ test('Docs table format supports mixed text attributes and cell_background in on
   // 2) Mixed edits[] array applies shading and text formatting together.
   const multi = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
   const multiRes = await docsTable({}, {
-    action: 'format',
+    action: 'format', table: 1,
     edits: [{ row: 1, cell_background: '#D9D9D9' }, { row: 2, bold: true }],
   }, multi.io)
   assert.equal(multiRes.docs.status, 'completed', JSON.stringify(multiRes.docs))
@@ -1610,7 +1732,7 @@ test('Docs table format supports mixed text attributes and cell_background in on
   const bad = fakeDocs([table([['H1', 'H2'], ['D1', 'D2']])], { backgroundPresetOnly: true })
   await assert.rejects(
     () => docsTable({}, {
-      action: 'format',
+      action: 'format', table: 1,
       edits: [
         { row: 1, bold: true, cell_background: '#D9D9D9' },
         { row: 1, column: 1, cell_background: '#CCCCCC' },
@@ -1646,7 +1768,7 @@ test('Docs table cell_background verifies Tab landing cell and recovers via Find
     }
     return origKey(tabId, spec, mask)
   }
-  const res = await docsTable({}, { action: 'format', edits: [{ column: 1, cell_background: '#D9D9D9' }] }, fake.io)
+  const res = await docsTable({}, { action: 'format', table: 1, edits: [{ column: 1, cell_background: '#D9D9D9' }] }, fake.io)
   assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
   assert.equal(droppedTabs, 2)
   assert.equal(res.docs.verifiedCount, 3)

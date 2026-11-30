@@ -83,7 +83,7 @@ const CONNECT_WAIT_MS = 3_000
 const MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 // Mid-turn image pruning tolerates this many live images above imageHistoryKeep
 // before one batched offload runs; batching keeps prompt-cache invalidation rare.
-const MID_TURN_IMAGE_GAP = 8
+const MID_TURN_IMAGE_GAP = 16
 /** Clipboard contract mirrored by the extension executor. */
 const CLIPBOARD_ACTIONS = ['copy', 'read', 'write', 'paste', 'clear']
 const CLIPBOARD_TARGETS = ['virtual', 'system']
@@ -98,6 +98,70 @@ const DOCS_OCCURRENCE_SCHEMA = {
     { type: 'integer', minimum: 1 },
   ],
   description: 'Optional explicit occurrence: first, last, or a one-based positive integer. Omit to require one unique match; there is no all mode.',
+}
+
+function docsTableSchema() {
+  const index = maximum => ({ type: 'integer', minimum: 1, maximum })
+  const array = (items, maxItems) => ({ type: 'array', minItems: 1, maxItems, items })
+  const closed = (properties, required = []) => ({ type: 'object', additionalProperties: false, properties, required })
+  const table = { ...index(1000), description: 'Explicit one-based document table index from read or create.' }
+  const row = index(100)
+  const column = index(20)
+  const value = { type: 'string', maxLength: 2000, pattern: '^[^\\r\\n\\t]*$' }
+  const hex = { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' }
+  const position = { type: 'string', enum: ['before', 'after'] }
+  const count = index(20)
+  const style = {
+    font_size: index(400), font: { type: 'string', pattern: '\\S', minLength: 1, maxLength: DOCS_FONT_MAX_CHARS },
+    bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
+    color: hex, highlight: { anyOf: [hex, { const: 'none' }] }, cell_background: hex,
+  }
+  const format = {
+    ...closed({ row, column, paragraph_style: { type: 'string', enum: DOCS_PARAGRAPH_STYLES }, ...style }),
+    anyOf: [...DOCS_FORMAT_MANY_ATTRIBUTES, 'cell_background'].map(key => ({ required: [key] })),
+  }
+  const styles = array({
+    ...closed({
+      row, column, rows: { ...array(row, 100), uniqueItems: true }, columns: { ...array(column, 20), uniqueItems: true },
+      ...style, font: { ...style.font, maxLength: 80 },
+    }),
+    anyOf: Object.keys(style).map(key => ({ required: [key] })),
+    not: { anyOf: [{ required: ['row', 'rows'] }, { required: ['column', 'columns'] }] },
+  }, 50)
+  const merges = array({
+    ...closed({ row, column, rowspan: row, colspan: column }, ['row', 'column']),
+    anyOf: [
+      { required: ['rowspan'], properties: { rowspan: { ...row, minimum: 2 } } },
+      { required: ['colspan'], properties: { colspan: { ...column, minimum: 2 } } },
+    ],
+  }, 50)
+  const action = (name, properties, required = []) => closed({ action: { const: name }, ...properties }, ['action', ...required])
+  const variants = [
+    action('read', { table }),
+    action('create', {
+      rows: row, columns: column,
+      values: { ...array(array(value, 20), 100), description: 'Exact rows by columns matrix; covered merge cells must be empty.' },
+      merges, styles,
+    }, ['rows', 'columns']),
+    action('write', { table, edits: array(closed({ row, column, value }, ['row', 'column', 'value']), 100) }, ['table', 'edits']),
+    action('format', {
+      table,
+      edits: { ...array(format, 50), description: 'Text attributes and/or cell_background; omit row/column for whole regions. Never repeat overlapping regions.' },
+    }, ['table', 'edits']),
+    action('insert_rows', { table, row, position, count }, ['table']),
+    action('insert_columns', { table, column, position, count }, ['table']),
+    action('delete_rows', { table, rows: { ...array(row, 100), uniqueItems: true } }, ['table', 'rows']),
+    action('delete_columns', { table, columns: { ...array(column, 20), uniqueItems: true } }, ['table', 'columns']),
+    action('merge', { table, row, column, count: { const: 2 } }, ['table', 'row', 'column']),
+    action('unmerge', { table, row, column }, ['table', 'row', 'column']),
+    action('delete_table', { table }, ['table']),
+  ]
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: Object.fromEntries([...new Set(variants.flatMap(variant => Object.keys(variant.properties)))].map(key => [key, {}])),
+    oneOf: variants,
+  }
 }
 const WAIT_CONDITION_PROPERTIES = {
   text: { type: 'string', minLength: 1, description: 'Wait until this text appears in the rendered page.' },
@@ -1883,15 +1947,20 @@ function docsTableContent(result, options = {}) {
   if (action === 'format') lines.push(`format edits: ${docs.verifiedCount ?? 0}/${docs.editCount ?? 0} verified · ${docs.attemptedCount ?? 0} attempted`)
   if (Array.isArray(docs.results) && !fullyVerified) {
     let verifiedOmitted = 0
-    let unattemptedOmitted = 0
     const actionable = []
-    for (const item of docs.results) {
+    for (const [position, item] of docs.results.entries()) {
       if (DOCS_TABLE_VERIFIED_RESULT_STATUSES.has(item?.status)) verifiedOmitted += 1
-      else if (item?.status === 'unattempted') unattemptedOmitted += 1
-      else actionable.push(item)
+      else {
+        // Mixed formatting phases have independent indexes; targets follow
+        // result order, not the phase-local index.
+        const { row, column, paragraph } = docs.targets?.[position] ?? item ?? {}
+        const address = { index: item?.index, table: docs.tableIndex ?? options.table, row, column, paragraph }
+        actionable.push(item?.status === 'unattempted'
+          ? { ...address, phase: item.phase, status: item.status }
+          : { ...item, ...address })
+      }
     }
     if (verifiedOmitted > 0) lines.push(`verified edits omitted: ${verifiedOmitted} of ${docs.results.length}`)
-    if (unattemptedOmitted > 0) lines.push(`unattempted edits omitted: ${unattemptedOmitted} of ${docs.results.length}`)
     if (actionable.length > 0) lines.push(`docs.results=${JSON.stringify(actionable)}`)
   }
   if (isRecord(docs.failure)) {
@@ -3962,84 +4031,24 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
-    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in ONE call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. For any styled or merged new table, pass values + merges + styles together in action:"create" (e.g. {"action":"create","rows":2,"columns":2,"values":[["Banner",""],["A","B"]],"merges":[{"row":1,"column":1,"colspan":2}],"styles":[{"row":1,"bold":true,"cell_background":"#1f3d33","color":"#ffffff"}]}) instead of creating plain and following up with merge/format calls. Table/row/column addresses are one-based; table is optional only when the document has one table. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['read', 'create', 'write', 'format', 'insert_rows', 'insert_columns', 'delete_rows', 'delete_columns', 'merge', 'unmerge', 'delete_table'] },
-        table: { type: 'integer', minimum: 1, description: 'One-based document table index from action:"read".' },
-        rows: { anyOf: [{ type: 'integer', minimum: 1, maximum: 100 }, { type: 'array', minItems: 1, maxItems: 100, items: { type: 'integer', minimum: 1, maximum: 100 } }], description: 'For create: row count integer (1-100); for delete_rows: array of 1-based row indexes (e.g. [3]). Never use singular "row" for create or delete_rows.' },
-        columns: { anyOf: [{ type: 'integer', minimum: 1, maximum: 20 }, { type: 'array', minItems: 1, maxItems: 20, items: { type: 'integer', minimum: 1, maximum: 20 } }], description: 'For create: column count integer (1-20); for delete_columns: array of 1-based column indexes (e.g. [2]).' },
-        values: { type: 'array', description: 'Optional create matrix with exactly rows arrays of columns single-line strings.', items: { type: 'array', items: { type: 'string', maxLength: 2000 } } },
-        merges: {
-          type: 'array', minItems: 1, maxItems: 50,
-          description: 'Optional create-only non-overlapping merge regions {row,column,rowspan,colspan}; covered cells in values must be empty strings.',
-          items: {
-            type: 'object', additionalProperties: false, required: ['row', 'column'],
-            properties: {
-              row: { type: 'integer', minimum: 1, maximum: 100 },
-              column: { type: 'integer', minimum: 1, maximum: 20 },
-              rowspan: { type: 'integer', minimum: 1, maximum: 100 },
-              colspan: { type: 'integer', minimum: 1, maximum: 20 },
-            },
-          },
-        },
-        styles: {
-          type: 'array', minItems: 1, maxItems: 50,
-          description: 'Optional create-only layered style rules {row|rows, column|columns, cell_background, bold, italic, underline, font, font_size, color, highlight} applied in order.',
-          items: {
-            type: 'object', additionalProperties: false,
-            properties: {
-              row: { type: 'integer', minimum: 1, maximum: 100 },
-              rows: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'integer', minimum: 1, maximum: 100 } },
-              column: { type: 'integer', minimum: 1, maximum: 20 },
-              columns: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'integer', minimum: 1, maximum: 20 } },
-              font_size: { type: 'integer', minimum: 1, maximum: 400 },
-              font: { type: 'string', minLength: 1, maxLength: 80 },
-              bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
-              color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
-              highlight: { type: 'string', description: 'Six-digit hex highlight or none.' },
-              cell_background: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
-            },
-          },
-        },
-        edits: {
-          type: 'array', minItems: 1, maxItems: 100,
-          description: 'For write: {row,column,value}. For format: optional row/column (omit both for the whole table) plus text attributes and/or cell_background (e.g. {row:1,bold:true,cell_background:"#d9d9d9"} or {row:1,cell_background:"#d9d9d9"}). Never repeat overlapping regions.',
-          items: {
-            type: 'object', additionalProperties: false,
-            properties: {
-              row: { type: 'integer', minimum: 1, maximum: 100 },
-              column: { type: 'integer', minimum: 1, maximum: 20 },
-              value: { type: 'string', maxLength: 2000, description: 'Write-only single-line replacement; empty clears the cell.' },
-              paragraph_style: { type: 'string', enum: DOCS_PARAGRAPH_STYLES },
-              font_size: { type: 'integer', minimum: 1, maximum: 400 },
-              font: { type: 'string', minLength: 1, maxLength: DOCS_FONT_MAX_CHARS },
-              bold: { type: 'boolean' }, italic: { type: 'boolean' }, underline: { type: 'boolean' },
-              color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
-              highlight: { type: 'string', description: 'Six-digit hex highlight or none.' },
-              cell_background: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Table-format-only native cell background; may be combined with text formatting in the same format call.' },
-            },
-          },
-        },
-        row: { type: 'integer', minimum: 1, maximum: 100, description: 'ONLY for insert_rows/merge/unmerge (omit for create/write/format/delete_rows). One-based row.' },
-        column: { type: 'integer', minimum: 1, maximum: 20, description: 'ONLY for insert_columns/merge/unmerge (omit for create/write/format/delete_columns). One-based column.' },
-        position: { type: 'string', enum: ['before', 'after'], description: 'ONLY for insert_rows/insert_columns (omit for other actions): before or after.' },
-        count: { type: 'integer', minimum: 1, maximum: 20, description: 'ONLY for insert_rows/insert_columns (1-20) or merge (2); omit for other actions; unmerge rejects count.' },
-      },
-    },
+    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in ONE call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. For any styled or merged new table, pass values + merges + styles together in action:"create" (e.g. {"action":"create","rows":2,"columns":2,"values":[["Banner",""],["A","B"]],"merges":[{"row":1,"column":1,"colspan":2}],"styles":[{"row":1,"bold":true,"cell_background":"#1f3d33","color":"#ffffff"}]}) instead of creating plain and following up with merge/format calls. Table/row/column addresses are one-based; all mutations of existing tables require table from read or create. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
+    inputSchema: docsTableSchema(),
     async call(args, exec) {
       const warnings = []
-      const forward = normalizeDocsTableArgs(args, warnings)
+      let forward
+      try {
+        forward = normalizeDocsTableArgs(args, warnings)
+      } catch (error) {
+        if (error instanceof Error) error.message += '; rejected before browser dispatch'
+        throw error
+      }
       const sessionKey = exec?.agent?.session?.id === undefined || exec?.agent?.session?.id === null ? 'default' : String(exec.agent.session.id)
       const trackSingleChain = res => {
         if ((forward.tableAction !== 'write' && forward.tableAction !== 'format') || forward.edits.length !== 1) {
           singleTableEditBySession.delete(sessionKey)
           return undefined
         }
-        const tableId = Number.isSafeInteger(res?.docs?.tableIndex) ? res.docs.tableIndex : (forward.table ?? 1)
+        const tableId = Number.isSafeInteger(res?.docs?.tableIndex) ? res.docs.tableIndex : forward.table
         const tableKey = `${forward.tableAction}:${tableId}`
         const prev = singleTableEditBySession.get(sessionKey)
         const count = prev && prev.tableKey === tableKey ? prev.count + 1 : 1
@@ -4106,12 +4115,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         if (!isUnfocusedPreserveError) throw error
         const content = buildTableHtml(forward)
         result = await stageAndCreateViaOsClipboard(content.html, content.text)
-        return docsTableContent(result, { warnings, batchHint: trackSingleChain(result) })
+        return docsTableContent(result, { warnings, batchHint: trackSingleChain(result), table: forward.table })
       }
       if (result?.osTableStageNeeded === true && typeof result.tableHtml === 'string' && canOsStage) {
         result = await stageAndCreateViaOsClipboard(result.tableHtml, typeof result.tableText === 'string' ? result.tableText : '')
       }
-      return docsTableContent(result, { warnings, batchHint: trackSingleChain(result) })
+      return docsTableContent(result, { warnings, batchHint: trackSingleChain(result), table: forward.table })
     },
   }))
 
@@ -4675,7 +4684,7 @@ export function apply(ctx, config = {}) {
     // history is more than MID_TURN_IMAGE_GAP images past `keep`, then it drops
     // all the way back to `keep`. Each `image/offload` batch invalidates the
     // provider prompt cache once, so batching is deliberate: one cache miss per
-    // 8+ new screenshots instead of unbounded context growth.
+    // MID_TURN_IMAGE_GAP + 1 new screenshots instead of unbounded context growth.
     let pruning = false
     let pruneScheduled = false
     /** @type {Map<object, 'turn' | 'mid'>} */
@@ -4998,7 +5007,7 @@ export function apply(ctx, config = {}) {
         }
         if (state.needsRead && !state.nudged) {
           state.nudged = true
-          const text = 'Final Docs evidence check: call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Reconcile the requested document changes against that untruncated HTML read before your final response, keeping any requested deliverable (such as a share link) in your final answer. Do not make recovery edits for this check. If the read fails, is partial, or is truncated, do not retry or loop; report the affected changes honestly as unverified or partial and stop.'
+          const text = 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.'
           const message = Object.freeze({
             id: randomUUID(),
             role: 'user',

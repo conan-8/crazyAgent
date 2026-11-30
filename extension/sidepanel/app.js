@@ -439,7 +439,7 @@ function setEffortSelection(value) {
   settingsDraftEffort = EFFORT_LABELS[value] ? value : 'auto'
   if (els.effortHint) {
     els.effortHint.textContent = settingsDraftEffort === 'auto'
-      ? 'Low for actions; medium for reading and synthesis'
+      ? 'Minimal for actions; low for inspection; medium for synthesis'
       : `Every turn requests ${effortLabel(settingsDraftEffort).toLowerCase()}`
   }
   for (const button of els.settingEffort.querySelectorAll('[data-effort]')) {

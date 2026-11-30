@@ -2922,10 +2922,49 @@ test('browser_docs_table validates, routes every action family, and formats expo
   t.after(() => fake.dispose())
   const tool = fake.tools.get('browser_docs_table')
   const exec = { callId: 'c-docs-table', signal: new AbortController().signal }
-  assert.deepEqual(tool.parameters.required, ['action'])
-  assert.ok(tool.parameters.properties.action.enum.includes('delete_table'))
-  assert.match(tool.parameters.properties.edits.description, /\{row:1,cell_background:"#d9d9d9"\}/)
-  assert.match(tool.parameters.properties.edits.description, /Never repeat overlapping regions/)
+  const validate = new Ajv({ allErrors: true }).compile(tool.parameters)
+  const valid = [
+    { action: 'read' },
+    { action: 'read', table: 6 },
+    { action: 'create', rows: 1, columns: 1, values: [['']] },
+    { action: 'create', rows: 2, columns: 2, merges: [{ row: 1, column: 1, colspan: 2 }], styles: [{ rows: [1], bold: true, cell_background: '#cccccc' }] },
+    { action: 'write', table: 6, edits: [{ row: 5, column: 3, value: '' }] },
+    { action: 'format', table: 6, edits: [{ font_size: 12, cell_background: '#cccccc' }] },
+    { action: 'format', table: 6, edits: [{ row: 1, paragraph_style: 'Heading 1' }, { row: 2, highlight: 'none' }] },
+    { action: 'insert_rows', table: 6 },
+    { action: 'insert_columns', table: 6, column: 2, position: 'before', count: 2 },
+    { action: 'delete_rows', table: 6, rows: [1] },
+    { action: 'delete_columns', table: 6, columns: [2] },
+    { action: 'merge', table: 6, row: 1, column: 1, count: 2 },
+    { action: 'unmerge', table: 6, row: 1, column: 1 },
+    { action: 'delete_table', table: 6 },
+  ]
+  for (const args of valid) {
+    assert.equal(validate(args), true, `${JSON.stringify(args)}: ${JSON.stringify(validate.errors)}`)
+    if (args.action !== 'read' && args.action !== 'create') {
+      const { table, ...withoutTable } = args
+      assert.equal(validate(withoutTable), false, `schema must require table for ${args.action}`)
+      await assert.rejects(() => tool.execute(withoutTable, exec), /requires an explicit one-based table index.*rejected before browser dispatch/s)
+    }
+  }
+  assert.equal(commands.length, 0)
+  for (const args of [
+    { action: 'write', table: 6 },
+    { action: 'write', table: 6, edits: [{ row: 1, value: 'x' }] },
+    { action: 'write', table: 6, edits: [{ row: 1, column: 1, bold: true }] },
+    { action: 'format', table: 6 },
+    { action: 'format', table: 6, edits: [{ row: 1 }] },
+    { action: 'format', table: 6, edits: [{ value: 'x', bold: true }] },
+    { action: 'format', table: 6, edits: Array.from({ length: 51 }, () => ({ bold: true })) },
+    { action: 'read', rows: 1 },
+    { action: 'create', table: 6, rows: 1, columns: 1 },
+    { action: 'create', rows: [1], columns: 1 },
+    { action: 'delete_rows', table: 6, rows: 1 },
+    { action: 'delete_rows', table: 6, rows: [1, 1] },
+    { action: 'merge', table: 6, row: 1 },
+    { action: 'merge', table: 6, row: 1, column: 1, count: 3 },
+    { action: 'unmerge', table: 6, row: 1, column: 1, count: 2 },
+  ]) assert.equal(validate(args), false, `schema must reject ${JSON.stringify(args)}`)
 
   const created = await tool.execute({ action: 'create', rows: 1, columns: 2, values: [['H1', 'H2']] }, exec)
   assert.deepEqual(commands.at(-1), {
@@ -2940,34 +2979,34 @@ test('browser_docs_table validates, routes every action family, and formats expo
   assert.deepEqual(commands.at(-1).args, {
     action: 'table', tableAction: 'write', table: 1, edits: [{ row: 1, column: 2, value: 'changed' }],
   })
-  await tool.execute({ action: 'format', edits: [{ row: 1, bold: true, font: ' Syne ', highlight: '#FFFF00' }] }, exec)
+  await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, bold: true, font: ' Syne ', highlight: '#FFFF00' }] }, exec)
   assert.deepEqual(commands.at(-1).args, {
-    action: 'table', tableAction: 'format', edits: [{ row: 1, bold: true, font: 'Syne', highlight: '#ffff00' }],
+    action: 'table', tableAction: 'format', table: 1, edits: [{ row: 1, bold: true, font: 'Syne', highlight: '#ffff00' }],
   })
-  await tool.execute({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }] }, exec)
+  await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#CCCCCC' }] }, exec)
   assert.deepEqual(commands.at(-1).args, {
-    action: 'table', tableAction: 'format', edits: [{ row: 1, cell_background: '#cccccc' }],
+    action: 'table', tableAction: 'format', table: 1, edits: [{ row: 1, cell_background: '#cccccc' }],
   })
-  await tool.execute({ action: 'format', edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }, exec)
+  await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, bold: true, cell_background: '#CCCCCC' }] }, exec)
   assert.deepEqual(commands.at(-1).args, {
-    action: 'table', tableAction: 'format', edits: [{ row: 1, bold: true, cell_background: '#cccccc' }],
+    action: 'table', tableAction: 'format', table: 1, edits: [{ row: 1, bold: true, cell_background: '#cccccc' }],
   })
-  await tool.execute({ action: 'format', edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }, exec)
+  await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#CCCCCC' }, { row: 2, bold: true }] }, exec)
   assert.deepEqual(commands.at(-1).args, {
-    action: 'table', tableAction: 'format', edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }],
+    action: 'table', tableAction: 'format', table: 1, edits: [{ row: 1, cell_background: '#cccccc' }, { row: 2, bold: true }],
   })
-  await tool.execute({ action: 'insert_rows', row: 1, count: 2 }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'insert_rows', row: 1, position: 'after', count: 2 })
-  await tool.execute({ action: 'insert_columns', column: 2, position: 'before' }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'insert_columns', column: 2, position: 'before', count: 1 })
-  await tool.execute({ action: 'delete_rows', rows: [3, 1] }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'delete_rows', rows: [3, 1] })
-  await tool.execute({ action: 'delete_columns', columns: [2] }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'delete_columns', columns: [2] })
-  await tool.execute({ action: 'merge', row: 4, column: 2 }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'merge', row: 4, column: 2, count: 2 })
-  await tool.execute({ action: 'unmerge', row: 4, column: 2 }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'unmerge', row: 4, column: 2 })
+  await tool.execute({ action: 'insert_rows', table: 1, row: 1, count: 2 }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'insert_rows', table: 1, row: 1, position: 'after', count: 2 })
+  await tool.execute({ action: 'insert_columns', table: 1, column: 2, position: 'before' }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'insert_columns', table: 1, column: 2, position: 'before', count: 1 })
+  await tool.execute({ action: 'delete_rows', table: 1, rows: [3, 1] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'delete_rows', table: 1, rows: [3, 1] })
+  await tool.execute({ action: 'delete_columns', table: 1, columns: [2] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'delete_columns', table: 1, columns: [2] })
+  await tool.execute({ action: 'merge', table: 1, row: 4, column: 2 }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'merge', table: 1, row: 4, column: 2, count: 2 })
+  await tool.execute({ action: 'unmerge', table: 1, row: 4, column: 2 }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'unmerge', table: 1, row: 4, column: 2 })
   await tool.execute({ action: 'delete_table', table: 1 }, exec)
   assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'delete_table', table: 1 })
   await tool.execute({ action: 'read' }, exec)
@@ -2978,26 +3017,25 @@ test('browser_docs_table validates, routes every action family, and formats expo
     {},
     { action: 'other' },
     { action: 'create', rows: 2, columns: 2, values: [['bad']] },
-    { action: 'write', edits: [{ row: 1, column: 1, value: 'two\nlines' }] },
-    { action: 'format', edits: [{ row: 1 }] },
-    { action: 'format', edits: [{ row: 1, cell_background: '#fff' }] },
-    { action: 'insert_rows', position: 'middle' },
-    { action: 'delete_rows', rows: [1, 1] },
-    { action: 'merge', row: 1, column: 1, count: 1 },
-    { action: 'merge' },
-    { action: 'unmerge', row: 1, column: 1, count: 2 },
+    { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'two\nlines' }] },
+    { action: 'format', table: 1, edits: [{ row: 1 }] },
+    { action: 'format', table: 1, edits: [{ row: 1, cell_background: '#fff' }] },
+    { action: 'insert_rows', table: 1, position: 'middle' },
+    { action: 'delete_rows', table: 1, rows: [1, 1] },
+    { action: 'merge', table: 1, row: 1, column: 1, count: 1 },
+    { action: 'merge', table: 1 },
+    { action: 'unmerge', table: 1, row: 1, column: 1, count: 2 },
     { action: 'read', edits: [] },
   ]
   for (const args of invalid) await assert.rejects(() => tool.execute(args, exec))
-  await assert.rejects(() => tool.execute({ action: 'merge', row: 1 }, exec), /merge requires row and column/)
-  await assert.rejects(() => tool.execute({ action: 'unmerge', column: 2 }, exec), /unmerge requires row and column/)
-  await assert.rejects(() => tool.execute({ action: 'unmerge', row: 1, column: 1, count: 2 }, exec), /unmerge does not accept count/)
-  assert.match(tool.parameters.properties.count.description, /unmerge rejects count/)
+  await assert.rejects(() => tool.execute({ action: 'merge', table: 1, row: 1 }, exec), /merge requires row and column/)
+  await assert.rejects(() => tool.execute({ action: 'unmerge', table: 1, column: 2 }, exec), /unmerge requires row and column/)
+  await assert.rejects(() => tool.execute({ action: 'unmerge', table: 1, row: 1, column: 1, count: 2 }, exec), /unmerge does not accept count/)
   assert.equal(commands.length, beforeInvalid)
 
   // All-errors-at-once + concrete Example on browser_docs_table and browser_docs_write
   await assert.rejects(
-    () => tool.execute({ action: 'write', edits: [{ row: 0, column: 1, value: 'a\nb' }, { row: 1, column: 21, value: 'ok' }] }, exec),
+    () => tool.execute({ action: 'write', table: 1, edits: [{ row: 0, column: 1, value: 'a\nb' }, { row: 1, column: 21, value: 'ok' }] }, exec),
     error => /3 argument errors/.test(error.message)
       && /edits\[0\]\.row/.test(error.message)
       && /edits\[0\]\.value/.test(error.message)
@@ -3014,11 +3052,11 @@ test('browser_docs_table validates, routes every action family, and formats expo
   )
 
   // Safe repair of redundant top-level row/column vs fail-closed when any edit omits it
-  const repaired = await tool.execute({ action: 'format', row: 1, edits: [{ row: 1, bold: true }] }, exec)
-  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'format', edits: [{ row: 1, bold: true }] })
+  const repaired = await tool.execute({ action: 'format', table: 1, row: 1, edits: [{ row: 1, bold: true }] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'table', tableAction: 'format', table: 1, edits: [{ row: 1, bold: true }] })
   assert.match(repaired.content[0].text, /note: ignored redundant top-level row/)
   await assert.rejects(
-    () => tool.execute({ action: 'format', row: 1, edits: [{ bold: true }] }, exec),
+    () => tool.execute({ action: 'format', table: 1, row: 1, edits: [{ bold: true }] }, exec),
     /places "row"\/"column" inside edits\[\]/,
   )
 
@@ -5905,7 +5943,7 @@ function makeImageSession(seqs) {
   return { session, appended, offloaded }
 }
 
-test('midturn image pruning uses hysteresis and turn/end still prunes', async t => {
+test('midturn image pruning waits for 19 live images, retains 2, and turn/end still prunes', async t => {
   const { server, url, logEvents } = await startFakeBridge()
   t.after(() => {
     for (const client of server.clients) client.terminate()
@@ -5916,46 +5954,61 @@ test('midturn image pruning uses hysteresis and turn/end still prunes', async t 
   t.after(() => fake.dispose())
 
   await waitFor(() => server.clients.size > 0)
-  const imageSession = makeImageSession(Array.from({ length: 11 }, (_, index) => index + 1))
+  const imageSession = makeImageSession(Array.from({ length: 18 }, (_, index) => index + 1))
+  const liveSeqs = () => imageSession.session.surface.nodes.filter(seq => !imageSession.offloaded.has(seq))
   const handler = fake.listeners.get('session/event')
   const toolResult = () => handler(imageSession.session, {
     type: 'tool/result',
     data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } },
   })
 
-  // 11 live images > keep(2) + gap(8): the first mid-turn pass prunes down to 2.
+  // 18 live images = keep(2) + gap(16): no pruning at the boundary.
+  toolResult()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(imageSession.appended.length, 0)
+  assert.equal(liveSeqs().length, 18)
+
+  // The nineteenth live image crosses the gap: offload the oldest 17.
+  imageSession.session.surface.nodes.push(19)
   toolResult()
   await waitFor(() => imageSession.appended.length === 1)
   assert.equal(imageSession.appended[0].type, 'image/offload')
-  assert.deepEqual(imageSession.appended[0].data.targets.map(target => target.seq), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+  assert.deepEqual(imageSession.appended[0].data.targets,
+    Array.from({ length: 17 }, (_, index) => ({ seq: index + 1, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [18, 19])
   await waitFor(() => logEvents.some(event => event.type === 'image.budget.midturn'))
   assert.deepEqual(logEvents.find(event => event.type === 'image.budget.midturn').data, {
-    before: 11,
+    before: 19,
     after: 2,
-    offloaded: 9,
+    offloaded: 17,
     keep: 2,
-    threshold: 8,
-    targets: 9,
+    threshold: 16,
+    targets: 17,
   })
 
-  // Hysteresis: 8 new screenshots reach keep + 8 but do not cross it.
-  for (const seq of [12, 13, 14, 15, 16, 17, 18, 19]) imageSession.session.surface.nodes.push(seq)
+  // Hysteresis: 16 new screenshots reach keep + 16 but do not cross it.
+  for (let seq = 20; seq <= 35; seq++) imageSession.session.surface.nodes.push(seq)
   toolResult()
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(imageSession.appended.length, 1)
+  assert.equal(liveSeqs().length, 18)
 
-  // The ninth new screenshot crosses the gap and offloads back down to keep.
-  imageSession.session.surface.nodes.push(20)
+  // The seventeenth new screenshot crosses the gap and offloads back down to keep.
+  imageSession.session.surface.nodes.push(36)
   toolResult()
   await waitFor(() => imageSession.appended.length === 2)
-  assert.deepEqual(imageSession.appended[1].data.targets.map(target => target.seq), [10, 11, 12, 13, 14, 15, 16, 17, 18])
+  assert.deepEqual(imageSession.appended[1].data.targets,
+    Array.from({ length: 17 }, (_, index) => ({ seq: index + 18, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [35, 36])
 
   // turn/end still prunes exactly to imageHistoryKeep without the hysteresis gap.
-  for (const seq of [21, 22, 23]) imageSession.session.surface.nodes.push(seq)
+  for (const seq of [37, 38, 39]) imageSession.session.surface.nodes.push(seq)
   handler(imageSession.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await waitFor(() => imageSession.appended.length === 3)
   assert.equal(imageSession.appended[2].type, 'image/offload')
-  assert.deepEqual(imageSession.appended[2].data.targets.map(target => target.seq), [19, 20, 21])
+  assert.deepEqual(imageSession.appended[2].data.targets,
+    Array.from({ length: 3 }, (_, index) => ({ seq: index + 35, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [38, 39])
   await waitFor(() => logEvents.some(event => event.type === 'image.budget'))
   assert.deepEqual(logEvents.find(event => event.type === 'image.budget').data, {
     live: 5,
@@ -6989,12 +7042,12 @@ test('browser_docs_table validates create merges/styles, builds styled HTML for 
 
   // Sharper actionable validation messages for common call_ schema mistakes.
   await assert.rejects(() => tool.execute({ action: 'create', row: 3, columns: 2 }, exec), /create uses "rows" \(row count\), not "row"/)
-  await assert.rejects(() => tool.execute({ action: 'delete_rows', row: 2 }, exec), /delete_rows uses "rows"/)
-  await assert.rejects(() => tool.execute({ action: 'delete_columns', column: 2 }, exec), /delete_columns uses "columns"/)
-  await assert.rejects(() => tool.execute({ action: 'write', row: 1, edits: [{ column: 1, value: 'x' }] }, exec), /write places "row"\/"column" inside edits\[\] objects/)
-  const repairedWrite = await tool.execute({ action: 'write', row: 1, edits: [{ row: 1, column: 1, value: 'x' }] }, exec)
+  await assert.rejects(() => tool.execute({ action: 'delete_rows', table: 1, row: 2 }, exec), /delete_rows uses "rows"/)
+  await assert.rejects(() => tool.execute({ action: 'delete_columns', table: 1, column: 2 }, exec), /delete_columns uses "columns"/)
+  await assert.rejects(() => tool.execute({ action: 'write', table: 1, row: 1, edits: [{ column: 1, value: 'x' }] }, exec), /write places "row"\/"column" inside edits\[\] objects/)
+  const repairedWrite = await tool.execute({ action: 'write', table: 1, row: 1, edits: [{ row: 1, column: 1, value: 'x' }] }, exec)
   assert.match(repairedWrite.content[0].text, /note: ignored redundant top-level row/)
-  await assert.rejects(() => tool.execute({ action: 'format', column: 1, edits: [{ row: 1, bold: true }] }, exec), /format places "row"\/"column" inside edits\[\] objects/)
+  await assert.rejects(() => tool.execute({ action: 'format', table: 1, column: 1, edits: [{ row: 1, bold: true }] }, exec), /format places "row"\/"column" inside edits\[\] objects/)
 })
 
 test('docsTableContent compacts completed results and unchanged format grids while preserving partial failure details', async t => {
@@ -7055,6 +7108,27 @@ test('docsTableContent compacts completed results and unchanged format grids whi
           tables: sampleTable,
         }
       }
+      if (mode === 'expanded_format') {
+        return {
+          op: 'docs', view: 'none',
+          docs: {
+            action: 'table', tableAction: 'format', tableIndex: 6, status: 'partial',
+            editCount: 16, attemptedCount: 14, verifiedCount: 13,
+            targets: [
+              ...Array.from({ length: 13 }, () => ({ row: 1, column: 1, paragraph: 1 })),
+              { row: 5, column: 3, paragraph: 2 },
+              { row: 5, column: 3 },
+              { row: 5, column: 4 },
+            ],
+            results: [
+              ...Array.from({ length: 13 }, (_, index) => ({ index, status: 'completed', phase: 'text' })),
+              { index: 13, status: 'failed', phase: 'text', error: { code: 'DOCS_WAIT_TIMEOUT', message: 'focus lost' } },
+              { index: 0, status: 'unattempted', phase: 'cell_background', results: [{ attribute: 'cell_background', value: '#cccccc' }] },
+              { index: 1, status: 'unattempted', phase: 'cell_background' },
+            ],
+          },
+        }
+      }
       return {
         op: 'docs',
         view: 'none',
@@ -7091,18 +7165,32 @@ test('docsTableContent compacts completed results and unchanged format grids whi
   assert.match(fmtText, /TABLE 1: 2 rows × 2 columns \(text\/structure unchanged; use action:"read" to inspect cells\)/)
   assert.doesNotMatch(fmtText, /r1: "H1"/)
 
-  // 2) Partial format: verified and unattempted entries omitted, failed entries kept as valid JSON, full grid preserved.
+  // 2) Partial format keeps failed/unattempted addresses and the full grid.
   mode = 'partial_format'
   const fmtPartial = await tool.execute({ action: 'format', table: 1, edits: [{ row: 1, cell_background: '#1f3d33' }] }, exec)
   const partialText = fmtPartial.content[0].text
   assert.match(partialText, /verified edits omitted: 2 of 5/)
-  assert.match(partialText, /unattempted edits omitted: 2 of 5/)
+  assert.doesNotMatch(partialText, /unattempted edits omitted/)
   const resultsMatch = partialText.match(/^docs\.results=(.+)$/m)
   assert.ok(resultsMatch, 'partial format must include failed docs.results')
   const parsedRemaining = JSON.parse(resultsMatch[1])
-  assert.equal(parsedRemaining.length, 1)
+  assert.equal(parsedRemaining.length, 3)
   assert.equal(parsedRemaining[0].status, 'failed')
+  assert.equal(parsedRemaining[0].table, 1)
+  assert.deepEqual(parsedRemaining.slice(1), [
+    { index: 3, table: 1, row: 2, column: 2, status: 'unattempted' },
+    { index: 4, table: 1, row: 2, column: 3, status: 'unattempted' },
+  ])
   assert.match(partialText, /r1: "H1" \[background #1f3d33\]/)
+
+  mode = 'expanded_format'
+  const expanded = await tool.execute({ action: 'format', table: 6, edits: [{ font_size: 12, cell_background: '#cccccc' }] }, exec)
+  const remaining = JSON.parse(expanded.content[0].text.match(/^docs\.results=(.+)$/m)[1])
+  assert.deepEqual(remaining, [
+    { index: 13, table: 6, row: 5, column: 3, paragraph: 2, phase: 'text', status: 'failed', error: { code: 'DOCS_WAIT_TIMEOUT', message: 'focus lost' } },
+    { index: 0, table: 6, row: 5, column: 3, phase: 'cell_background', status: 'unattempted' },
+    { index: 1, table: 6, row: 5, column: 4, phase: 'cell_background', status: 'unattempted' },
+  ])
 
   // 3) Completed write: omits docs.results= but keeps updated TABLE grid.
   mode = 'completed_write'

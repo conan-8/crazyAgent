@@ -297,22 +297,25 @@ try {
     ['Bumbershoot', 'Flibbertigibbet', 'Discombobulated', 'Malarkey'],
     ['Snickerdoodle', 'Hullabaloo', 'Brouhaha', 'Borborygmus'],
   ]
-  evidence.push(completed(await execute('create', { rows: 3, columns: 4, values })))
+  const createdTable = await execute('create', { rows: 3, columns: 4, values })
+  evidence.push(completed(createdTable))
+  const table = createdTable.docs.tableIndex
+  assert.ok(Number.isInteger(table) && table > 0)
   const createdExport = await readExport()
   assertCompactCells(createdExport.html)
-  evidence.push(completed(await execute('format', { edits: [{ row: 1, bold: true, highlight: '#ffff00' }] })))
-  evidence.push(completed(await execute('format', { edits: [{ row: 1, cell_background: '#d9d9d9' }] })))
-  evidence.push(completed(await execute('insert_rows', { count: 2 })))
-  evidence.push(completed(await execute('insert_columns', { count: 1 })))
-  evidence.push(completed(await execute('write', { edits: [
+  evidence.push(completed(await execute('format', { table, edits: [{ row: 1, bold: true, highlight: '#ffff00' }] })))
+  evidence.push(completed(await execute('format', { table, edits: [{ row: 1, cell_background: '#d9d9d9' }] })))
+  evidence.push(completed(await execute('insert_rows', { table, count: 2 })))
+  evidence.push(completed(await execute('insert_columns', { table, count: 1 })))
+  evidence.push(completed(await execute('write', { table, edits: [
     { row: 2, column: 1, value: 'Kerfuffle' },
     { row: 4, column: 5, value: 'new-row' },
     { row: 5, column: 5, value: 'last-row' },
   ] })))
-  evidence.push(completed(await execute('delete_rows', { rows: [5] })))
-  evidence.push(completed(await execute('delete_columns', { columns: [5] })))
-  evidence.push(completed(await execute('merge', { row: 2, column: 1 })))
-  evidence.push(completed(await execute('unmerge', { row: 2, column: 1 })))
+  evidence.push(completed(await execute('delete_rows', { table, rows: [5] })))
+  evidence.push(completed(await execute('delete_columns', { table, columns: [5] })))
+  evidence.push(completed(await execute('merge', { table, row: 2, column: 1 })))
+  evidence.push(completed(await execute('unmerge', { table, row: 2, column: 1 })))
   const read = await execute('read')
   assert.equal(read.docs.status, 'completed')
   assert.equal(read.tables[0].rows, 4)
@@ -356,7 +359,7 @@ try {
     }
   }
 
-  evidence.push(completed(await execute('delete_table')))
+  evidence.push(completed(await execute('delete_table', { table })))
   const afterDelete = await readExport()
   assert.equal(afterDelete.blocks.some(block => block.kind === 'table'), false, 'table deletion persists in the server export')
   outcome = {

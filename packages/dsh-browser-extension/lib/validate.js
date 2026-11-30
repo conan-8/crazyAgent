@@ -266,14 +266,14 @@ function normalizeWaitConditions(value, context, allowView = false) {
 const DOCS_TABLE_EXAMPLES = {
   read: '{"action":"read"}',
   create: '{"action":"create","rows":2,"columns":2,"values":[["H1","H2"],["A","B"]]}',
-  write: '{"action":"write","edits":[{"row":1,"column":1,"value":"cell text"}]}',
-  format: '{"action":"format","edits":[{"row":1,"bold":true,"cell_background":"#d9d9d9"}]}',
-  insert_rows: '{"action":"insert_rows","row":1,"position":"after","count":1}',
-  insert_columns: '{"action":"insert_columns","column":1,"position":"after","count":1}',
-  delete_rows: '{"action":"delete_rows","rows":[2]}',
-  delete_columns: '{"action":"delete_columns","columns":[2]}',
-  merge: '{"action":"merge","row":1,"column":1}',
-  unmerge: '{"action":"unmerge","row":1,"column":1}',
+  write: '{"action":"write","table":1,"edits":[{"row":1,"column":1,"value":"cell text"}]}',
+  format: '{"action":"format","table":1,"edits":[{"row":1,"bold":true,"cell_background":"#d9d9d9"}]}',
+  insert_rows: '{"action":"insert_rows","table":1,"row":1,"position":"after","count":1}',
+  insert_columns: '{"action":"insert_columns","table":1,"column":1,"position":"after","count":1}',
+  delete_rows: '{"action":"delete_rows","table":1,"rows":[2]}',
+  delete_columns: '{"action":"delete_columns","table":1,"columns":[2]}',
+  merge: '{"action":"merge","table":1,"row":1,"column":1}',
+  unmerge: '{"action":"unmerge","table":1,"row":1,"column":1}',
   delete_table: '{"action":"delete_table","table":1}',
 }
 
@@ -406,6 +406,8 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
   if (args.table !== undefined) {
     const tableIndex = positive(args.table, 'browser_docs_table table')
     if (tableIndex !== undefined) forward.table = tableIndex
+  } else if (args.action !== 'read' && args.action !== 'create') {
+    errors.push(`browser_docs_table ${args.action} requires an explicit one-based table index from read or create`)
   }
   const only = (keys, skipKeys = undefined) => {
     const mergedSkip = skipKeys === undefined ? unknownTop : new Set([...unknownTop, ...skipKeys])
