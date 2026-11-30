@@ -1,18 +1,18 @@
 # crazyAgent v2.7.0
 
-![Total Time: Full Docs Suite 12m 46s before and 3m 39s after; Table Heavy Docs 32m 54s before and 12m 20s after](docs/assets/v2.7.0/total-time.png)
+<img src="docs/assets/v2.7.0/total-time.png" alt="Total Time: Full Docs Suite 12m 46s before and 3m 39s after; Table Heavy Docs 32m 54s before and 12m 20s after" width="420">
 
-![Wall Time: Full Docs Suite 10m 56s before and 8m 5s after; Table Heavy Docs 25m 44s before and 13m 45s after](docs/assets/v2.7.0/wall-time.png)
+<img src="docs/assets/v2.7.0/wall-time.png" alt="Wall Time: Full Docs Suite 10m 56s before and 8m 5s after; Table Heavy Docs 25m 44s before and 13m 45s after" width="420">
 
-![Prompt Tokens: Full Docs Suite 23.45M before and 11.43M after; Table Heavy Docs 37.05M before and 17.80M after](docs/assets/v2.7.0/prompt-tokens.png)
+<img src="docs/assets/v2.7.0/prompt-tokens.png" alt="Prompt Tokens: Full Docs Suite 23.45M before and 11.43M after; Table Heavy Docs 37.05M before and 17.80M after" width="420">
 
-![Peak Context: Full Docs Suite 231K before and 136.6K after; Table Heavy Docs 261K before and 181K after](docs/assets/v2.7.0/peak-context.png)
+<img src="docs/assets/v2.7.0/peak-context.png" alt="Peak Context: Full Docs Suite 231K before and 136.6K after; Table Heavy Docs 261K before and 181K after" width="420">
 
-![Model Steps: Full Docs Suite 172.5 before and 145 after; Table Heavy Docs 243 before and 182 after](docs/assets/v2.7.0/model-steps.png)
+<img src="docs/assets/v2.7.0/model-steps.png" alt="Model Steps: Full Docs Suite 172.5 before and 145 after; Table Heavy Docs 243 before and 182 after" width="420">
 
-![Failed Calls: Full Docs Suite 13.5 before and 7 after; Table Heavy Docs 29 before and 11 after](docs/assets/v2.7.0/failed-calls.png)
+<img src="docs/assets/v2.7.0/failed-calls.png" alt="Failed Calls: Full Docs Suite 13.5 before and 7 after; Table Heavy Docs 29 before and 11 after" width="420">
 
-![Independent Export Quality: Full Docs Suite 25 of 27 checks before and 28 of 28 checks after](docs/assets/v2.7.0/independent-export-quality.png)
+<img src="docs/assets/v2.7.0/independent-export-quality.png" alt="Independent Export Quality: Full Docs Suite 25 of 27 checks before and 28 of 28 checks after" width="420">
 
 Recorded before/after results for the full Docs suite and table-heavy Docs workflow. These workflow-specific measurements are not guarantees for every workload; see [Docs measurement details](docs/CONTEXT-LOAD-PLAN.md).
 
