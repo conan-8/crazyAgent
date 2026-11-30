@@ -2,20 +2,19 @@
 
 <table>
   <tr>
-    <td><img src="docs/assets/v2.7.0/total-time.png" alt="Total Time: Full Docs Suite 12m 46s before and 3m 39s after; Table Heavy Docs 32m 54s before and 12m 20s after" width="420"></td>
-    <td><img src="docs/assets/v2.7.0/wall-time.png" alt="Wall Time: Full Docs Suite 10m 56s before and 8m 5s after; Table Heavy Docs 25m 44s before and 13m 45s after" width="420"></td>
+    <td><img src="docs/assets/v2.7.0/total-time.png" alt="Total Time: Full Docs Suite 12m 46s on v2.6.1 and 3m 39s on v2.7.0; Table Heavy Docs 32m 54s on v2.6.1 and 12m 20s on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/wall-time.png" alt="Wall Time: Full Docs Suite 10m 56s on v2.6.1 and 8m 5s on v2.7.0; Table Heavy Docs 25m 44s on v2.6.1 and 13m 45s on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/prompt-tokens.png" alt="Prompt Tokens: Full Docs Suite 23.45M on v2.6.1 and 11.43M on v2.7.0; Table Heavy Docs 37.05M on v2.6.1 and 17.80M on v2.7.0" width="380"></td>
   </tr>
   <tr>
-    <td><img src="docs/assets/v2.7.0/prompt-tokens.png" alt="Prompt Tokens: Full Docs Suite 23.45M before and 11.43M after; Table Heavy Docs 37.05M before and 17.80M after" width="420"></td>
-    <td><img src="docs/assets/v2.7.0/peak-context.png" alt="Peak Context: Full Docs Suite 231K before and 136.6K after; Table Heavy Docs 261K before and 181K after" width="420"></td>
+    <td><img src="docs/assets/v2.7.0/peak-context.png" alt="Peak Context: Full Docs Suite 231K on v2.6.1 and 136.6K on v2.7.0; Table Heavy Docs 261K on v2.6.1 and 181K on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/estimated-cost.png" alt="Estimated Cost: Full Docs Suite $0.20 on v2.6.1 and $0.10 on v2.7.0; Table Heavy Docs $0.29 on v2.6.1 and $0.15 on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/model-steps.png" alt="Model Steps: Full Docs Suite 172.5 on v2.6.1 and 145 on v2.7.0; Table Heavy Docs 243 on v2.6.1 and 182 on v2.7.0" width="380"></td>
   </tr>
   <tr>
-    <td><img src="docs/assets/v2.7.0/model-steps.png" alt="Model Steps: Full Docs Suite 172.5 before and 145 after; Table Heavy Docs 243 before and 182 after" width="420"></td>
-    <td><img src="docs/assets/v2.7.0/failed-calls.png" alt="Failed Calls: Full Docs Suite 13.5 before and 7 after; Table Heavy Docs 29 before and 11 after" width="420"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/assets/v2.7.0/independent-export-quality.png" alt="Independent Export Quality: Full Docs Suite 25 of 27 checks before and 28 of 28 checks after" width="420"></td>
-    <td></td>
+    <td><img src="docs/assets/v2.7.0/failed-calls.png" alt="Failed Calls: Full Docs Suite 13.5 on v2.6.1 and 7 on v2.7.0; Table Heavy Docs 29 on v2.6.1 and 11 on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/table-tool-calls.png" alt="Table Tool Calls: Table Heavy Docs 43 on v2.6.1 and 10 on v2.7.0" width="380"></td>
+    <td><img src="docs/assets/v2.7.0/independent-export-quality.png" alt="Independent Export Quality: Full Docs Suite 25 of 27 checks on v2.6.1 and 28 of 28 checks on v2.7.0" width="380"></td>
   </tr>
 </table>
 
