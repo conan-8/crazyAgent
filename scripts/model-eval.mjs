@@ -320,11 +320,15 @@ function printSummary(results) {
     const reasP90 = reasP90s.length > 0 ? Math.max(...reasP90s) : null
     const ttfts = allTurns.map(turn => turn.stepTtftP50Ms).filter(value => typeof value === 'number').sort((a, b) => a - b)
     const ttftMed = ttfts.length > 0 ? ttfts[Math.floor(ttfts.length / 2)] : null
+    const outSum = allTurns.reduce((sum, turn) => sum + (turn.outputTokens ?? 0), 0)
+    const decs = allTurns.map(turn => turn.stepDecodeTokPerSec).filter(value => typeof value === 'number').sort((a, b) => a - b)
+    const decMed = decs.length > 0 ? decs[Math.floor(decs.length / 2)] : null
     process.stdout.write(
       `${pad(scenario.name, 22)} pass ${counts.pass}/${runs.length}  partial ${counts.partial}  fail ${counts.fail}  `
       + `median ${fmtMs(median)}  calls ${calls}  failed ${failed}  valFail ${valFailSum}  dead ${dead}  retries ${retries}  recovered ${recovered}  `
-      + `tool ${fmtMs(toolSum)}  sleep ${fmtMs(sleepSum)}  enc ${fmtMs(encodeSum)}  reasP90 ${reasP90 ?? '-'}`
-      + `${ttftMed === null ? '' : `  ttft ${fmtMs(ttftMed)}`}\n`,
+      + `out ${outSum}  tool ${fmtMs(toolSum)}  sleep ${fmtMs(sleepSum)}  enc ${fmtMs(encodeSum)}  reasP90 ${reasP90 ?? '-'}`
+      + `${ttftMed === null ? '' : `  ttft ${fmtMs(ttftMed)}`}`
+      + `${decMed === null ? '' : `  dec ${decMed.toFixed(0)}t/s`}\n`,
     )
   }
 }
@@ -929,6 +933,8 @@ export function readTurnMetrics(eventsPath, turnId) {
     sleepMs: 0,
     validationFailures: 0,
     stepTtftP50Ms: null,
+    stepGenMs: 0,
+    stepDecodeTokPerSec: null,
   }
   if (!existsSync(eventsPath)) return metrics
   const names = new Map()
@@ -940,6 +946,8 @@ export function readTurnMetrics(eventsPath, turnId) {
   const stepReasoningFromMessages = []
   const stepReasoningFromTimings = []
   const stepTtfts = []
+  const stepGenByKey = new Map()
+  const stepOutByKey = new Map()
   for (const line of readFileSync(eventsPath, 'utf8').split('\n')) {
     if (!line.includes(turnId)) continue
     let event
@@ -1006,7 +1014,15 @@ export function readTurnMetrics(eventsPath, turnId) {
       })
     } else if (event.type === 'model.step.timings') {
       const ttftMs = Number(event.data?.ttftMs)
+      const totalMs = Number(event.data?.totalMs)
       if (Number.isFinite(ttftMs) && ttftMs >= 0) stepTtfts.push(ttftMs)
+      if (Number.isFinite(ttftMs) && ttftMs >= 0 && Number.isFinite(totalMs) && totalMs >= ttftMs) {
+        const genMs = totalMs - ttftMs
+        metrics.stepGenMs += genMs
+        if (Number.isSafeInteger(event.data?.turn) && Number.isSafeInteger(event.data?.step)) {
+          stepGenByKey.set(`${event.data.turn}:${event.data.step}`, genMs)
+        }
+      }
       const rChars = Number(event.data?.reasoningChars)
       if (Number.isFinite(rChars) && rChars >= 0) stepReasoningFromTimings.push(rChars)
     } else if (event.type === 'model.leaked_tool_call') {
@@ -1025,7 +1041,8 @@ export function readTurnMetrics(eventsPath, turnId) {
     } else if (event.type === 'notification' && event.data?.params?.event?.type === 'step/start') {
       metrics.steps += 1
     } else if (event.type === 'notification' && event.data?.params?.event?.type === 'assistant/message') {
-      const content = event.data.params.event.data?.message?.content
+      const msgData = event.data.params.event.data ?? {}
+      const content = msgData.message?.content
       if (Array.isArray(content)) {
         let chars = 0
         for (const block of content) {
@@ -1034,6 +1051,10 @@ export function readTurnMetrics(eventsPath, turnId) {
           }
         }
         stepReasoningFromMessages.push(chars)
+      }
+      const outTok = Number(msgData.usage?.outputTokens)
+      if (Number.isSafeInteger(msgData.turn) && Number.isSafeInteger(msgData.step) && Number.isFinite(outTok) && outTok >= 0) {
+        stepOutByKey.set(`${msgData.turn}:${msgData.step}`, outTok)
       }
     } else if (event.type === 'plan.mode.started') {
       metrics.planSeeded = event.data?.seeded === true
@@ -1069,6 +1090,20 @@ export function readTurnMetrics(eventsPath, turnId) {
     metrics.reasoningP90Chars = percentileValue(reasoningSteps, 0.9)
   }
   metrics.stepTtftP50Ms = percentileValue(stepTtfts, 0.5)
+  let pooledGenMs = 0
+  let pooledOutTok = 0
+  for (const [key, genMs] of stepGenByKey) {
+    const outTok = stepOutByKey.get(key)
+    if (Number.isFinite(outTok) && outTok > 0 && genMs > 0) {
+      pooledGenMs += genMs
+      pooledOutTok += outTok
+    }
+  }
+  if (pooledGenMs >= 50 && pooledOutTok > 0) {
+    metrics.stepDecodeTokPerSec = Number((pooledOutTok / (pooledGenMs / 1000)).toFixed(1))
+  } else if (metrics.stepGenMs >= 50 && Number(metrics.usage?.outputTokens) > 0) {
+    metrics.stepDecodeTokPerSec = Number((Number(metrics.usage.outputTokens) / (metrics.stepGenMs / 1000)).toFixed(1))
+  }
   for (const item of failedToolCalls) {
     if (typeof item.callId === 'string' && validationErrorCallIds.has(item.callId)) {
       metrics.validationFailures += 1
@@ -1196,6 +1231,8 @@ export const EMPTY_TURN = Object.freeze({
   sleepMs: 0,
   validationFailures: 0,
   stepTtftP50Ms: null,
+  stepGenMs: 0,
+  stepDecodeTokPerSec: null,
 })
 
 /**
@@ -1575,6 +1612,8 @@ function assembleTurn(baseTurn, metrics, timedOut, state) {
   turn.sleepMs = metrics.sleepMs
   turn.validationFailures = metrics.validationFailures
   turn.stepTtftP50Ms = metrics.stepTtftP50Ms
+  turn.stepGenMs = metrics.stepGenMs
+  turn.stepDecodeTokPerSec = metrics.stepDecodeTokPerSec
   turn.nonToolMs = typeof turn.wallMs === 'number' && turn.wallMs >= 0 ? Math.max(0, turn.wallMs - metrics.toolMs) : null
   if (timedOut && turn.status !== 'timeout') turn.status = 'timeout'
   // The hub projection after the turn shows what panel/phone clients get

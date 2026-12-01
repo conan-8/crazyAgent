@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyInterruptedEffortFloor, autoEffort, classifyPrompt, effortFor, escalateEffort, reportedOutcomeLabel, shouldEscalate, stripViewHeader } from '../lib/reasoning.js'
+import {
+  applyInterruptedEffortFloor,
+  autoEffort,
+  classifyPrompt,
+  effortFor,
+  reportedOutcomeLabel,
+  stripViewHeader,
+} from '../lib/reasoning.js'
 
 test('strips wrapped context headers before classifying', () => {
   const text = [
@@ -305,14 +312,6 @@ test('greetings are trivial/minimal while ambiguous short continuations stay ins
   }
 })
 
-test('escalateEffort turns off and minimal into low and leaves other efforts alone', () => {
-  assert.equal(escalateEffort('off'), 'low')
-  assert.equal(escalateEffort('minimal'), 'low')
-  assert.equal(escalateEffort('low'), 'low')
-  assert.equal(escalateEffort('medium'), 'medium')
-  assert.equal(escalateEffort('high'), 'high')
-})
-
 test('classifies imperative task-execution verbs as act while keeping question prompts inspectable', () => {
   for (const text of [
     'do the medium level. 100% accuracy. fast  as possible.',
@@ -337,15 +336,6 @@ test('classifies imperative task-execution verbs as act while keeping question p
     assert.equal(classifyPrompt(text), 'inspect', text)
     assert.equal(autoEffort(classifyPrompt(text)), 'low', text)
   }
-})
-
-test('shouldEscalate needs three consecutive no-progress results', () => {
-  assert.equal(shouldEscalate(0), false)
-  assert.equal(shouldEscalate(2), false)
-  assert.equal(shouldEscalate(3), true)
-  assert.equal(shouldEscalate(4), true)
-  assert.equal(shouldEscalate(2, 2), true)
-  assert.equal(shouldEscalate(undefined), false)
 })
 
 test('classifies trivial greetings, acknowledgments, and waits as trivial/minimal', () => {
@@ -538,4 +528,56 @@ test('reportedOutcomeLabel parses DONE/PARTIAL/BLOCKED prefixes and incomplete-t
     applyInterruptedEffortFloor('minimal', 'act', 'medium', 'no just do dont think', 'blocked'),
     'minimal',
   )
+})
+
+test('Auto preserves distinct minimal/low/medium tiers and explicit medium', () => {
+  assert.equal(autoEffort('act'), 'minimal')
+  assert.equal(autoEffort('inspect'), 'low')
+  assert.equal(autoEffort('synthesize'), 'medium')
+  assert.equal(effortFor('medium', 'act'), 'medium')
+})
+
+test('S2 decision: Auto never resolves to off and explicit policies pass through unchanged', () => {
+  // 2026-11-30 off-vs-low model-eval: with reasoning off the model submitted an
+  // "exactly once" form two or three times in 3 of 8 runs and left the wrong
+  // drag order in 2 of 8, so simple classes keep `minimal` rather than `off`.
+  for (const classification of ['trivial', 'navigate', 'act', 'rapid', 'inspect', 'synthesize']) {
+    assert.notEqual(autoEffort(classification), 'off', classification)
+    assert.notEqual(effortFor('auto', classification), 'off', classification)
+  }
+  // `off` stays available only as an explicit operator choice.
+  for (const policy of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.equal(effortFor(policy, 'act'), policy)
+    assert.equal(effortFor(policy, 'synthesize'), policy)
+  }
+})
+
+test('S2 classifier fixes: leading halt, US Letter paper size, noun type/quoted specs, and check again', () => {
+  // Leading bare halt commands must not spend synthesis reasoning before stopping.
+  for (const text of ['stop, what are you doing', 'stop! wtf are you doing', 'stop right now']) {
+    assert.equal(classifyPrompt(text), 'act', text)
+    assert.equal(applyInterruptedEffortFloor('minimal', 'act', 'medium', text, 'aborted'), 'minimal', text)
+  }
+  // Non-halt "stop typing..." tool redirects stay inspect/low; pushbacks stay synthesize.
+  assert.equal(classifyPrompt('stop typing manually, use the tool'), 'inspect')
+  assert.equal(classifyPrompt('what are you doing, use the tool'), 'synthesize')
+
+  // Paper size "US Letter" with a short write verb is not a creative letter.
+  assert.equal(classifyPrompt('write the title on US Letter paper'), 'act')
+  assert.equal(classifyPrompt('compose a cover letter'), 'synthesize')
+
+  // Noun "type" in a >30-word table/form spec does not trigger long-form authoring synthesis.
+  const tableSpec = 'Create a 4x3 table with columns name, type, description and fill row 1 with Alpha, string, primary entry; row 2 with Beta, number, secondary entry; row 3 with Gamma, boolean, active flag; bold the header row and shade it dark gray.'
+  assert.equal(classifyPrompt(tableSpec), 'inspect')
+
+  // Quoted literal text containing question/report/synthesis words does not force synthesize on an imperative.
+  const quotedEdit = 'Insert the line "What makes a good summary?" under the heading and bold the label "Description" in blue.'
+  assert.equal(classifyPrompt(quotedEdit), 'act')
+
+  // Leading observation verbs with "again" stay inspect/low rather than FOLLOW_UP act/minimal.
+  for (const text of ['check again, you missed item 2', 'look again', 'verify again please']) {
+    assert.equal(classifyPrompt(text), 'inspect', text)
+  }
+  assert.equal(classifyPrompt('try again'), 'act')
+  assert.equal(classifyPrompt('again'), 'act')
 })

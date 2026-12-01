@@ -60,7 +60,7 @@ export function normalizeSupportedEfforts(rawReasoning, reasoning) {
   return mandatory ? ['low', 'medium', 'high'] : ['off', 'low', 'medium', 'high']
 }
 
-/** @param {'auto'|'off'|'low'|'medium'|'high'} policy */
+/** @param {'auto'|'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'} policy */
 export function baseEffortFor(policy) {
   return policy === 'auto' ? 'low' : policy
 }
@@ -283,6 +283,8 @@ export function buildLlmPatch(config) {
           ? {
             // `off` must be a wire spelling ("none"), not null: null means
             // "omit the field", which leaves the provider's default reasoning on.
+            // Keep all seven canonical levels on the wire until the S0 effort
+            // probe verifies OpenRouter's behavior for minimal/medium vs off/low/high.
             reasoningEfforts: {
               off: 'none',
               minimal: 'minimal',
@@ -319,10 +321,41 @@ export function writeLlmPatch(path, config) {
   writeFileSync(path, buildLlmPatch(config), 'utf8')
 }
 
+export const OPENROUTER_ROUTING_SUFFIXES = Object.freeze([':nitro', ':floor', ':online'])
+
 /**
+ * Split a dynamic OpenRouter routing suffix (`:nitro`, `:floor`, `:online`)
+ * from a model id. Exact cataloged variants (such as `:free`) stay intact.
+ * @param {unknown} id
+ * @returns {{ baseId: string, suffix: string | undefined }}
+ */
+export function splitRoutingSuffix(id) {
+  const text = typeof id === 'string' ? id.trim() : ''
+  for (const suffix of OPENROUTER_ROUTING_SUFFIXES) {
+    if (text.length > suffix.length && text.endsWith(suffix)) {
+      return { baseId: text.slice(0, -suffix.length), suffix }
+    }
+  }
+  return { baseId: text, suffix: undefined }
+}
+
+/**
+ * Resolve a model from the OpenRouter catalog, honoring dynamic routing
+ * suffixes (`:nitro`, `:floor`, `:online`) by inheriting the base model's
+ * capabilities, pricing, and supported reasoning efforts.
  * @param {Record<string, any>[]} models
  * @param {string} id
  */
 export function findModel(models, id) {
-  return models.find(model => model.id === id)
+  const exact = models.find(model => model.id === id)
+  if (exact) return exact
+  const { baseId, suffix } = splitRoutingSuffix(id)
+  if (!suffix) return undefined
+  const base = models.find(model => model.id === baseId)
+  if (!base) return undefined
+  return {
+    ...base,
+    id: `${base.id}${suffix}`,
+    name: `${base.name} (${suffix.slice(1)})`,
+  }
 }

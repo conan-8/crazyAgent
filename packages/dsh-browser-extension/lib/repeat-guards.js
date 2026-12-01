@@ -8,7 +8,8 @@
  * open the DOCS_FAILURE_CIRCUIT for the rest of the turn. Fingerprints reset
  * with the session/user-message turn; internal continuation notices never
  * reset them. toolResultText flattens a durable tool result for the circuit's
- * docs.status readback and the provider's no-progress tracking.
+ * docs.status readback; noProgressResultText is the shared NO VISIBLE CHANGE
+ * marker the watch ledger uses for its NO_EFFECT signal.
  */
 
 import { isRecord, normalizeKeyChord } from './validate.js'
@@ -234,11 +235,10 @@ function toolResultText(message) {
 
 /**
  * V2 (§3.3): the shared no-progress marker test on a result's plain text. An ok
- * action whose text matches `NO VISIBLE CHANGE` made no effect on the page. This
- * is the SAME predicate the provider uses for reasoning escalation
- * (toolResultNoProgress) and the watch ledger uses for the NO_EFFECT signal and
- * effectful-recovery — exported here and re-exported from lib/index.js so both
- * sides agree by construction.
+ * action whose text matches `NO VISIBLE CHANGE` made no effect on the page. The
+ * watch ledger uses it for the NO_EFFECT signal and effectful recovery;
+ * re-exported from lib/index.js so the companion and the package agree by
+ * construction.
  * @param {unknown} text
  * @returns {boolean}
  */

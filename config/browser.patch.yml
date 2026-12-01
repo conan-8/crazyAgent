@@ -97,6 +97,12 @@
         headroomTokens: 131072
         retainTokens: 20000
         maxTokens: 8192
+      - provider: openrouter
+        model: deepseek/deepseek-v4.1-flash-1017:nitro
+        thresholdRatio: 0.55
+        headroomTokens: 131072
+        retainTokens: 20000
+        maxTokens: 8192
 
 # Browser-agent persona only. No harness identity or runtime context in the fixed
 # prefix; the companion supplies fresh local/UTC date, time, and timezone per turn.

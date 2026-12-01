@@ -298,6 +298,43 @@ try {
     summary.push(`${item.name}: ${shot.crop.width}x${shot.crop.height}`)
   }
 
+  // S4a: Multi-region capture crops both red and blue markers from ONE viewport capture
+  const multiRegions = [around(['red']), around(['blue'])]
+  const multi = await evaluate(`(async () => {
+    const mod = await import('./browser.js')
+    const settings = { ...mod.DEFAULT_SETTINGS, captureWidth: 4096 }
+    const result = await mod.execute('snapshot', { scope: 'region', regions: ${JSON.stringify(multiRegions)}, space: 'css' }, settings)
+    const colors = ${JSON.stringify(MARKER_COLORS)}
+    const items = []
+    for (const entry of result.regions ?? []) {
+      const clean = mod.cleanImageFor(entry.image)
+      const blob = await (await fetch('data:' + clean.mimeType + ';base64,' + clean.data)).blob()
+      const bitmap = await createImageBitmap(blob)
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+      const ctx = canvas.getContext('2d')
+      ctx.drawImage(bitmap, 0, 0)
+      const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data
+      const counts = { white: 0, other: 0 }
+      for (const name of Object.keys(colors)) counts[name] = 0
+      for (let i = 0; i < pixels.length; i += 4) {
+        const r = pixels[i]; const g = pixels[i + 1]; const b = pixels[i + 2]
+        if (r > 235 && g > 235 && b > 235) { counts.white += 1; continue }
+        let matched = false
+        for (const [name, [cr, cg, cb]] of Object.entries(colors)) {
+          if (Math.hypot(r - cr, g - cg, b - cb) < 70) { counts[name] += 1; matched = true; break }
+        }
+        if (!matched) counts.other += 1
+      }
+      items.push({ index: entry.index, region: entry.region, crop: { width: bitmap.width, height: bitmap.height }, counts })
+    }
+    return { regionCount: result.capture?.regionCount, items }
+  })()`)
+  assert.equal(multi.regionCount, 2, 'multi-region returned 2 crops')
+  assert.equal(multi.items.length, 2)
+  assert.ok(multi.items[0].counts.red > 0 && multi.items[0].counts.blue === 0, 'multi-region[0] isolates red marker')
+  assert.ok(multi.items[1].counts.blue > 0 && multi.items[1].counts.red === 0, 'multi-region[1] isolates blue marker')
+  summary.push(`multi-region[red,blue]: ${multi.items[0].crop.width}x${multi.items[0].crop.height} + ${multi.items[1].crop.width}x${multi.items[1].crop.height}`)
+
   const after = await pageInfo()
   assert.equal(await evaluate(`(async () => { const mod = await import('./browser.js'); await mod.endDebuggerRun(); return 'ended' })()`), 'ended')
   console.log('\nPASS: region screenshots of the Docs-like canvas fixture show the requested rectangle (fixture evidence, not Google Docs acceptance).')

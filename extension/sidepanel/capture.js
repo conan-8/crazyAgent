@@ -1,5 +1,6 @@
 import { unknownArgumentMessage } from './arg-errors.js'
 export const SCREENSHOT_SCOPES = ['viewport', 'full_page', 'region']
+export const SCREENSHOT_MAX_REGIONS = 6
 export const FULL_PAGE_MAX_DIMENSION = 16_384
 export const FULL_PAGE_MAX_PIXELS = 32_000_000
 
@@ -9,11 +10,23 @@ function captureError(code, message) {
   return error
 }
 
+function parseRegionRect(value, label = 'region') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
+    throw captureError('BAD_REGION', `${label} must contain only x, y, width, and height`)
+  }
+  const numbers = ['x', 'y', 'width', 'height'].map(key => Number(value[key]))
+  if (numbers.some(number => !Number.isFinite(number)) || numbers[2] <= 0 || numbers[3] <= 0) {
+    throw captureError('BAD_REGION', `${label} requires finite x/y and positive width/height`)
+  }
+  return { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] }
+}
+
 export function parseScreenshotArgs(args = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw captureError('BAD_SCREENSHOT', 'screenshot arguments must be an object')
   }
-  const allowed = new Set(['detail', 'delay_ms', 'scope', 'region', 'space', 'view_id', 'to_clipboard'])
+  const allowed = new Set(['detail', 'delay_ms', 'scope', 'region', 'regions', 'space', 'view_id', 'to_clipboard'])
   const unknown = unknownArgumentMessage('screenshot', args, allowed)
   if (unknown) throw captureError('BAD_SCREENSHOT', unknown)
   const detail = args.detail === undefined ? 'normal' : args.detail
@@ -24,8 +37,13 @@ export function parseScreenshotArgs(args = {}) {
   if (!Number.isSafeInteger(delayMs) || delayMs < 0 || delayMs > 5_000) {
     throw captureError('BAD_SCREENSHOT', 'delay_ms must be an integer from 0 to 5000')
   }
+  const hasRegion = args.region !== undefined
+  const hasRegions = args.regions !== undefined
+  if (hasRegion && hasRegions) {
+    throw captureError('BAD_REGION', 'pass either region or regions, not both')
+  }
   const scope = args.scope === undefined
-    ? (args.region !== undefined ? 'region' : 'viewport')
+    ? ((hasRegion || hasRegions) ? 'region' : 'viewport')
     : args.scope
   if (!SCREENSHOT_SCOPES.includes(scope)) {
     throw captureError('BAD_SCREENSHOT', 'scope must be viewport, full_page, or region')
@@ -34,21 +52,20 @@ export function parseScreenshotArgs(args = {}) {
   if (space !== 'image' && space !== 'css') {
     throw captureError('BAD_REGION', 'space must be image or css')
   }
-  if (scope !== 'region' && (args.region !== undefined || args.space !== undefined || args.view_id !== undefined)) {
-    throw captureError('BAD_REGION', 'region, space, and view_id are valid only with scope:"region"')
+  if (scope !== 'region' && (hasRegion || hasRegions || args.space !== undefined || args.view_id !== undefined)) {
+    throw captureError('BAD_REGION', 'region, regions, space, and view_id are valid only with scope:"region"')
   }
   let region
+  let regions
   if (scope === 'region') {
-    const value = args.region
-    if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
-      throw captureError('BAD_REGION', 'region must contain only x, y, width, and height')
+    if (hasRegions) {
+      if (!Array.isArray(args.regions) || args.regions.length === 0 || args.regions.length > SCREENSHOT_MAX_REGIONS) {
+        throw captureError('BAD_REGION', `regions must be an array of 1 to ${SCREENSHOT_MAX_REGIONS} region rectangles`)
+      }
+      regions = args.regions.map((item, index) => parseRegionRect(item, `regions[${index}]`))
+    } else {
+      region = parseRegionRect(args.region, 'region')
     }
-    const numbers = ['x', 'y', 'width', 'height'].map(key => Number(value[key]))
-    if (numbers.some(number => !Number.isFinite(number)) || numbers[2] <= 0 || numbers[3] <= 0) {
-      throw captureError('BAD_REGION', 'region requires finite x/y and positive width/height')
-    }
-    region = { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] }
   }
   let viewId
   if (args.view_id !== undefined) {
@@ -60,7 +77,19 @@ export function parseScreenshotArgs(args = {}) {
   if (args.to_clipboard !== undefined && typeof args.to_clipboard !== 'boolean') {
     throw captureError('BAD_SCREENSHOT', 'to_clipboard must be true or false')
   }
-  return { detail, delayMs, scope, region, space, viewId, toClipboard: args.to_clipboard === true }
+  if (args.to_clipboard === true && regions !== undefined) {
+    throw captureError('BAD_REGION', 'to_clipboard:true is not supported with multi-region regions[]; use a single region instead')
+  }
+  return {
+    detail,
+    delayMs,
+    scope,
+    region,
+    ...(regions !== undefined ? { regions } : {}),
+    space,
+    viewId,
+    toClipboard: args.to_clipboard === true,
+  }
 }
 
 export function mapScreenshotRegion(region, space, viewport, imageScale = 1) {

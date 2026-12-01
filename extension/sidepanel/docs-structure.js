@@ -95,6 +95,21 @@ export function normalizeDocsColor(value) {
   return text
 }
 
+export function normalizeDocsHref(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      return new URL(trimmed).href
+    } catch {
+      return trimmed
+    }
+  }
+  if (/^mailto:/iu.test(trimmed)) return `mailto:${trimmed.slice(7)}`
+  return trimmed
+}
+
 function applyStyle(marks, body) {
   const weight = /font-weight\s*:\s*([^;}]+)/iu.exec(body)?.[1]
   if (weight) marks.bold = /^(?:700|bold)$/iu.test(weight.trim())
@@ -105,6 +120,10 @@ function applyStyle(marks, body) {
     marks.underline = /underline/iu.test(decoration)
     marks.strike = /line-through/iu.test(decoration)
   }
+  const verticalAlign = [...body.matchAll(/(?:^|;)\s*vertical-align\s*:\s*(super|sub|baseline)\b/giu)].at(-1)?.[1]?.toLowerCase()
+  if (verticalAlign) marks.verticalAlign = verticalAlign
+  const textAlign = [...body.matchAll(/(?:^|;)\s*text-align\s*:\s*(left|center|right|justify)\b/giu)].at(-1)?.[1]?.toLowerCase()
+  if (textAlign) marks.align = textAlign
   const font = /font-family\s*:\s*([^;}]+)/iu.exec(body)?.[1]?.split(',')[0]?.trim().replace(/^["']|["']$/gu, '')
   if (font) marks.font = font
   const size = /font-size\s*:\s*(\d+(?:\.\d+)?)\s*pt/iu.exec(body)
@@ -225,6 +244,8 @@ function runMarks(marks, href) {
     italic: marks.italic === true,
     underline: marks.underline === true,
     strike: marks.strike === true,
+    ...(marks.verticalAlign === 'super' ? { superscript: true } : {}),
+    ...(marks.verticalAlign === 'sub' ? { subscript: true } : {}),
     ...(marks.font ? { font: marks.font } : {}),
     ...(marks.fontSize !== undefined ? { fontSize: marks.fontSize } : {}),
     ...(marks.color ? { color: marks.color } : {}),
@@ -235,7 +256,8 @@ function runMarks(marks, href) {
 
 function sameRunMarks(left, right) {
   return left.bold === right.bold && left.italic === right.italic && left.underline === right.underline
-    && left.strike === right.strike && left.font === right.font && left.fontSize === right.fontSize
+    && left.strike === right.strike && left.superscript === right.superscript && left.subscript === right.subscript
+    && left.font === right.font && left.fontSize === right.fontSize
     && left.color === right.color && left.highlight === right.highlight && left.href === right.href
 }
 
@@ -246,7 +268,9 @@ export function parseDocStructure(html) {
   // `font-size:20pt` under h1{font-weight:700}). Runs take the element rule's
   // weight and italics, under the paragraph's class and span values, so they
   // describe rendered text; the `marked` outline keeps explicit marks only.
-  const elementEmphasis = new Map([...parseElementRules(html)].map(([element, marks]) => [element, pickMarks(marks, ['bold', 'italic'])]))
+  const elementRules = parseElementRules(html)
+  const elementEmphasis = new Map([...elementRules].map(([element, marks]) => [element, pickMarks(marks, ['bold', 'italic'])]))
+  const elementAlign = new Map([...elementRules].filter(([, marks]) => marks.align).map(([element, marks]) => [element, marks.align]))
   const bodyStart = String(html).search(/<body[^>]*>/iu)
   const body = bodyStart >= 0 ? String(html).slice(bodyStart) : String(html)
   const blocks = []
@@ -266,7 +290,7 @@ export function parseDocStructure(html) {
     return merged
   }
   const append = raw => {
-    if (!para) para = { style: 'P', text: '', marked: '', runs: [], marks: {}, emphasis: elementEmphasis.get('p') }
+    if (!para) para = { style: 'P', text: '', marked: '', runs: [], marks: {}, emphasis: elementEmphasis.get('p'), elementAlign: elementAlign.get('p') }
     para.text += raw
     para.marked += wrap(raw, currentMarks(false), href)
     const marks = runMarks(currentMarks(), href)
@@ -279,7 +303,9 @@ export function parseDocStructure(html) {
     const current = para
     para = undefined
     const cell = tables.at(-1)?.cell
-    const { marks, emphasis, ...block } = current
+    const resolvedAlign = current.marks?.align ?? current.elementAlign
+    const { marks, emphasis, elementAlign: _elementAlign, ...block } = current
+    if (resolvedAlign && resolvedAlign !== 'left') block.align = resolvedAlign
     if (cell) {
       cell.text.push(current.text)
       cell.paragraphs.push({ kind: 'para', ...block })
@@ -318,7 +344,7 @@ export function parseDocStructure(html) {
         let style = tag === 'p' ? 'P' : tag === 'li' ? 'LI' : tag.toUpperCase()
         if (/\btitle\b/u.test(classes)) style = 'TITLE'
         else if (/\bsubtitle\b/u.test(classes)) style = 'SUBTITLE'
-        para = { style, text: '', marked: '', runs: [], marks: marksOf(attrs, classMarks, false), emphasis: elementEmphasis.get(tag) }
+        para = { style, text: '', marked: '', runs: [], marks: marksOf(attrs, classMarks, false), emphasis: elementEmphasis.get(tag), elementAlign: elementAlign.get(tag) }
         if (tag === 'li') {
           para.listLevel = Number(/lst-[^\s"']*-(\d+)/u.exec(classes)?.[1] ?? Math.max(0, lists.length - 1))
           const list = lists.at(-1)
@@ -362,12 +388,28 @@ export function parseDocStructure(html) {
         if (closing) spanMarks.pop()
         else spanMarks.push({ strike: true })
         break
+      case 'sup':
+        if (closing) spanMarks.pop()
+        else spanMarks.push({ verticalAlign: 'super' })
+        break
+      case 'sub':
+        if (closing) spanMarks.pop()
+        else spanMarks.push({ verticalAlign: 'sub' })
+        break
       case 'a':
         if (closing) href = undefined
         else {
           const target = attr(attrs, 'href')
           const query = target && /[?&]q=([^&]+)/u.exec(target)?.[1]
-          href = query ? decodeURIComponent(query) : target
+          if (query) {
+            try {
+              href = decodeURIComponent(query)
+            } catch {
+              href = query
+            }
+          } else {
+            href = target
+          }
         }
         break
       case 'br':

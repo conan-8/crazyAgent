@@ -3603,3 +3603,172 @@ test('docsPageProbe fontControl resolves plain Font option after plain paragraph
     }
   }
 })
+
+test('S3b docsFormatMany applies strikethrough, superscript, subscript, align, and Ctrl+K link with export verification', async () => {
+  const blocks = [
+    { kind: 'para', style: 'P', text: 'Strike old, visit Docs Site, H2O and x2.', align: 'left', runs: [{ text: 'Strike old, visit Docs Site, H2O and x2.', bold: false, italic: false, underline: false, strike: false, superscript: false, subscript: false, font: 'Arial', fontSize: 11, color: '#000000', highlight: 'none', href: undefined }] },
+    { kind: 'para', style: 'P', text: 'Center this line', align: 'left', runs: [{ text: 'Center this line', bold: false, italic: false, underline: false, strike: false, superscript: false, subscript: false, font: 'Arial', fontSize: 11, color: '#000000', highlight: 'none', href: undefined }] },
+  ]
+  const renderHtml = () => {
+    const pHtml = blocks.map(b => {
+      const spans = b.runs.map(r => {
+        const decls = [
+          `font-family:'${r.font}'`,
+          `font-size:${r.fontSize}pt`,
+          `font-weight:${r.bold ? 700 : 400}`,
+          `font-style:${r.italic ? 'italic' : 'normal'}`,
+          `color:${r.color}`,
+          r.highlight && r.highlight !== 'none' ? `background-color:${r.highlight}` : '',
+          r.underline && r.strike ? 'text-decoration:underline line-through' : r.underline ? 'text-decoration:underline' : r.strike ? 'text-decoration:line-through' : 'text-decoration:none',
+          r.superscript ? 'vertical-align:super' : r.subscript ? 'vertical-align:sub' : 'vertical-align:baseline',
+        ].filter(Boolean).join(';')
+        const inner = r.href ? `<a href="https://www.google.com/url?q=${encodeURIComponent(r.href)}&sa=D">${r.text}</a>` : r.text
+        return `<span style="${decls}">${inner}</span>`
+      }).join('')
+      return `<p style="text-align:${b.align}">${spans}</p>`
+    }).join('')
+    return `<html><body>${pHtml}</body></html>`
+  }
+  const state = {
+    findOpen: false, findQuery: '', findMatches: [], findCurrent: 0,
+    selection: undefined, linkOpen: false, linkValue: '', linkFocused: false,
+    now: 1000, keys: [],
+  }
+  const findAll = query => {
+    const out = []
+    const q = String(query).toLowerCase()
+    if (!q) return out
+    for (const [blockIndex, b] of blocks.entries()) {
+      const hay = b.text.toLowerCase()
+      for (let pos = hay.indexOf(q); pos >= 0; pos = hay.indexOf(q, pos + q.length)) {
+        out.push({ blockIndex, start: pos, end: pos + q.length })
+      }
+    }
+    return out
+  }
+  const mutateRange = fn => {
+    const sel = state.selection
+    const block = blocks[sel.blockIndex]
+    const chars = []
+    for (const run of block.runs) {
+      for (let i = 0; i < run.text.length; i += 1) chars.push({ ...run, text: run.text[i] })
+    }
+    for (let i = sel.start; i < sel.end; i += 1) fn(chars[i], i === sel.start)
+    const merged = []
+    for (const ch of chars) {
+      const prev = merged.at(-1)
+      const same = prev && ['bold', 'italic', 'underline', 'strike', 'superscript', 'subscript', 'font', 'fontSize', 'color', 'highlight', 'href'].every(k => prev[k] === ch[k])
+      if (same) prev.text += ch.text
+      else merged.push({ ...ch })
+    }
+    block.runs = merged
+  }
+  const tab = { id: 9, url: DOCS_URL }
+  const io = {
+    now: () => state.now,
+    sleep: async ms => { state.now += ms },
+    getWindowId: async () => 1,
+    getActiveTab: async () => ({ ...tab }),
+    getTab: async () => ({ ...tab }),
+    withDebugger: async (_tabId, fn) => fn(),
+    fetchExport: async () => ({ body: renderHtml() }),
+    snapshot: async () => ({ tab, image: 'x', labels: [] }),
+    runInTab: async (_tabId, _func, [command, args]) => {
+      if (command === 'documentContent') return { ok: true, present: true, focused: true }
+      if (command === 'focusDocument') return { ok: true, focused: true }
+      if (command === 'find') {
+        const total = state.findMatches.length
+        return { ok: true, open: state.findOpen, enabled: state.findOpen, focused: state.findOpen, value: state.findQuery, match: { current: total ? state.findCurrent : 0, total, text: `${total ? state.findCurrent : 0} of ${total}` } }
+      }
+      if (command === 'setFind') {
+        state.findQuery = args.value
+        state.findMatches = findAll(args.value)
+        state.findCurrent = state.findMatches.length ? 1 : 0
+        return { ok: true, readback: true, value: state.findQuery }
+      }
+      if (command === 'documentSelection') {
+        if (!state.selection) return { ok: true, present: true, collapsed: true, text: '' }
+        const b = blocks[state.selection.blockIndex]
+        return { ok: true, present: true, collapsed: false, text: b.text.slice(state.selection.start, state.selection.end) }
+      }
+      if (command === 'linkDialog') {
+        return {
+          ok: true, open: state.linkOpen, enabled: state.linkOpen, focused: state.linkFocused,
+          value: state.linkValue,
+          point: state.linkOpen ? { x: 210, y: 120 } : undefined,
+          applyPoint: state.linkOpen && state.linkValue.length > 0 ? { x: 310, y: 120 } : undefined,
+        }
+      }
+      if (command === 'saveStatus') return { ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }
+      throw new Error(`unexpected probe ${command}`)
+    },
+    dispatchTrustedKey: async (_tabId, spec, mask) => {
+      const k = spec.key.toLowerCase()
+      state.keys.push(`${k}:${mask}`)
+      if (k === 'f' && mask === 2) { state.findOpen = true; return }
+      if (state.findOpen && k === 'enter') {
+        const total = state.findMatches.length
+        if (total) state.findCurrent = mask === 8 ? (state.findCurrent - 2 + total) % total + 1 : state.findCurrent % total + 1
+        return
+      }
+      if (state.findOpen && k === 'escape') {
+        state.findOpen = false
+        state.selection = state.findMatches[state.findCurrent - 1]
+        return
+      }
+      if (k === 'k' && mask === 2) { state.linkOpen = true; state.linkFocused = true; state.linkValue = ''; return }
+      if (k === 'escape' && state.linkOpen) { state.linkOpen = false; return }
+      if (k === '5' && mask === 9) { mutateRange(ch => { ch.strike = !ch.strike }); return }
+      if (k === '.' && mask === 2) { mutateRange(ch => { ch.superscript = !ch.superscript; if (ch.superscript) ch.subscript = false }); return }
+      if (k === ',' && mask === 2) { mutateRange(ch => { ch.subscript = !ch.subscript; if (ch.subscript) ch.superscript = false }); return }
+      if (mask === 10 && ['l', 'e', 'r', 'j'].includes(k)) {
+        const map = { l: 'left', e: 'center', r: 'right', j: 'justify' }
+        blocks[state.selection.blockIndex].align = map[k]
+        return
+      }
+    },
+    insertTrustedText: async (_tabId, text) => {
+      if (state.linkOpen) state.linkValue = text
+    },
+    trustedClick: async (_tabId, x) => {
+      if (x === 310 && state.linkOpen) {
+        const url = state.linkValue
+        mutateRange(ch => { ch.href = url; ch.color = '#1155cc'; ch.underline = true })
+        state.linkOpen = false
+        state.selection = undefined
+      }
+    },
+  }
+
+  const res = await docsFormatMany({}, {
+    action: 'format_many',
+    edits: [
+      { text: 'old', strikethrough: true },
+      { text: 'Docs Site', link: 'https://example.com' },
+      { text: '2', occurrence: 1, subscript: true },
+      { text: '2', occurrence: 2, superscript: true },
+      { text: 'Center this line', align: 'center' },
+    ],
+  }, io)
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 5)
+  assert.equal(blocks[1].align, 'center')
+  assert.ok(blocks[0].runs.some(r => r.text === 'old' && r.strike === true))
+  assert.ok(blocks[0].runs.some(r => r.text === 'Docs Site' && r.href === 'https://example.com'))
+  assert.ok(blocks[0].runs.some(r => r.text === '2' && r.subscript === true))
+  assert.ok(blocks[0].runs.some(r => r.text === '2' && r.superscript === true))
+
+  // Re-running identical batch reports already_applied without pressing any formatting shortcuts
+  const keysBefore = state.keys.length
+  const again = await docsFormatMany({}, {
+    action: 'format_many',
+    edits: [
+      { text: 'old', strikethrough: true },
+      { text: 'Docs Site', link: 'https://example.com' },
+      { text: 'Center this line', align: 'center' },
+    ],
+  }, io)
+  assert.equal(again.docs.status, 'already_applied', JSON.stringify(again.docs))
+  const newKeys = state.keys.slice(keysBefore)
+  assert.equal(newKeys.some(k => k === '5:9' || k === 'k:2' || k === 'e:10'), false, 'already_applied edits send no formatting shortcuts')
+})

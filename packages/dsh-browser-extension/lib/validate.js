@@ -18,9 +18,28 @@ const DOCS_FONT_MAX_CHARS = 100
 const DOCS_TABLE_CREATE_MAX_FONT_CHARS = 80
 const DOCS_TABLE_MAX_CREATE_RULES = 50
 const DOCS_PARAGRAPH_STYLES = ['Normal text', 'Title', 'Subtitle', 'Heading 1', 'Heading 2', 'Heading 3', 'Heading 4', 'Heading 5', 'Heading 6']
+const DOCS_ALIGN_VALUES = ['left', 'center', 'right', 'justify']
 const DOCS_FORMAT_ATTRIBUTES = ['paragraph_style', 'font_size', 'bold', 'italic', 'underline', 'font']
-const DOCS_FORMAT_MANY_ATTRIBUTES = [...DOCS_FORMAT_ATTRIBUTES, 'color', 'highlight']
+const DOCS_TABLE_FORMAT_ATTRIBUTES = [...DOCS_FORMAT_ATTRIBUTES, 'color', 'highlight']
+const DOCS_FORMAT_MANY_ATTRIBUTES = [...DOCS_TABLE_FORMAT_ATTRIBUTES, 'strikethrough', 'superscript', 'subscript', 'align', 'link']
 const DOCS_TABLE_CREATE_STYLE_ATTRIBUTES = ['font_size', 'font', 'bold', 'italic', 'underline', 'color', 'highlight', 'cell_background']
+
+function isValidDocsLinkUrl(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 2048 || /[\s\u0000-\u001f\u007f]/u.test(trimmed)) return false
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.length > 0
+    } catch {
+      return false
+    }
+  }
+  if (/^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/iu.test(trimmed)) return true
+  if (/^#(?:heading|bookmark)=[A-Za-z0-9._-]+$/u.test(trimmed)) return true
+  return false
+}
 
 function checkedActionExpect(value, op, path, batch = false) {
   if (value === undefined) return undefined
@@ -297,10 +316,48 @@ function validateDocsWriteColor(value, allowNone, path) {
   }
 }
 
+const DOCS_ANCHOR_MAX_CHARS = 1000
+
 function checkedDocsOccurrence(value, path) {
   if (value === undefined) return undefined
   if (value === 'first' || value === 'last' || (Number.isInteger(value) && value > 0)) return value
   throw new Error(`${path} occurrence must be "first", "last", or a positive integer`)
+}
+
+function collectDocsAnchorArgs(args, context, errors) {
+  const hasAfter = args.after_text !== undefined
+  const hasBefore = args.before_text !== undefined
+  const out = {}
+  if (hasAfter && hasBefore) {
+    errors.push(`${context} cannot specify both after_text and before_text`)
+  }
+  for (const field of ['after_text', 'before_text']) {
+    if (args[field] === undefined) continue
+    if (typeof args[field] !== 'string' || args[field].trim().length === 0 || args[field].length > DOCS_ANCHOR_MAX_CHARS || /[\r\n]/u.test(args[field])) {
+      errors.push(`${context} ${field} must be a non-empty single-line string of at most ${DOCS_ANCHOR_MAX_CHARS} characters`)
+    } else {
+      out[field] = args[field]
+    }
+  }
+  if (args.occurrence !== undefined) {
+    if (!hasAfter && !hasBefore) {
+      errors.push(`${context} occurrence requires after_text or before_text`)
+    } else {
+      try {
+        out.occurrence = checkedDocsOccurrence(args.occurrence, context)
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+  return out
+}
+
+function normalizeDocsAnchorArgs(args, context) {
+  const errors = []
+  const anchor = collectDocsAnchorArgs(args, context, errors)
+  if (errors.length > 0) throw new Error(errors.length === 1 ? errors[0] : `${context} found ${errors.length} anchor errors:\n- ${errors.join('\n- ')}`)
+  return anchor
 }
 
 function collectDocsFormatAttributes(entry, path, requested, errors, options = {}) {
@@ -312,15 +369,23 @@ function collectDocsFormatAttributes(entry, path, requested, errors, options = {
     errors.push(`${path}${sep}paragraph_style must be one of: ${DOCS_PARAGRAPH_STYLES.join(', ')}`)
     ok = false
   }
+  if (allowParagraph && entry.align !== undefined && !DOCS_ALIGN_VALUES.includes(entry.align)) {
+    errors.push(`${path}${sep}align must be one of: ${DOCS_ALIGN_VALUES.join(', ')}`)
+    ok = false
+  }
   if (entry.font_size !== undefined && (!Number.isInteger(entry.font_size) || entry.font_size < 1 || entry.font_size > 400)) {
     errors.push(`${path}${sep}font_size must be an integer from 1 to 400`)
     ok = false
   }
-  for (const attribute of ['bold', 'italic', 'underline']) {
+  for (const attribute of ['bold', 'italic', 'underline', 'strikethrough', 'superscript', 'subscript']) {
     if (entry[attribute] !== undefined && typeof entry[attribute] !== 'boolean') {
       errors.push(`${path}${sep}${attribute} must be a boolean`)
       ok = false
     }
+  }
+  if (entry.superscript === true && entry.subscript === true) {
+    errors.push(`${path} cannot set both superscript and subscript to true`)
+    ok = false
   }
   if (entry.font !== undefined && (typeof entry.font !== 'string' || entry.font.trim().length === 0 || entry.font.length > maxFontChars)) {
     errors.push(`${path}${sep}font must be a non-empty string of at most ${maxFontChars} characters`)
@@ -334,10 +399,14 @@ function collectDocsFormatAttributes(entry, path, requested, errors, options = {
     errors.push(`${path}${sep}highlight must be "none" or a six-digit hex color`)
     ok = false
   }
+  if (entry.link !== undefined && !isValidDocsLinkUrl(entry.link)) {
+    errors.push(`${path}${sep}link must be a valid http(s)://, mailto:, or #heading=/#bookmark= URL`)
+    ok = false
+  }
   if (!ok) return undefined
   const normalized = {}
   for (const attribute of requested) {
-    normalized[attribute] = attribute === 'font' ? entry.font.trim()
+    normalized[attribute] = attribute === 'font' || attribute === 'link' ? entry[attribute].trim()
       : attribute === 'color' || attribute === 'highlight' ? entry[attribute].toLowerCase()
         : entry[attribute]
   }
@@ -361,7 +430,7 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
   }
   const example = DOCS_TABLE_EXAMPLES[args.action]
   const errors = []
-  const allowedTop = new Set(['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'])
+  const allowedTop = new Set(['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count', 'after_text', 'before_text', 'occurrence'])
   const unknownTop = new Set()
   for (const key of Object.keys(args)) {
     if (!allowedTop.has(key)) {
@@ -445,14 +514,15 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
   } else if (args.action === 'create') {
     const skip = new Set()
     if (args.rows === undefined && args.row !== undefined) {
-      errors.push('browser_docs_table create uses "rows" (row count), not "row". Allowed: action, rows, columns, values, merges, styles')
+      errors.push('browser_docs_table create uses "rows" (row count), not "row". Allowed: action, rows, columns, values, merges, styles, after_text, before_text, occurrence')
       skip.add('row')
     }
     if (args.columns === undefined && args.column !== undefined) {
-      errors.push('browser_docs_table create uses "columns" (column count), not "column". Allowed: action, rows, columns, values, merges, styles')
+      errors.push('browser_docs_table create uses "columns" (column count), not "column". Allowed: action, rows, columns, values, merges, styles, after_text, before_text, occurrence')
       skip.add('column')
     }
-    only(['rows', 'columns', 'values', 'merges', 'styles'], skip)
+    only(['rows', 'columns', 'values', 'merges', 'styles', 'after_text', 'before_text', 'occurrence'], skip)
+    Object.assign(forward, collectDocsAnchorArgs(args, 'browser_docs_table create', errors))
     const rows = positive(args.rows, 'browser_docs_table rows', 100)
     const columns = positive(args.columns, 'browser_docs_table columns', 20)
     if (rows !== undefined) forward.rows = rows
@@ -608,9 +678,9 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
           }
           continue
         }
-        const editAllowed = new Set(['row', 'column', ...DOCS_FORMAT_MANY_ATTRIBUTES, 'cell_background'])
+        const editAllowed = new Set(['row', 'column', ...DOCS_TABLE_FORMAT_ATTRIBUTES, 'cell_background'])
         collectUnknown(path, edit, editAllowed)
-        const requested = DOCS_FORMAT_MANY_ATTRIBUTES.filter(attribute => edit[attribute] !== undefined)
+        const requested = DOCS_TABLE_FORMAT_ATTRIBUTES.filter(attribute => edit[attribute] !== undefined)
         const background = edit.cell_background !== undefined
         if (requested.length === 0 && !background) errors.push(`${path} requires at least one formatting attribute`)
         const row = edit.row === undefined ? undefined : positive(edit.row, `${path}.row`, 100)
@@ -722,30 +792,32 @@ function validateDocsWriteBlocks(blocks) {
       errors.push(`browser_docs_write blocks[${index}] must be an object`)
       continue
     }
-    const allowed = new Set(['text', 'runs', 'items', 'list', 'blank', 'page_break', ...formatFields])
+    const allowed = new Set(['text', 'runs', 'items', 'list', 'blank', 'page_break', 'horizontal_line', ...formatFields])
     collectUnknown(`browser_docs_write blocks[${index}]`, block, allowed)
     if (block.blank !== undefined && block.blank !== true) errors.push(`browser_docs_write blocks[${index}].blank must be true when present`)
     if (block.page_break !== undefined && block.page_break !== true) errors.push(`browser_docs_write blocks[${index}].page_break must be true when present`)
+    if (block.horizontal_line !== undefined && block.horizontal_line !== true) errors.push(`browser_docs_write blocks[${index}].horizontal_line must be true when present`)
     const presentKinds = [
       block.text !== undefined ? 'text' : undefined,
       block.runs !== undefined ? 'runs' : undefined,
       block.items !== undefined ? 'items' : undefined,
       block.blank === true ? 'blank:true' : undefined,
       block.page_break === true ? 'page_break:true' : undefined,
+      block.horizontal_line === true ? 'horizontal_line:true' : undefined,
     ].filter(Boolean)
     if (presentKinds.length > 1) {
       const listed = presentKinds.length === 2
         ? `both "${presentKinds[0]}" and "${presentKinds[1]}"`
         : presentKinds.map(kind => `"${kind}"`).join(', ')
-      errors.push(`browser_docs_write blocks[${index}] has ${listed}; it must contain exactly one of text, runs, items, blank:true, or page_break:true — remove the extra key(s)`)
+      errors.push(`browser_docs_write blocks[${index}] has ${listed}; it must contain exactly one of text, runs, items, blank:true, page_break:true, or horizontal_line:true — remove the extra key(s)`)
       continue
     }
     if (presentKinds.length === 0) {
-      errors.push(`browser_docs_write blocks[${index}] must contain exactly one of text, runs, items, blank:true, or page_break:true. Put paragraph_style and other defaults in the SAME block as runs: {"paragraph_style":"Subtitle","runs":[{"text":"date"}]}; a formatting-only block is invalid. Other examples: {"text":"Section One","paragraph_style":"Heading 1"} or {"blank":true}`)
+      errors.push(`browser_docs_write blocks[${index}] must contain exactly one of text, runs, items, blank:true, page_break:true, or horizontal_line:true. Put paragraph_style and other defaults in the SAME block as runs: {"paragraph_style":"Subtitle","runs":[{"text":"date"}]}; a formatting-only block is invalid. Other examples: {"text":"Section One","paragraph_style":"Heading 1"} or {"blank":true}`)
       continue
     }
-    if (block.blank === true || block.page_break === true) {
-      const kind = block.blank === true ? 'blank' : 'page_break'
+    if (block.blank === true || block.page_break === true || block.horizontal_line === true) {
+      const kind = block.blank === true ? 'blank' : block.page_break === true ? 'page_break' : 'horizontal_line'
       if (Object.keys(block).some(key => key !== kind)) errors.push(`browser_docs_write blocks[${index}] ${kind} cannot have text, list, or formatting attributes`)
       continue
     }
@@ -897,9 +969,11 @@ function buildDocsTableCreateHtml(request) {
 
 export {
   CLICK_AT_VIEW_MODES,
+  DOCS_ALIGN_VALUES,
   DOCS_FONT_MAX_CHARS,
   DOCS_FORMAT_MANY_ATTRIBUTES,
   DOCS_PARAGRAPH_STYLES,
+  DOCS_TABLE_FORMAT_ATTRIBUTES,
   VIEW_MODES,
   assertBatchArgumentNames,
   buildDocsTableCreateHtml,
@@ -908,6 +982,7 @@ export {
   checkedView,
   isPositiveSafeInteger,
   isRecord,
+  normalizeDocsAnchorArgs,
   normalizeDocsFormatAttributes,
   normalizeDocsTableArgs,
   normalizeKeyChord,

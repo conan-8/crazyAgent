@@ -2,12 +2,13 @@
  * Reasoning-effort policy for browser turns.
  *
  * DSH fixes one effort per call. Auto requests `minimal` from the first model
- * step for trivial, navigation, action, and reactive game turns (escalating
- * to `low` after 3 consecutive no-progress tool results), `low` for inspection
- * (including long non-reporting, non-synthesis imperatives), and `medium` for
- * synthesis. Explicit off/minimal/low/medium/high/xhigh/max policies remain
- * policies remain authoritative. The resolved effort is held for every step of
- * the turn unless escalation fires (no spurious request-header churn).
+ * step for trivial, navigation, action, and reactive game turns, `low` for
+ * inspection (including long non-reporting, non-synthesis imperatives), and
+ * `medium` for synthesis. Explicit policies remain authoritative. The resolved
+ * effort is held for every step of the turn (no request-header churn) and tool
+ * results never change it: `minimal` and `low` draw the same reasoning budget
+ * on the default model, so escalating between them had no effect to escalate
+ * into (S2, `docs/SPEED-AND-EFFORT-PLAN.md`).
  *
  * Prompt classification remains local, deterministic, and free.
  */
@@ -21,9 +22,28 @@ export function stripViewHeader(text) {
   return String(text ?? '').replace(VIEW_BLOCK, ' ').replace(/\s+/gu, ' ').trim()
 }
 
+// Strip double-quoted literal payloads when scanning for meta-intent keywords
+// (e.g. `"What makes a good summary?"` or column name `"description"` inside
+// quoted cell/document specs) without altering word/length measurements.
+const QUOTED_LITERAL = /"[^"\n]{1,300}"/gu
+// US Letter / Letter paper-size specs are page setup, never creative letters.
+const PAPER_SIZE_LETTER = /\b(?:us\s+letter|letter(?:\s*(?:size|paper|format|page|portrait|landscape|\(8\.5)))\b/giu
+// Noun uses of `type` in structured specs ("columns: name, type, description",
+// "file type", "font type", "data type") are not authoring verbs.
+const NOUN_TYPE_SPEC = /\b(?:(?:column|data|file|font|field|input|event|content|mime|cell|chart|list|border|line|document|tab|page|item|task|record|entry|error|status|role|kind)\s+type|type(?=\s*[,/|:;)\]]|\s+(?:and|or)\s+(?:description|value|status|name|size|color|format|id|count|date|notes?)\b))\b/giu
+
+/** @param {string} text */
+function stripQuotedLiterals(text) {
+  return text.replace(QUOTED_LITERAL, ' ').replace(/\s+/gu, ' ').trim()
+}
+
 // Pure greetings/acknowledgments and wait/timer nudges need only minimal effort.
 const TRIVIAL_GREETING = /^(?:hi|hey|hello|yo|sup|thanks|thank you|thx|ty|ok|okay|k|kk|cool|nice|great|awesome|good job|well done|got it|done|its done|it's done|all done|ready|never ?mind|nvm|yes|yeah|yep|yup|no|nope|nah|sure|sounds good|perfect|alright|aight)(?:\s+(?:there|bot|agent|bro|man|dude))?[!.]*$/iu
 const TRIVIAL_WAIT = /^(?:(?:please|ok|okay|now|just)\s+)*(?:wait(?:\s+\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?))?|\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?)?\s*more|how (?:about|bout)\s+\d+(?:\s+\w+){0,2})[!.]*$/iu
+// Immediate bare halt commands ("stop, what are you doing", "stop right now")
+// must halt fast rather than spending synthesis reasoning before replying.
+// Does NOT match "stop <verb>ing ..." redirects like "stop typing manually, use the tool".
+const LEADING_HALT = /^(?:(?:please|hey|yo|ok|okay|wait)\s+)*stop(?:\s+(?:now|right now|immediately|it|that|this|everything|all|please))?(?:[,!.;—–-]+|$)/iu
 
 // Prompt shapes that need reading or synthesis no matter which action verb
 // appears: comparing, summarizing, deciding, enumerating everything.
@@ -103,16 +123,21 @@ export function classifyPrompt(text) {
     clean = rem
   }
   if (TRIVIAL_GREETING.test(clean) || TRIVIAL_WAIT.test(clean)) return 'trivial'
+  if (LEADING_HALT.test(clean)) return 'act'
   const words = clean.split(/\s+/u).filter(Boolean).length
-  const questions = (clean.match(/\?/gu) ?? []).length
-  const reports = REPORT.test(clean)
-  const observes = OBSERVE.test(clean)
+  const unquoted = stripQuotedLiterals(clean)
+  const scan = unquoted.length > 0 ? unquoted : clean
+  const authorScan = scan.replace(NOUN_TYPE_SPEC, ' ')
+  const longFormScan = scan.replace(PAPER_SIZE_LETTER, ' ')
+  const questions = (scan.match(/\?/gu) ?? []).length
+  const reports = REPORT.test(scan)
+  const observes = OBSERVE.test(scan)
   // 1. Explicit synthesis, multiple questions, process pushbacks, or long-form
   //    authoring always need medium effort.
-  if (questions >= 2 || SYNTHESIZE.test(clean) || PROCESS_PUSHBACK.test(clean)) return 'synthesize'
+  if (questions >= 2 || SYNTHESIZE.test(scan) || PROCESS_PUSHBACK.test(scan)) return 'synthesize'
   // 2. Authoring is manipulation for a short page edit, synthesis for
   //    long-form content ("write a paragraph about ...", "draft an email to").
-  if (AUTHOR.test(clean) && (questions > 0 || words > 30 || AUTHOR_LONG_FORM.test(clean))) return 'synthesize'
+  if (AUTHOR.test(authorScan) && (questions > 0 || words > 30 || AUTHOR_LONG_FORM.test(longFormScan))) return 'synthesize'
   // 3. Long prompts: a long non-reporting imperative specification (e.g. a
   //    multi-step Docs formatting or table checklist) starts at inspect/low
   //    rather than defaulting to synthesize/medium, while long non-imperative,
@@ -139,17 +164,23 @@ export function classifyPrompt(text) {
   //    content ("open the dashboard and check the numbers").
   if (!reports && !OBSERVE_LEAD.test(clean) && !(questions > 0 && /^(?:(?:please|ok|okay|now|hey|just|quickly|can you|could you|would you|will you)\s+)*do\b/iu.test(clean))
     && ACT.test(clean) && !(observes && NAVIGATE_VERB.test(clean))) return 'act'
-  // 6. Short retry and continuation nudges are browser work, not prose.
-  if (!reports && questions === 0 && words <= RETRY_MAX_WORDS && RETRY.test(clean)) return 'act'
-  if (!reports && questions === 0 && words <= FOLLOW_UP_MAX_WORDS && FOLLOW_UP.test(clean)) return 'act'
+  // 6. Short retry and continuation nudges are browser work, not prose, unless
+  //    they open with an explicit observation verb ("check again, ...").
+  if (!reports && !OBSERVE_LEAD.test(clean) && questions === 0 && words <= RETRY_MAX_WORDS && RETRY.test(clean)) return 'act'
+  if (!reports && !OBSERVE_LEAD.test(clean) && questions === 0 && words <= FOLLOW_UP_MAX_WORDS && FOLLOW_UP.test(clean)) return 'act'
   // 7. Navigation, only when nothing asks the agent to read page content.
   if (!reports && !observes && NAVIGATE_VERB.test(clean) && words <= 25 && questions === 0) return 'navigate'
   return 'inspect'
 }
 
+const EXPLICIT_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
 /**
  * Effort for one turn under the `auto` policy. Direct/trivial browser work
  * starts `minimal`, inspection starts `low`, and synthesis keeps `medium`.
+ * Auto never resolves to `off`: disabling reasoning raised duplicate submits
+ * and wrong final states in the S2 off-vs-low eval, so `off` stays an explicit
+ * operator policy only.
  * @param {TurnClass} classification
  * @returns {'minimal'|'low'|'medium'}
  */
@@ -158,8 +189,6 @@ export function autoEffort(classification) {
   if (classification === 'inspect') return 'low'
   return 'minimal'
 }
-
-const EXPLICIT_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 /**
  * Resolve the effort to request for one turn.
@@ -171,30 +200,6 @@ export function effortFor(policy, classification) {
   if (policy === 'auto') return autoEffort(classification)
   if (EXPLICIT_EFFORTS.has(policy)) return policy
   return autoEffort(classification)
-}
-
-/**
- * Turn an `off` or `minimal` effort into `low` for failure-based escalation.
- * After consecutive tool results without visible progress, a little reasoning
- * is cheaper than more blind retries. Other efforts are returned unchanged.
- * @param {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'} effort
- * @returns {'off'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max'}
- */
-export function escalateEffort(effort) {
-  return effort === 'off' || effort === 'minimal' ? 'low' : effort
-}
-
-/**
- * Whether a run of consecutive no-progress tool results is long enough to
- * justify switching reasoning back on for the rest of the turn.
- * @param {number} noProgress consecutive no-progress tool results this turn
- * @param {number} [threshold] consecutive failures required; default 3
- * @returns {boolean}
- */
-export function shouldEscalate(noProgress, threshold = 3) {
-  const limit = Number.isFinite(Number(threshold)) ? Math.max(1, Math.floor(Number(threshold))) : 3
-  const count = Number(noProgress)
-  return Number.isFinite(count) && count >= limit
 }
 
 const EFFORT_RANK = new Map([
@@ -242,7 +247,7 @@ export function applyInterruptedEffortFloor(effort, classification, interruptedE
   const raw = String(promptText ?? '')
   if (HAS_USER_CONFIRM_TAG.test(raw)) return effort
   const clean = stripViewHeader(raw)
-  if (clean.length === 0 || ANTI_THINK.test(clean)) return effort
+  if (clean.length === 0 || ANTI_THINK.test(clean) || LEADING_HALT.test(clean)) return effort
   if (classification === 'inspect' && prevRank >= 3 && nextRank < 3) return 'medium'
   if (nextRank < 2) return 'low'
   return effort

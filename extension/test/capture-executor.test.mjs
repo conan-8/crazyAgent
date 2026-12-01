@@ -798,3 +798,52 @@ test('M4: snapshot uses fast HTMLCanvasElement.toDataURL when DOM canvas is avai
   assert.equal(Buffer.from(cleanImageFor(shot.image).data, 'base64').toString('utf8'), 'fast-clean')
   assert.equal(fake.state.visibleCaptureCalls, 1)
 })
+
+test('S4a multi-region capture takes ONE unclipped CDP screenshot and crops all regions locally with clean baselines', async t => {
+  const fake = fakeCaptureBrowser(t, { dpr: 2 })
+  const initial = await execute('snapshot', {}, {})
+  const result = await execute('snapshot', {
+    scope: 'region',
+    regions: [
+      { x: 20, y: 30, width: 100, height: 60 },
+      { x: 300, y: 100, width: 150, height: 80 },
+      { x: 500, y: 400, width: 200, height: 120 },
+    ],
+    view_id: initial.viewId,
+  }, {})
+  const captures = fake.commands.filter(command => command.method === 'Page.captureScreenshot')
+  assert.equal(captures.length, 1, 'exactly one CDP screenshot for all 3 regions')
+  assert.deepEqual(captures[0].params, { format: 'png', fromSurface: true, captureBeyondViewport: false })
+  assert.equal(fake.state.geometryProbes, 2, 'one pre-capture and one post-capture geometry check')
+  assert.equal(result.capture.scope, 'region')
+  assert.equal(result.capture.regionCount, 3)
+  assert.equal(result.regions.length, 3)
+  assert.deepEqual(result.regions.map(r => r.index), [1, 2, 3])
+  assert.deepEqual(result.regions.map(r => r.region), [
+    { x: 20, y: 30, width: 100, height: 60 },
+    { x: 300, y: 100, width: 150, height: 80 },
+    { x: 500, y: 400, width: 200, height: 120 },
+  ])
+  for (const item of result.regions) {
+    assert.ok(item.image.data && item.image.mimeType)
+    assert.equal(item.coordGrid.kind, 'region')
+    assert.ok(cleanImageFor(item.image), `region ${item.index} preserves clean pixel-diff baseline`)
+  }
+  assert.equal(result.viewId, undefined)
+  assert.equal(result.basis.viewId, initial.viewId)
+
+  // Off-screen second region fails closed BEFORE any CDP capture
+  const capturesBefore = fake.state.pageCaptures
+  await assert.rejects(
+    () => execute('snapshot', {
+      scope: 'region',
+      regions: [
+        { x: 10, y: 10, width: 50, height: 50 },
+        { x: 780, y: 10, width: 50, height: 50 },
+      ],
+      space: 'css',
+    }, {}),
+    error => error.code === 'OFF_SCREEN_REGION' && /regions\[1\]/.test(error.message),
+  )
+  assert.equal(fake.state.pageCaptures, capturesBefore, 'invalid region fails before CDP capture')
+})

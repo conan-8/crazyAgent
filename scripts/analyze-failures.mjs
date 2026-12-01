@@ -201,6 +201,23 @@ function monthKey(time) {
   return new Date(time).toISOString().slice(0, 7)
 }
 
+function recordClickTimings(latency, clickMs, timings) {
+  const total = Number(clickMs)
+  if (Number.isFinite(total) && total >= 0) latency.clickMs.push(total)
+  const fields = [
+    ['lookupMs', 'clickLookupMs'],
+    ['runTabMs', 'clickRunTabMs'],
+    ['sleepMs', 'clickSleepMs'],
+    ['waitMs', 'clickWaitMs'],
+    ['lateModalWaitMs', 'clickLateModalWaitMs'],
+    ['snapshotMs', 'clickSnapshotMs'],
+  ]
+  for (const [source, dest] of fields) {
+    const value = Number(timings?.[source])
+    if (Number.isFinite(value) && value >= 0) latency[dest].push(value)
+  }
+}
+
 function createBucket() {
   return {
     runs: 0,
@@ -277,8 +294,17 @@ function createBucket() {
       turnNonToolMs: [],
       firstEventMs: [],
       stepTtftMs: [],
+      stepGenMs: [],
+      stepDecodeTokPerSec: [],
       stepReasoningChars: [],
       sleepMs: [],
+      clickMs: [],
+      clickLookupMs: [],
+      clickRunTabMs: [],
+      clickSleepMs: [],
+      clickWaitMs: [],
+      clickLateModalWaitMs: [],
+      clickSnapshotMs: [],
     },
     malformedLines: 0,
     missingEventFiles: 0,
@@ -294,12 +320,15 @@ function createRunAggregate() {
     deadEndedTurns: 0,
     toolMsByTurn: new Map(),
     seenCaptureCommands: new Set(),
+    seenClickTimings: new Set(),
     validationErrorCallIds: new Set(),
     bridgeCallIds: new Set(),
     waitSleepArgs: new Map(),
     failedBrowserCalls: [],
     stepReasoningMessagesByTurn: new Map(),
     stepReasoningTimingsByTurn: new Map(),
+    stepGenMsByTurnStep: new Map(),
+    stepOutputTokensByTurnStep: new Map(),
   }
 }
 
@@ -387,7 +416,16 @@ async function scanRun(runDir, runName) {
         }
         case 'model.step.timings': {
           const ttftMs = Number(data.ttftMs)
+          const totalMs = Number(data.totalMs)
           if (Number.isFinite(ttftMs) && ttftMs >= 0) agg.latency.stepTtftMs.push(ttftMs)
+          if (Number.isFinite(ttftMs) && ttftMs >= 0 && Number.isFinite(totalMs) && totalMs >= ttftMs) {
+            const genMs = totalMs - ttftMs
+            agg.latency.stepGenMs.push(genMs)
+            const turnId = typeof event.turnId === 'string' ? event.turnId : ''
+            if (turnId && Number.isSafeInteger(data.turn) && Number.isSafeInteger(data.step)) {
+              agg.stepGenMsByTurnStep.set(`${turnId}:${data.turn}:${data.step}`, genMs)
+            }
+          }
           const rChars = Number(data.reasoningChars)
           if (Number.isFinite(rChars) && rChars >= 0) {
             const key = typeof event.turnId === 'string' ? event.turnId : ''
@@ -398,7 +436,8 @@ async function scanRun(runDir, runName) {
         }
         case 'notification': {
           if (data.params?.event?.type === 'assistant/message') {
-            const content = data.params.event.data?.message?.content
+            const msgData = data.params.event.data ?? {}
+            const content = msgData.message?.content
             if (Array.isArray(content)) {
               let chars = 0
               for (const block of content) {
@@ -409,6 +448,22 @@ async function scanRun(runDir, runName) {
               const key = typeof event.turnId === 'string' ? event.turnId : ''
               const list = getEntry(agg.stepReasoningMessagesByTurn, key, () => [])
               list.push(chars)
+            }
+            const outTok = Number(msgData.usage?.outputTokens)
+            const turnId = typeof event.turnId === 'string' ? event.turnId : ''
+            if (turnId && Number.isSafeInteger(msgData.turn) && Number.isSafeInteger(msgData.step) && Number.isFinite(outTok) && outTok >= 0) {
+              agg.stepOutputTokensByTurnStep.set(`${turnId}:${msgData.turn}:${msgData.step}`, outTok)
+            }
+          }
+          break
+        }
+        case 'bridge.command.result': {
+          const callId = typeof (data.callId ?? event.callId) === 'string' ? (data.callId ?? event.callId) : ''
+          const res = data.result
+          if (res && typeof res === 'object' && res.clickTimings && typeof res.clickTimings === 'object') {
+            if (!callId || !agg.seenClickTimings.has(callId)) {
+              if (callId) agg.seenClickTimings.add(callId)
+              recordClickTimings(agg.latency, res.clickMs, res.clickTimings)
             }
           }
           break
@@ -422,6 +477,15 @@ async function scanRun(runDir, runName) {
             if (Number.isFinite(captureMs) && captureMs >= 0) agg.latency.captureMs.push(captureMs)
             const encodeMs = Number(data.result.encodeMs)
             if (Number.isFinite(encodeMs) && encodeMs >= 0) agg.latency.encodeMs.push(encodeMs)
+            if (data.result.clickTimings && typeof data.result.clickTimings === 'object') {
+              const dedupeKey = typeof (data.callId ?? event.callId) === 'string' && (data.callId ?? event.callId)
+                ? (data.callId ?? event.callId)
+                : commandId
+              if (!dedupeKey || !agg.seenClickTimings.has(dedupeKey)) {
+                if (dedupeKey) agg.seenClickTimings.add(dedupeKey)
+                recordClickTimings(agg.latency, data.result.clickMs, data.result.clickTimings)
+              }
+            }
           }
           break
         }
@@ -631,6 +695,12 @@ async function scanRun(runDir, runName) {
   for (const [turnKey, list] of agg.stepReasoningTimingsByTurn) {
     if (!agg.stepReasoningMessagesByTurn.has(turnKey)) agg.latency.stepReasoningChars.push(...list)
   }
+  for (const [stepKey, genMs] of agg.stepGenMsByTurnStep) {
+    const outTok = agg.stepOutputTokensByTurnStep.get(stepKey)
+    if (Number.isFinite(outTok) && outTok >= 150 && genMs >= 50) {
+      agg.latency.stepDecodeTokPerSec.push(Number((outTok / (genMs / 1000)).toFixed(1)))
+    }
+  }
   for (const item of agg.failedBrowserCalls) {
     if (agg.validationErrorCallIds.has(item.callId)) {
       agg.validationFailures++
@@ -724,7 +794,11 @@ function mergeRun(bucket, run) {
   }
   for (const kind of ['markup', 'empty', 'unknown']) bucket.dead.kinds[kind] += run.dead.kinds[kind]
   for (const [reason, entry] of run.dead.retryReasons) addCount(bucket.dead.retryReasons, reason, 'count', int(entry.count))
-  for (const field of ['captureMs', 'encodeMs', 'toolDurationMs', 'turnToolMs', 'turnNonToolMs', 'firstEventMs', 'stepTtftMs', 'stepReasoningChars', 'sleepMs']) {
+  for (const field of [
+    'captureMs', 'encodeMs', 'toolDurationMs', 'turnToolMs', 'turnNonToolMs',
+    'firstEventMs', 'stepTtftMs', 'stepGenMs', 'stepDecodeTokPerSec', 'stepReasoningChars', 'sleepMs',
+    'clickMs', 'clickLookupMs', 'clickRunTabMs', 'clickSleepMs', 'clickWaitMs', 'clickLateModalWaitMs', 'clickSnapshotMs',
+  ]) {
     bucket.latency[field].push(...run.latency[field])
   }
 }
@@ -889,8 +963,19 @@ function createReport(months, overall, scope) {
       turnNonToolMs: summarizeValues(overall.latency.turnNonToolMs),
       firstEventMs: summarizeValues(overall.latency.firstEventMs),
       stepTtftMs: summarizeValues(overall.latency.stepTtftMs),
+      stepGenMs: summarizeValues(overall.latency.stepGenMs),
+      stepDecodeTokPerSec: summarizeValues(overall.latency.stepDecodeTokPerSec),
       stepReasoningChars: summarizeValues(overall.latency.stepReasoningChars),
       sleepMs: summarizeValues(overall.latency.sleepMs),
+      clickStages: {
+        clickMs: summarizeValues(overall.latency.clickMs),
+        lookupMs: summarizeValues(overall.latency.clickLookupMs),
+        runTabMs: summarizeValues(overall.latency.clickRunTabMs),
+        sleepMs: summarizeValues(overall.latency.clickSleepMs),
+        waitMs: summarizeValues(overall.latency.clickWaitMs),
+        lateModalWaitMs: summarizeValues(overall.latency.clickLateModalWaitMs),
+        snapshotMs: summarizeValues(overall.latency.clickSnapshotMs),
+      },
     },
     tokens: {
       turnsWithUsage: overall.tokens.turns,
@@ -1219,6 +1304,10 @@ export function formatReport(report) {
   lines.push('== Latency breakdown ==')
   lines.push(`  first DSH event:  ${fmtDurationStat(latency.firstEventMs)}`)
   lines.push(`  step TTFT:        ${fmtDurationStat(latency.stepTtftMs)}`)
+  lines.push(`  step gen:         ${fmtDurationStat(latency.stepGenMs)}`)
+  if (latency.stepDecodeTokPerSec?.count > 0) {
+    lines.push(`  step decode:      ${fmtDurationStat(latency.stepDecodeTokPerSec, (v) => `${Number(v).toFixed(1)}`)} tok/s (out>=150)`)
+  }
   lines.push(`  step reasoning:   ${fmtDurationStat(latency.stepReasoningChars, fmtInt)} chars`)
   lines.push(`  wait_for sleep:   ${fmtDurationStat(latency.sleepMs)} (total ${fmtMs(latency.sleepMs?.sum ?? 0)})`)
   lines.push(`  validation fails: ${fmtInt(totals.validationFailures)}`)
@@ -1227,6 +1316,15 @@ export function formatReport(report) {
   lines.push(`  per tool call:    ${fmtDurationStat(latency.toolDurationMs)}`)
   lines.push(`  captureMs:        ${fmtDurationStat(latency.captureMs)}`)
   lines.push(`  encodeMs:         ${fmtDurationStat(latency.encodeMs)}`)
+  const cs = latency.clickStages
+  if (cs && cs.clickMs?.count > 0) {
+    lines.push(`  click total:      ${fmtDurationStat(cs.clickMs)}`)
+    lines.push(`    lookup/runTab:  ${fmtDurationStat(cs.lookupMs)} | ${fmtDurationStat(cs.runTabMs)}`)
+    lines.push(`    wait/snapshot:  ${fmtDurationStat(cs.waitMs)} | ${fmtDurationStat(cs.snapshotMs)}`)
+    if (cs.lateModalWaitMs?.count > 0) {
+      lines.push(`    lateModalWait:  ${fmtDurationStat(cs.lateModalWaitMs)}`)
+    }
+  }
 
   // --- Tokens --------------------------------------------------------------
   lines.push('')

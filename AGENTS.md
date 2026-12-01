@@ -13,7 +13,7 @@
 
 Define the smallest user-visible behavior that can be checked independently, take a real-run baseline, change one main thing, then rerun the same scenario from the same initial state. Compare success, partial completion, and collateral edits; wall time, model steps, and tool calls; failed calls, retries, and wrong-target actions (even if repaired); and tokens when relevant.
 
-Keep the model and reasoning effort fixed for comparisons. Acceptance uses **medium effort**; do not compare with older off/low runs. New configurations default to **Auto** (`minimal` for `trivial`/`navigate`/`act`/`rapid`, `low` for `inspect`, `medium` for `synthesize`, with no-progress escalation and interrupted/incomplete follow-up floors; saved choices apply unless an explicit CLI/env override is supplied). A recovered mistake is still reliability evidence.
+Keep the model and reasoning effort fixed for comparisons. Acceptance uses **medium effort**; do not compare with older off/low runs. New configurations default to **Auto** (`minimal` for `trivial`/`navigate`/`act`/`rapid`, `low` for `inspect`, `medium` for `synthesize`, with interrupted/incomplete follow-up floors; saved choices apply unless an explicit CLI/env override is supplied). A recovered mistake is still reliability evidence.
 
 ## Independent checks decide
 

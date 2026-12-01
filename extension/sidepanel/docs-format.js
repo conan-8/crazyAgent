@@ -1,4 +1,4 @@
-import { normalizeDocsColor } from './docs-structure.js'
+import { normalizeDocsColor, normalizeDocsHref } from './docs-structure.js'
 
 const PARAGRAPH_STYLES = new Map([
   ['Normal text', 'P'],
@@ -12,12 +12,34 @@ const PARAGRAPH_STYLES = new Map([
   ['Heading 6', 'H6'],
 ])
 const ORDINARY_STYLES = new Set(PARAGRAPH_STYLES.values())
-const EDIT_ATTRIBUTES = ['paragraph_style', 'font_size', 'bold', 'italic', 'underline', 'font', 'color', 'highlight']
-const INLINE_ATTRIBUTES = EDIT_ATTRIBUTES.filter(attribute => attribute !== 'paragraph_style')
-const RUN_MARKS = ['strike', 'font', 'font_size', 'color', 'highlight', 'bold', 'italic', 'underline', 'href']
+const ALIGN_VALUES = new Set(['left', 'center', 'right', 'justify'])
+const PARAGRAPH_ATTRIBUTES = new Set(['paragraph_style', 'align'])
+const EDIT_ATTRIBUTES = ['paragraph_style', 'align', 'font_size', 'bold', 'italic', 'underline', 'strikethrough', 'superscript', 'subscript', 'font', 'color', 'highlight', 'link']
+const INLINE_ATTRIBUTES = EDIT_ATTRIBUTES.filter(attribute => !PARAGRAPH_ATTRIBUTES.has(attribute))
+const RUN_MARKS = ['strike', 'font', 'font_size', 'color', 'highlight', 'bold', 'italic', 'underline', 'href', 'superscript', 'subscript']
+const EDIT_RUN_MARK = { strikethrough: 'strike', link: 'href' }
+const runMarkFor = attribute => EDIT_RUN_MARK[attribute] ?? attribute
 const PARAGRAPH_STYLE_MARKS = ['font', 'font_size', 'bold']
-const INLINE_BITS = new Map(INLINE_ATTRIBUTES.map(attribute => [attribute, 1 << RUN_MARKS.indexOf(attribute)]))
+const INLINE_BITS = new Map(INLINE_ATTRIBUTES.map(attribute => [attribute, 1 << RUN_MARKS.indexOf(runMarkFor(attribute))]))
+const LINK_SIDE_EFFECT_BITS = (1 << RUN_MARKS.indexOf('color')) | (1 << RUN_MARKS.indexOf('underline'))
 const NEWLINE = /[\r\n\u2028\u2029]/u
+
+export function isValidDocsLink(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > 2048 || /[\s\u0000-\u001f\u007f]/u.test(trimmed)) return false
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.length > 0
+    } catch {
+      return false
+    }
+  }
+  if (/^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/iu.test(trimmed)) return true
+  if (/^#(?:heading|bookmark)=[A-Za-z0-9._-]+$/u.test(trimmed)) return true
+  return false
+}
 
 function formatError(code, message, details = {}) {
   const error = new Error(message)
@@ -47,13 +69,19 @@ function validateEdit(edit, index) {
   if (edit.paragraph_style !== undefined && !PARAGRAPH_STYLES.has(edit.paragraph_style)) {
     throw editError('DOCS_FORMAT_INVALID_PARAGRAPH_STYLE', index, `paragraph_style must be one of: ${[...PARAGRAPH_STYLES.keys()].join(', ')}`)
   }
+  if (edit.align !== undefined && !ALIGN_VALUES.has(edit.align)) {
+    throw editError('DOCS_FORMAT_INVALID_ATTRIBUTE', index, `align must be one of: ${[...ALIGN_VALUES].join(', ')}`, { attribute: 'align' })
+  }
   if (edit.font_size !== undefined && (!Number.isInteger(edit.font_size) || edit.font_size < 1 || edit.font_size > 400)) {
     throw editError('DOCS_FORMAT_INVALID_FONT_SIZE', index, 'font_size must be an integer from 1 to 400')
   }
-  for (const attribute of ['bold', 'italic', 'underline']) {
+  for (const attribute of ['bold', 'italic', 'underline', 'strikethrough', 'superscript', 'subscript']) {
     if (edit[attribute] !== undefined && typeof edit[attribute] !== 'boolean') {
       throw editError('DOCS_FORMAT_INVALID_ATTRIBUTE', index, `${attribute} must be a boolean`, { attribute })
     }
+  }
+  if (edit.superscript === true && edit.subscript === true) {
+    throw editError('DOCS_FORMAT_CONFLICTING_ATTRIBUTES', index, 'superscript and subscript cannot both be true on the same edit', { attribute: 'superscript' })
   }
   if (edit.font !== undefined && (typeof edit.font !== 'string' || edit.font.trim().length === 0 || edit.font.length > 100)) {
     throw editError('DOCS_FORMAT_INVALID_ATTRIBUTE', index, 'font must be a non-empty string of at most 100 characters', { attribute: 'font' })
@@ -65,11 +93,15 @@ function validateEdit(edit, index) {
     || edit.highlight !== 'none' && !/^#[0-9a-f]{6}$/iu.test(edit.highlight))) {
     throw editError('DOCS_FORMAT_INVALID_ATTRIBUTE', index, 'highlight must be "none" or a six-digit hex color', { attribute: 'highlight' })
   }
+  if (edit.link !== undefined && !isValidDocsLink(edit.link)) {
+    throw editError('DOCS_FORMAT_INVALID_ATTRIBUTE', index, 'link must be a valid http(s)://, mailto:, or #heading=/#bookmark= URL', { attribute: 'link' })
+  }
   return {
     ...edit,
     ...edit.font === undefined ? {} : { font: edit.font.trim() },
     ...edit.color === undefined ? {} : { color: edit.color.toLowerCase() },
     ...edit.highlight === undefined || edit.highlight === 'none' ? {} : { highlight: edit.highlight.toLowerCase() },
+    ...edit.link === undefined ? {} : { link: edit.link.trim() },
   }
 }
 
@@ -169,13 +201,22 @@ export function planDocsFormatEdits(blocks, edits, options = {}) {
     }
   }
   const styleEdits = new Map()
+  const alignEdits = new Map()
   for (const plan of plans) {
-    if (normalizedEdits[plan.index].paragraph_style === undefined) continue
-    if (styleEdits.has(plan.paragraphIndex)) {
-      const otherIndex = styleEdits.get(plan.paragraphIndex)
-      throw editError('DOCS_FORMAT_PARAGRAPH_STYLE_CONFLICT', plan.index, `paragraph ${plan.paragraphIndex} already has a paragraph_style edit at edits[${otherIndex}]`, { otherIndex, paragraphIndex: plan.paragraphIndex })
+    if (normalizedEdits[plan.index].paragraph_style !== undefined) {
+      if (styleEdits.has(plan.paragraphIndex)) {
+        const otherIndex = styleEdits.get(plan.paragraphIndex)
+        throw editError('DOCS_FORMAT_PARAGRAPH_STYLE_CONFLICT', plan.index, `paragraph ${plan.paragraphIndex} already has a paragraph_style edit at edits[${otherIndex}]`, { otherIndex, paragraphIndex: plan.paragraphIndex })
+      }
+      styleEdits.set(plan.paragraphIndex, plan.index)
     }
-    styleEdits.set(plan.paragraphIndex, plan.index)
+    if (normalizedEdits[plan.index].align !== undefined) {
+      if (alignEdits.has(plan.paragraphIndex)) {
+        const otherIndex = alignEdits.get(plan.paragraphIndex)
+        throw editError('DOCS_FORMAT_ALIGN_CONFLICT', plan.index, `paragraph ${plan.paragraphIndex} already has an align edit at edits[${otherIndex}]`, { otherIndex, paragraphIndex: plan.paragraphIndex })
+      }
+      alignEdits.set(plan.paragraphIndex, plan.index)
+    }
   }
   return plans
 }
@@ -189,6 +230,25 @@ export function docsFormatToggleEvidence(blocks, plan) {
     const value = selected[0][attribute]
     return selected.every(marks => marks[attribute] === value) ? [[attribute, value]] : []
   }))
+}
+
+export function docsFormatBaselineState(blocks, plan) {
+  const paragraph = comparableParagraphs(blocks)[plan?.paragraphIndex]
+  if (!paragraph || !Number.isInteger(plan.start) || !Number.isInteger(plan.end)) return {}
+  const selected = characterMarks(paragraph, plan.paragraphIndex, 'baseline').slice(plan.start, plan.end)
+  if (selected.length === 0) return { align: paragraph.align ?? 'left' }
+  const summarize = (mark, map = v => v) => {
+    const first = map(selected[0][mark])
+    const uniform = selected.every(item => map(item[mark]) === first)
+    return { uniform, value: uniform ? first : undefined, first }
+  }
+  return {
+    align: paragraph.align ?? 'left',
+    strikethrough: summarize('strike'),
+    superscript: summarize('superscript'),
+    subscript: summarize('subscript'),
+    link: summarize('href', v => (v ? normalizeDocsHref(v) : null)),
+  }
 }
 
 function resultsFor(edits, attemptedCount, failedIndex) {
@@ -242,6 +302,8 @@ function comparableRunMarks(run, inherited) {
     italic: run.italic === true,
     underline: run.underline === true,
     href: run.href ?? null,
+    superscript: run.superscript === true,
+    subscript: run.subscript === true,
   }
 }
 
@@ -273,7 +335,9 @@ function characterMarks(block, paragraphIndex, side, inheritedMarks) {
 }
 
 function expectedMark(edit, attribute) {
-  return attribute === 'color' || attribute === 'highlight' ? normalizeDocsColor(edit[attribute]) : edit[attribute]
+  if (attribute === 'color' || attribute === 'highlight') return normalizeDocsColor(edit[attribute])
+  if (attribute === 'link') return normalizeDocsHref(edit.link)
+  return edit[attribute]
 }
 
 function validPlanAtBaseline(plan, edit, index, baseline) {
@@ -301,7 +365,7 @@ function sameStructure(left, right) {
 }
 
 function paragraphMetadata(block) {
-  return Object.fromEntries(Object.entries(block).filter(([key]) => !['kind', 'style', 'text', 'marked', 'runs'].includes(key)))
+  return Object.fromEntries(Object.entries(block).filter(([key]) => !['kind', 'style', 'text', 'marked', 'runs', 'align'].includes(key)))
 }
 
 function unsupportedVerification(edits, attemptedCount, block, paragraphIndex, side) {
@@ -442,12 +506,27 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
         }, index)
       }
     }
+    if (edit.align !== undefined) {
+      const expected = edit.align
+      const actual = finalBlocks[plan.paragraphIndex].align ?? 'left'
+      if (actual !== expected && !targetFailure) {
+        targetFailure = verificationFailure(edits, attemptedCount, {
+          index, code: 'DOCS_FORMAT_VERIFY_FAILED', attribute: 'align', expected, actual: actualValue(actual),
+          paragraphIndex: plan.paragraphIndex,
+          message: `Edit ${index} align was not applied at paragraph ${plan.paragraphIndex}`,
+        }, index)
+      }
+    }
     for (const attribute of INLINE_ATTRIBUTES) {
       if (edit[attribute] === undefined) continue
       const expected = expectedMark(edit, attribute)
+      const mark = runMarkFor(attribute)
       for (let offset = plan.start; offset < plan.end; offset += 1) {
-        const actual = finalMarks[plan.paragraphIndex][offset][attribute]
-        if (actual !== expected && !targetFailure) {
+        const actual = finalMarks[plan.paragraphIndex][offset][mark]
+        const matches = attribute === 'link'
+          ? (typeof actual === 'string' && normalizeDocsHref(actual) === expected)
+          : actual === expected
+        if (!matches && !targetFailure) {
           targetFailure = verificationFailure(edits, attemptedCount, {
             index, code: 'DOCS_FORMAT_VERIFY_FAILED', attribute, expected, actual: actualValue(actual),
             paragraphIndex: plan.paragraphIndex, start: offset, end: offset + 1,
@@ -459,6 +538,7 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
   }
 
   const styleTargets = new Set(activePlans.filter((_, index) => edits[index].paragraph_style !== undefined).map(plan => plan.paragraphIndex))
+  const alignTargets = new Set(activePlans.filter((_, index) => edits[index].align !== undefined).map(plan => plan.paragraphIndex))
   for (const [paragraphIndex, baseline] of baselineBlocks.entries()) {
     if (!supportedParagraph(baseline)) continue
     if (!styleTargets.has(paragraphIndex) && finalBlocks[paragraphIndex].style !== baseline.style) {
@@ -467,9 +547,18 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
         message: `Paragraph style changed without an attempted paragraph_style edit at paragraph ${paragraphIndex}`,
       })
     }
+    const baseAlign = baseline.align ?? 'left'
+    const finalAlign = finalBlocks[paragraphIndex].align ?? 'left'
+    if (!alignTargets.has(paragraphIndex) && finalAlign !== baseAlign) {
+      return collateralFailure(edits, attemptedCount, {
+        attribute: 'align', expected: baseAlign, actual: finalAlign, paragraphIndex,
+        message: `Paragraph alignment changed without an attempted align edit at paragraph ${paragraphIndex}`,
+      })
+    }
   }
 
   const allowed = baselineBlocks.map(block => Array(supportedParagraph(block) ? block.text.length : 0).fill(0))
+  const allowedClearOnly = new Set()
   for (let index = 0; index < attemptedCount; index += 1) {
     const edit = edits[index]
     const plan = activePlans[index]
@@ -477,6 +566,16 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
       if (edit[attribute] === undefined) continue
       const bit = INLINE_BITS.get(attribute)
       for (let offset = plan.start; offset < plan.end; offset += 1) allowed[plan.paragraphIndex][offset] |= bit
+    }
+    if (edit.link !== undefined) {
+      // Applying a hyperlink in Google Docs adds link blue color and underline automatically.
+      for (let offset = plan.start; offset < plan.end; offset += 1) allowed[plan.paragraphIndex][offset] |= LINK_SIDE_EFFECT_BITS
+    }
+    if (edit.superscript === true && edit.subscript === undefined) {
+      for (let offset = plan.start; offset < plan.end; offset += 1) allowedClearOnly.add(`${plan.paragraphIndex}:${offset}:subscript`)
+    }
+    if (edit.subscript === true && edit.superscript === undefined) {
+      for (let offset = plan.start; offset < plan.end; offset += 1) allowedClearOnly.add(`${plan.paragraphIndex}:${offset}:superscript`)
     }
   }
   const uniformStyleMarks = new Map()
@@ -497,6 +596,7 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
         const expected = baselineMarks[paragraphIndex][offset][attribute]
         const actual = finalMarks[paragraphIndex][offset][attribute]
         if (actual !== expected) {
+          if (actual === false && allowedClearOnly.has(`${paragraphIndex}:${offset}:${attribute}`)) continue
           return collateralFailure(edits, attemptedCount, {
             attribute, expected: actualValue(expected), actual: actualValue(actual), paragraphIndex, start: offset, end: offset + 1,
             message: `Unrequested ${attribute} change at paragraph ${paragraphIndex}, offset ${offset}`,

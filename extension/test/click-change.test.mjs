@@ -417,3 +417,31 @@ test('clickLabelled observation cleanup timer stays alive well past 5s slow CDP 
   assert.equal(res.changed, true)
   assert.ok(delays.some(ms => ms >= 20_000), `expected >=20000ms observation cleanup TTL, saw ${JSON.stringify(delays)}`)
 })
+
+test('S4b clickLabelled checks live DOM disabled state and supports bounded wait_enabled_ms', async t => {
+  // 1) Stale info.disabled=true does NOT block a button that already enabled in live DOM
+  setupFullClickHoverEnv(t, { text: 'INSERT IMAGE' })
+  globalThis.__crazyagent.infoById.set(1, { tag: 'button', role: 'button', text: 'INSERT IMAGE', disabled: true })
+  await execute('snapshot', {}, {})
+  const liveEnabled = await execute('click', { label: 1, view: 'none' }, {})
+  assert.equal(liveEnabled.changed, true, 'live-enabled button clicks despite stale info.disabled=true')
+
+  // 2) Async-enabling button waits up to wait_enabled_ms and clicks once enabled
+  setupFullClickHoverEnv(t, { text: 'INSERT IMAGE' })
+  const el = globalThis.__crazyagent.byId.get(1)
+  el.disabled = true
+  await execute('snapshot', {}, {})
+  setTimeout(() => { el.disabled = false }, 70)
+  const waited = await execute('click', { label: 1, wait_enabled_ms: 500, view: 'none' }, {})
+  assert.equal(waited.changed, true, 'click succeeds after async enable within wait_enabled_ms')
+
+  // 3) Button that stays disabled past wait_enabled_ms fails closed with DISABLED
+  setupFullClickHoverEnv(t, { text: 'INSERT IMAGE' })
+  const stuck = globalThis.__crazyagent.byId.get(1)
+  stuck.disabled = true
+  await execute('snapshot', {}, {})
+  await assert.rejects(
+    () => execute('click', { label: 1, wait_enabled_ms: 80, view: 'none' }, {}),
+    error => error.code === 'DISABLED' && /stayed disabled after waiting/.test(error.message),
+  )
+})

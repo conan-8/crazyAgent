@@ -928,3 +928,92 @@ test('blind-spot telemetry: analyzeLogs, formatReport, and readTurnMetrics aggre
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('S0 serving speed & click stage timings: analyzeLogs, formatReport, and readTurnMetrics dedupe clickTimings and compute decode tok/s', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'crazyagent-s0-'))
+  try {
+    const lines = [
+      { type: 'turn.start', turnId: 't-s0', data: {} },
+      { type: 'model.step.timings', turnId: 't-s0', data: { turn: 1, step: 1, ttftMs: 800, totalMs: 1800, reasoningChars: 400 } },
+      { type: 'model.step.timings', turnId: 't-s0', data: { turn: 1, step: 2, ttftMs: 1000, totalMs: 1500, reasoningChars: 100 } },
+      {
+        type: 'notification',
+        turnId: 't-s0',
+        data: { params: { event: { type: 'assistant/message', data: { turn: 1, step: 1, usage: { outputTokens: 300 }, message: { content: [{ type: 'reasoning', text: 'a'.repeat(400) }] } } } } },
+      },
+      {
+        type: 'notification',
+        turnId: 't-s0',
+        data: { params: { event: { type: 'assistant/message', data: { turn: 1, step: 2, usage: { outputTokens: 200 }, message: { content: [{ type: 'reasoning', text: 'b'.repeat(100) }] } } } } },
+      },
+      // Same click logged in both browser.result and bridge.command.result -> must count once
+      {
+        type: 'browser.result',
+        turnId: 't-s0',
+        callId: 'c-click-1',
+        data: {
+          commandId: 'cmd-1',
+          callId: 'c-click-1',
+          result: {
+            clickMs: 650,
+            clickTimings: { lookupMs: 12, runTabMs: 70, sleepMs: 4, waitMs: 320, lateModalWaitMs: 200, snapshotMs: 240 },
+          },
+        },
+      },
+      {
+        type: 'bridge.command.result',
+        turnId: 't-s0',
+        callId: 'c-click-1',
+        data: {
+          op: 'click',
+          callId: 'c-click-1',
+          durationMs: 660,
+          result: {
+            clickMs: 650,
+            clickTimings: { lookupMs: 12, runTabMs: 70, sleepMs: 4, waitMs: 320, lateModalWaitMs: 200, snapshotMs: 240 },
+          },
+        },
+      },
+      // Second click only in bridge.command.result (simulating offloaded browser.result)
+      {
+        type: 'bridge.command.result',
+        turnId: 't-s0',
+        callId: 'c-click-2',
+        data: {
+          op: 'click',
+          callId: 'c-click-2',
+          durationMs: 410,
+          result: {
+            clickMs: 400,
+            clickTimings: { lookupMs: 10, runTabMs: 50, sleepMs: 2, waitMs: 140, snapshotMs: 190 },
+          },
+        },
+      },
+      turnEnd('t-s0', { ok: true, label: 'done', usage: { outputTokens: 500 }, timings: { totalMs: 4500, firstEventMs: 800, toolCalls: 2, failedCalls: 0 } }),
+    ]
+    writeRun(root, 'run-2026-11-30T01-00-00-000Z-s0', lines)
+    const eventsPath = join(root, 'run-2026-11-30T01-00-00-000Z-s0', 'events.jsonl')
+
+    const report = await analyzeLogs({ logsDir: root })
+    assert.equal(report.latency.stepGenMs.count, 2)
+    assert.equal(report.latency.stepGenMs.p50, 500)
+    assert.equal(report.latency.stepDecodeTokPerSec.count, 2)
+    assert.equal(report.latency.stepDecodeTokPerSec.p50, 300)
+    assert.equal(report.latency.clickStages.clickMs.count, 2)
+    assert.equal(report.latency.clickStages.waitMs.p50, 140)
+    assert.equal(report.latency.clickStages.lateModalWaitMs.count, 1)
+    assert.equal(report.latency.clickStages.lateModalWaitMs.p50, 200)
+
+    const formatted = formatReport(report)
+    assert.match(formatted, /step gen:/)
+    assert.match(formatted, /step decode:/)
+    assert.match(formatted, /click total:/)
+    assert.match(formatted, /lateModalWait:/)
+
+    const turn = readTurnMetrics(eventsPath, 't-s0')
+    assert.equal(turn.stepGenMs, 1500)
+    assert.equal(turn.stepDecodeTokPerSec, 333.3)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

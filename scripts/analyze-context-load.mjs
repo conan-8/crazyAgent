@@ -253,6 +253,17 @@ export function analyzeSessionEvents(events, options = {}) {
 
     let step = turn.stepMap.get(stepNumber)
     if (!step) {
+      const timing = timingsByStep.get(`${sessionId}:${turnNumber}:${stepNumber}`)
+      const ttftMs = typeof timing === 'number'
+        ? timing
+        : (timing && Number.isFinite(timing.ttftMs) ? Number(timing.ttftMs) : null)
+      const totalMs = timing && typeof timing === 'object' && Number.isFinite(timing.totalMs)
+        ? Number(timing.totalMs)
+        : null
+      const reasoningMs = timing && typeof timing === 'object' && Number.isFinite(timing.reasoningMs)
+        ? Number(timing.reasoningMs)
+        : null
+      const genMs = totalMs !== null && ttftMs !== null ? Math.max(0, totalMs - ttftMs) : null
       step = {
         turn: turnNumber,
         step: stepNumber,
@@ -267,7 +278,12 @@ export function analyzeSessionEvents(events, options = {}) {
         assistantTextChars: 0,
         toolArgsChars: 0,
         isOffloadStep: false,
-        ttftMs: timingsByStep.get(`${sessionId}:${turnNumber}:${stepNumber}`) ?? null,
+        ttftMs,
+        totalMs,
+        genMs,
+        reasoningMs,
+        decodeTokPerSec: null,
+        responseId: null,
         results: [],
       }
       turn.stepMap.set(stepNumber, step)
@@ -285,6 +301,13 @@ export function analyzeSessionEvents(events, options = {}) {
       step.cacheReadTokens = Number(usage.cacheReadTokens) || 0
       step.contextTokens = step.inputTokens + step.cacheReadTokens
       step.outputTokens = Number(usage.outputTokens) || 0
+      if (step.genMs !== null && step.genMs >= 50 && step.outputTokens >= 150) {
+        step.decodeTokPerSec = Number((step.outputTokens / (step.genMs / 1000)).toFixed(1))
+      }
+      const responseId = event.data?.message?.source?.replayState?.response?.responseId
+      if (typeof responseId === 'string' && responseId.length > 0) {
+        step.responseId = responseId
+      }
       const inspected = inspectContentBlocks(event.data?.message?.content)
       step.reasoningChars += inspected.reasoningChars
       step.assistantTextChars += inspected.assistantTextChars
@@ -381,6 +404,16 @@ export function analyzeSessionEvents(events, options = {}) {
       const wallMs = Number.isFinite(turn.startedAt) && Number.isFinite(turn.endedAt)
         ? Math.max(0, turn.endedAt - turn.startedAt)
         : null
+      const stepTtfts = turn.steps.map(s => s.ttftMs).filter(v => Number.isFinite(v) && v >= 0)
+      const timedGenSteps = turn.steps.filter(s => Number.isFinite(s.genMs) && s.genMs > 0)
+      const genMsSum = timedGenSteps.reduce((sum, s) => sum + s.genMs, 0)
+      const timedOutSum = timedGenSteps.reduce((sum, s) => sum + s.outputTokens, 0)
+      const pooledDecodeTokPerSec = genMsSum >= 100 && timedOutSum > 0
+        ? Number((timedOutSum / (genMsSum / 1000)).toFixed(1))
+        : null
+      const stepDecodes = turn.steps.map(s => s.decodeTokPerSec).filter(v => Number.isFinite(v) && v > 0)
+      const medianDecodeTokPerSec = percentile(stepDecodes, 50)
+      const firstResponseId = turn.steps.find(s => typeof s.responseId === 'string')?.responseId ?? null
 
       return {
         sessionId: turn.sessionId,
@@ -405,6 +438,13 @@ export function analyzeSessionEvents(events, options = {}) {
         labelLinesTotal,
         labelLinesIdentical,
         estimatedComposition,
+        serving: {
+          ttftP50Ms: percentile(stepTtfts, 50),
+          genMsSum: timedGenSteps.length > 0 ? Math.round(genMsSum) : null,
+          pooledDecodeTokPerSec,
+          medianDecodeTokPerSec,
+          firstResponseId,
+        },
         steps: turn.steps,
       }
     })
@@ -413,10 +453,10 @@ export function analyzeSessionEvents(events, options = {}) {
 }
 
 /**
- * Load `model.step.timings` TTFT entries keyed by `${sessionId}:${turn}:${step}`
+ * Load `model.step.timings` entries keyed by `${sessionId}:${turn}:${step}`
  * from `events.jsonl` logs under `logsDir`.
  * @param {string} logsDir
- * @returns {Promise<Map<string, number>>}
+ * @returns {Promise<Map<string, {ttftMs: number, totalMs: number | null, reasoningMs: number | null}>>}
  */
 async function loadTimingsIndex(logsDir) {
   const index = new Map()
@@ -436,8 +476,14 @@ async function loadTimingsIndex(logsDir) {
       const turn = parsed.data?.turn
       const step = parsed.data?.step
       const ttft = parsed.data?.ttftMs
+      const total = parsed.data?.totalMs
+      const reasoning = parsed.data?.reasoningMs
       if (typeof sid === 'string' && Number.isSafeInteger(turn) && Number.isSafeInteger(step) && Number.isFinite(ttft)) {
-        index.set(`${sid}:${turn}:${step}`, Number(ttft))
+        index.set(`${sid}:${turn}:${step}`, {
+          ttftMs: Number(ttft),
+          totalMs: Number.isFinite(total) ? Number(total) : null,
+          reasoningMs: Number.isFinite(reasoning) ? Number(reasoning) : null,
+        })
       }
     }
   }
@@ -501,6 +547,7 @@ export async function analyzeSessions(options = {}) {
   const contexts = steps.map(s => s.contextTokens).filter(v => v > 0)
   const outputs = steps.map(s => s.outputTokens).filter(v => v >= 0)
   const ttfts = steps.map(s => s.ttftMs).filter(v => Number.isFinite(v) && v >= 0)
+  const stepDecodes = steps.map(s => s.decodeTokPerSec).filter(v => Number.isFinite(v) && v > 0)
   const turnSteps = turns.map(t => t.stepCount)
 
   const totalInput = turns.reduce((sum, t) => sum + t.inputTokens, 0)
@@ -540,6 +587,19 @@ export async function analyzeSessions(options = {}) {
       median: percentile(ttfts, 50),
       p90: percentile(ttfts, 90),
     },
+    serving: {
+      ttftMs: {
+        count: ttfts.length,
+        median: percentile(ttfts, 50),
+        p90: percentile(ttfts, 90),
+      },
+      decodeTokPerSec: {
+        count: stepDecodes.length,
+        p25: percentile(stepDecodes, 25),
+        median: percentile(stepDecodes, 50),
+        p75: percentile(stepDecodes, 75),
+      },
+    },
     totals: {
       promptTokens: totalPrompt,
       inputTokens: totalInput,
@@ -561,6 +621,10 @@ export async function analyzeSessions(options = {}) {
         turn: t.turn,
         steps: t.stepCount,
         wallS: t.wallMs !== null ? Math.round(t.wallMs / 1000) : null,
+        outputTokens: t.outputTokens,
+        ttftP50Ms: t.serving.ttftP50Ms,
+        decodeTokPerSec: t.serving.pooledDecodeTokPerSec ?? t.serving.medianDecodeTokPerSec,
+        firstResponseId: t.serving.firstResponseId,
         maxContextTokens: t.maxContextTokens,
         promptTokens: t.promptTokens,
         inputTokens: t.inputTokens,
@@ -580,12 +644,16 @@ export async function analyzeSessions(options = {}) {
  */
 export function formatContextLoadReport(report) {
   const fmtK = n => (n === null || n === undefined ? '-' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n))
+  const dec = report.serving?.decodeTokPerSec
+  const decLine = dec && dec.count > 0
+    ? ` | Decode (n=${dec.count}, out>=150): p50=${dec.median} tok/s [${dec.p25}-${dec.p75}]`
+    : ''
   const lines = [
     `Sessions: ${report.sessionsCount} | Turns: ${report.turnsCount} | Steps: ${report.stepsCount}`,
     `Single-call steps: ${report.singleCallPct.toFixed(1)}% | Steps in >=100-step turns: ${report.stepsInLongTurnsPct.toFixed(1)}%`,
     `Steps/turn: median=${report.turnSteps.median ?? '-'} p90=${report.turnSteps.p90 ?? '-'} max=${report.turnSteps.max ?? '-'}`,
     `Context/step: median=${fmtK(report.contextTokens.median)} mean=${fmtK(report.contextTokens.mean)} p90=${fmtK(report.contextTokens.p90)} max=${fmtK(report.contextTokens.max)}`,
-    `Output/step: median=${report.outputTokens.median ?? '-'} mean=${report.outputTokens.mean ?? '-'} | TTFT (n=${report.ttftMs.count}): p50=${report.ttftMs.median ?? '-'}ms p90=${report.ttftMs.p90 ?? '-'}ms`,
+    `Output/step: median=${report.outputTokens.median ?? '-'} mean=${report.outputTokens.mean ?? '-'} | TTFT (n=${report.ttftMs.count}): p50=${report.ttftMs.median ?? '-'}ms p90=${report.ttftMs.p90 ?? '-'}ms${decLine}`,
     `Tokens: prompt=${fmtK(report.totals.promptTokens)} (${report.totals.cacheReadPct.toFixed(1)}% cached) uncached=${fmtK(report.totals.inputTokens)} out=${fmtK(report.totals.outputTokens)}`,
     `Cost est: $${report.totals.cost.totalUsd.toFixed(3)} (uncached input ${report.totals.uncachedCostPct.toFixed(1)}%) | Images: ${report.totals.totalImages} (${report.totals.imagesPerStep.toFixed(2)}/step)`,
     `Label redundancy (identical to prev full view): ${report.totals.labelRedundancyPct.toFixed(1)}%`,
@@ -594,10 +662,13 @@ export function formatContextLoadReport(report) {
     lines.push('', 'Top long turns (>=50 steps, sorted by peak context):')
     for (const t of report.longTurns) {
       const c = t.estimatedComposition
+      const srv = t.ttftP50Ms != null || t.decodeTokPerSec != null
+        ? ` srv=[ttft=${t.ttftP50Ms ?? '-'}ms dec=${t.decodeTokPerSec ?? '-'}t/s]`
+        : ''
       lines.push(
-        `  ${t.sessionId} t${t.turn} steps=${t.steps} wall=${t.wallS ?? '-'}s peak=${fmtK(t.maxContextTokens)} `
+        `  ${t.sessionId} t${t.turn} steps=${t.steps} wall=${t.wallS ?? '-'}s out=${fmtK(t.outputTokens)} peak=${fmtK(t.maxContextTokens)} `
         + `prompt=${fmtK(t.promptTokens)} uncached=${fmtK(t.inputTokens)} imgs=${t.totalImages} `
-        + `offloads=${t.offloadSteps}(${fmtK(t.offloadUncachedTokens)}) red=${t.labelRedundancyPct}% `
+        + `offloads=${t.offloadSteps}(${fmtK(t.offloadUncachedTokens)}) red=${t.labelRedundancyPct}%${srv} `
         + `[lbl=${fmtK(c.labelTokens)} hdr=${fmtK(c.headerTokens)} body=${fmtK(c.bodyTokens)} rsn=${fmtK(c.reasoningTokens)}]`,
       )
     }

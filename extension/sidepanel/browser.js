@@ -32,8 +32,8 @@ import {
   shouldDrawViewportGrid,
 } from './coord-overlay.js'
 import { docsDocumentId, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from './docs-export.js'
-import { docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
-import { formatOutline, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
+import { docsFormatBaselineState, docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
+import { formatOutline, normalizeDocsHref, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
 import {
   docsTableAnchor,
   docsTableAnchorCandidates,
@@ -2630,9 +2630,29 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
   const tag = info.tag ?? el.tagName.toLowerCase()
   const role = info.role ?? ''
   const text = info.text ?? ''
-  const disabled = info.disabled === true || el.disabled === true || el.getAttribute('aria-disabled') === 'true'
-  if (disabled) {
-    return { ok: false, code: 'DISABLED', message: `Label ${label} (${tag} ${JSON.stringify(text)}) is disabled and cannot be clicked.`, clicked: { label, tag, role, text } }
+  const isDisabledNow = () => {
+    if (el.disabled === true || el.getAttribute?.('aria-disabled') === 'true') return true
+    try { if (typeof el.matches === 'function' && el.matches(':disabled')) return true } catch {}
+    return false
+  }
+  const waitEnabledMs = Number.isFinite(Number(options?.waitEnabledMs))
+    ? Math.max(0, Math.min(3_000, Math.floor(Number(options.waitEnabledMs))))
+    : 0
+  let waitedEnabledMs = 0
+  if (isDisabledNow() && waitEnabledMs > 0) {
+    const waitStarted = performance.now()
+    const deadline = waitStarted + waitEnabledMs
+    while (el.isConnected && isDisabledNow() && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(10, deadline - performance.now()))))
+    }
+    waitedEnabledMs = Math.round(performance.now() - waitStarted)
+    if (!el.isConnected) {
+      return { ok: false, code: 'DETACHED', message: `Label ${label} disappeared while waiting to become enabled. Take a fresh screenshot.` }
+    }
+  }
+  if (isDisabledNow()) {
+    const waitedNote = waitedEnabledMs > 0 ? ` (stayed disabled after waiting ${waitedEnabledMs}ms)` : ''
+    return { ok: false, code: 'DISABLED', message: `Label ${label} (${tag} ${JSON.stringify(text)}) is disabled and cannot be clicked${waitedNote}.`, clicked: { label, tag, role, text } }
   }
   if ((tag === 'input' && el.type === 'file') || (tag === 'label' && el.control?.type === 'file')) {
     return { ok: false, code: 'FILE_INPUT', message: `Label ${label} selects a file input. Use browser_upload instead of opening a native file picker.`, clicked: { label, tag, role, text } }
@@ -2912,10 +2932,11 @@ async function typeLabelled(label, text, mode) {
   const el = state?.byId?.get(label)
   if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
-  const info = state?.infoById?.get(label) ?? {}
   const tag = el.tagName.toLowerCase()
   const type = (el.type || '').toLowerCase()
-  const disabled = info.disabled === true || el.disabled === true || el.getAttribute('aria-disabled') === 'true'
+  let matchesDisabled = false
+  try { matchesDisabled = typeof el.matches === 'function' && el.matches(':disabled') } catch {}
+  const disabled = el.disabled === true || el.getAttribute?.('aria-disabled') === 'true' || matchesDisabled
   if (disabled) return { ok: false, code: 'DISABLED', message: `Label ${label} is disabled and cannot be typed into.` }
   const isField = tag === 'input' || tag === 'textarea'
   const isPassword = tag === 'input' && type === 'password'
@@ -4432,13 +4453,15 @@ async function pageScreenshotCommand(tabId, params, timeoutMs = 20_000) {
 
 function resolveScreenshotRegion(tab, metrics, request) {
   if (request.scope !== 'region') return {}
+  const multi = Array.isArray(request.regions)
+  const rawRegions = multi ? request.regions : [request.region]
   let basis
   if (request.space === 'image') {
     const history = (imageBasesByTab.get(tab.id) ?? []).filter(item => item.url === (tab.url ?? ''))
-    const points = [
-      { x: request.region.x, y: request.region.y },
-      { x: request.region.x + request.region.width, y: request.region.y + request.region.height },
-    ]
+    const points = rawRegions.flatMap(rect => [
+      { x: rect.x, y: rect.y },
+      { x: rect.x + rect.width, y: rect.y + rect.height },
+    ])
     const resolved = resolveImageBasis({ space: 'image', viewId: request.viewId, points }, history)
     if (resolved.error) {
       const invalidation = resolved.error.code === 'NO_VIEW' ? imageInvalidationByTab.get(tab.id) : undefined
@@ -4462,6 +4485,17 @@ function resolveScreenshotRegion(tab, metrics, request) {
     }
   }
   const scale = request.space === 'image' ? basis.viewport.width / basis.imageWidth : 1
+  if (multi) {
+    const regions = rawRegions.map((rect, index) => {
+      try {
+        return mapScreenshotRegion(rect, request.space, metrics.viewport, scale)
+      } catch (error) {
+        if (error instanceof Error) error.message = `regions[${index}]: ${error.message}`
+        throw error
+      }
+    })
+    return { regions, scale, ...(basis ? { basis: basisSummary(basis) } : {}) }
+  }
   const region = mapScreenshotRegion(request.region, request.space, metrics.viewport, scale)
   return { region, scale, ...(basis ? { basis: basisSummary(basis) } : {}) }
 }
@@ -4587,7 +4621,7 @@ function refuseCaptureGeometryDrift(drift) {
  * @param {{viewport: {width: number, height: number, dpr?: number}, scroll?: {container?: string, x?: number, y?: number}}} metrics
  * @param {{x: number, y: number, width: number, height: number}} region viewport CSS pixels
  */
-async function captureRegionImage(tab, metrics, region) {
+async function captureRegionImages(tab, metrics, regions) {
   const started = performance.now()
   const expected = {
     width: metrics.viewport.width,
@@ -4617,25 +4651,36 @@ async function captureRegionImage(tab, metrics, region) {
     throw new BrowserError('CAPTURE_DECODE', `Could not decode the viewport capture: ${error instanceof Error ? error.message : String(error)}`)
   }
   try {
-    let crop
-    try {
-      crop = planViewportCrop(bitmap, metrics.viewport, region)
-    } catch (error) {
-      throw new BrowserError(error?.code ?? 'CAPTURE_VIEWPORT_MISMATCH', error instanceof Error ? error.message : String(error))
+    const items = []
+    for (const region of regions) {
+      let crop
+      try {
+        crop = planViewportCrop(bitmap, metrics.viewport, region)
+      } catch (error) {
+        throw new BrowserError(error?.code ?? 'CAPTURE_VIEWPORT_MISMATCH', error instanceof Error ? error.message : String(error))
+      }
+      const canvas = makeCanvas(crop.sw, crop.sh)
+      const context = canvas.getContext('2d')
+      if (!context) throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for the region crop')
+      context.imageSmoothingEnabled = false
+      context.drawImage(bitmap, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, crop.sw, crop.sh)
+      items.push({
+        dataUrl: await encodeCanvasPngDataUrl(canvas),
+        cssSize: { width: region.width, height: region.height },
+      })
     }
-    const canvas = makeCanvas(crop.sw, crop.sh)
-    const context = canvas.getContext('2d')
-    if (!context) throw new BrowserError('CAPTURE_ENCODE', 'Could not get a 2D canvas context for the region crop')
-    context.imageSmoothingEnabled = false
-    context.drawImage(bitmap, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, crop.sw, crop.sh)
     return {
-      dataUrl: await encodeCanvasPngDataUrl(canvas),
-      cssSize: { width: region.width, height: region.height },
+      items,
       captureMs: Math.round(performance.now() - started),
     }
   } finally {
     bitmap.close?.()
   }
+}
+
+async function captureRegionImage(tab, metrics, region) {
+  const { items, captureMs } = await captureRegionImages(tab, metrics, [region])
+  return { ...items[0], captureMs }
 }
 
 async function encodeCanvasPngDataUrl(canvas) {
@@ -4792,7 +4837,9 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     labelMs = Math.round(performance.now() - labelStarted)
     resolved = resolveScreenshotRegion(tab, metrics, request)
     captured = await agentCursor.whileHidden(tab.id, () => request.scope === 'region'
-      ? captureRegionImage(tab, metrics, resolved.region)
+      ? (Array.isArray(resolved.regions)
+        ? captureRegionImages(tab, metrics, resolved.regions)
+        : captureRegionImage(tab, metrics, resolved.region))
       : capturePageImage(tab, metrics, request))
     const tabAfter = await getActiveTab(windowId)
     if ((tabAfter.id !== tab.id || tabAfter.url !== tab.url) && !retried) {
@@ -4815,6 +4862,67 @@ async function snapshot(detail, settings, retried = false, delayMs = 0, captureR
     metrics = labelled.metrics
     metrics.labels = labelled.labels
     labelMs = Math.round(performance.now() - labelStarted)
+  }
+
+  if (request.scope === 'region' && Array.isArray(resolved.regions) && Array.isArray(captured?.items)) {
+    const scroll = lastScrollFor(tab.id, metrics.url) ?? metrics.scroll
+    const encodedRegions = []
+    let encodeMs = 0
+    for (let index = 0; index < resolved.regions.length; index += 1) {
+      const rect = resolved.regions[index]
+      const item = captured.items[index]
+      const regionLoupe = {
+        regionCss: rect,
+        space: request.space,
+        cssPerImagePx: resolved.scale ?? 1,
+        viewId: resolved.basis?.viewId,
+        maxCanvasDim: detail === 'high' ? 1024 : detail === 'fast' ? 600 : 920,
+        targetMinLongEdge: detail === 'fast' ? 360 : 480,
+      }
+      const { clean: cleanImage, coordGrid, ...img } = await compressDataUrl(item.dataUrl, maxWidth, quality, { regionLoupe })
+      if (cleanImage) rememberCleanImage(img, cleanImage)
+      encodeMs += Number(img.encodeMs) || 0
+      encodedRegions.push({
+        index: index + 1,
+        region: rect,
+        image: { ...img, cssPerImagePixel: item.cssSize.width / img.width },
+        ...(coordGrid ? { coordGrid } : {}),
+      })
+    }
+    const first = encodedRegions[0]
+    return {
+      op: 'snapshot',
+      view: 'full',
+      timeOrigin: metrics.timeOrigin,
+      labels: [],
+      surfaces: [],
+      tab: {
+        id: tab.id,
+        title: metrics.title || tab.title || '',
+        url: metrics.url || tab.url || '',
+        windowId,
+        status: tab.status ?? 'unknown',
+      },
+      viewport: metrics.viewport,
+      scroll,
+      labelCount: 0,
+      labelMs,
+      image: first.image,
+      regions: encodedRegions,
+      capture: {
+        scope: 'region',
+        unlabelled: true,
+        regionCount: encodedRegions.length,
+        regions: resolved.regions,
+        cssWidth: metrics.viewport.width,
+        cssHeight: metrics.viewport.height,
+        ...(first.coordGrid ? { coordGrid: first.coordGrid } : {}),
+      },
+      ...(resolved.basis ? { basis: resolved.basis } : {}),
+      captureMs: captured.captureMs,
+      encodeMs,
+      totalMs: Math.round(performance.now() - started),
+    }
   }
 
   const hitboxes = !special && metrics.labels.length > 0
@@ -7051,6 +7159,14 @@ async function click(settings, args) {
   if (!Number.isSafeInteger(label) || label <= 0) {
     throw new BrowserError('BAD_LABEL', 'label must be a positive integer shown on the current view')
   }
+  let waitEnabledMs = 0
+  if (args.wait_enabled_ms !== undefined) {
+    const parsedWait = Number(args.wait_enabled_ms)
+    if (!Number.isSafeInteger(parsedWait) || parsedWait < 0 || parsedWait > 3_000) {
+      throw new BrowserError('BAD_ARGUMENT', 'wait_enabled_ms must be an integer from 0 to 3000')
+    }
+    waitEnabledMs = parsedWait
+  }
   const requestedViewArg = parseViewArg(args, 'auto')
   let viewMode = requestedViewArg
   const started = performance.now()
@@ -7095,8 +7211,8 @@ async function click(settings, args) {
           tab.id,
           labelTarget.frameId,
           clickLabelled,
-          [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, { phase: 'prepare' }],
-          1_200,
+          [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, { phase: 'prepare', ...(waitEnabledMs > 0 ? { waitEnabledMs } : {}) }],
+          1_200 + waitEnabledMs,
         )
         if (!prepared || typeof prepared !== 'object' || prepared.ok === false || prepared.prepared !== true) {
           return prepared
@@ -7158,7 +7274,13 @@ async function click(settings, args) {
     }
     await glideToLabel(tab, labelTarget, { press: true })
     try {
-      return await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, ...guardArgs], 1_200)
+      return await runInFrame(
+        tab.id,
+        labelTarget.frameId,
+        clickLabelled,
+        [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, ...(waitEnabledMs > 0 ? [{ waitEnabledMs }] : [])],
+        1_200 + waitEnabledMs,
+      )
     } catch (error) {
       return await handleClickError(error)
     } finally {
@@ -10622,6 +10744,42 @@ export function docsPageProbe(command, args = {}) {
     }
   }
 
+  const linkDialogState = () => {
+    const bubbleSelectors = '.docs-link-insertlinkbubble,.docs-linkbubble,.docs-link-insertlinkbubble-container,[role="dialog"]'
+    const inputs = [...document.querySelectorAll(`${bubbleSelectors} input,input.docs-link-urlinput-url,input[aria-label*="link" i],input[placeholder*="link" i]`)]
+      .filter((element, index, list) => list.indexOf(element) === index && visible(element) && !['hidden', 'checkbox', 'radio'].includes(element.type))
+      .filter(element => {
+        const label = normalize(`${element.getAttribute('aria-label') || ''} ${element.getAttribute('placeholder') || ''} ${element.className || ''}`)
+        return /(?:paste|search|insert|url|link)/iu.test(label) && !/find in document|rename|search the menus/iu.test(label)
+      })
+    if (inputs.length === 0) return { ok: true, open: false }
+    if (inputs.length > 1) return failure('AMBIGUOUS_DIALOG', `Expected one Insert Link input, found ${inputs.length}`)
+    const input = inputs[0]
+    let container = input.closest('.docs-link-insertlinkbubble,.docs-linkbubble,[role="dialog"],.docs-bubble')
+    if (!container) {
+      let node = input.parentElement
+      for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+        if (exact('button', 'Apply', node).length > 0) {
+          container = node
+          break
+        }
+      }
+    }
+    const applies = container ? exact('button', 'Apply', container).filter(hitVisible) : []
+    if (applies.length > 1) return failure('AMBIGUOUS_DIALOG', `Expected one visible Apply button in Insert Link dialog, found ${applies.length}`)
+    const applyBtn = applies[0]
+    return {
+      ok: true,
+      open: true,
+      enabled: !disabled(input),
+      focused: document.activeElement === input,
+      value: String(input.value ?? ''),
+      point: disabled(input) ? undefined : point(input),
+      applyPoint: applyBtn && !disabled(applyBtn) ? point(applyBtn) : undefined,
+      applyDisabled: applyBtn ? disabled(applyBtn) : undefined,
+    }
+  }
+
   const saveStatusState = () => {
     const buttons = nodes('button').filter(element => /^Document status:/iu.test(name(element)))
     let label = ''
@@ -10682,6 +10840,7 @@ export function docsPageProbe(command, args = {}) {
     case 'tableCellBackground': return tableCellBackgroundState()
     case 'format': return formatState(args.attributes)
     case 'formatStyleMenu': return paragraphStyleMenu(args.style)
+    case 'linkDialog': return linkDialogState()
     case 'saveStatus': return saveStatusState()
     default: return failure('BAD_PROBE', `Unknown Docs probe ${command}`)
   }
@@ -11184,15 +11343,18 @@ function docsParagraphPlan(blocks, text, occurrence, nativeCount) {
       throw docsFailure('select-paragraph-map', 'DOCS_PARAGRAPH_UNMAPPABLE', 'The anchor occurs in a table, which cannot be mapped to one exported paragraph')
     }
   }
-  const exported = blocks.filter(block => block.kind === 'para')
+  const exported = []
+  for (const [blockIndex, block] of blocks.entries()) {
+    if (block.kind === 'para') exported.push({ block, blockIndex })
+  }
   let offset = 0
-  const paragraphs = exported.map((block, index) => {
+  const paragraphs = exported.map(({ block, blockIndex }, index) => {
     const folded = block.text.toLowerCase()
-    const paragraph = { text: block.text, start: offset, end: offset + folded.length, index: index + 1 }
+    const paragraph = { text: block.text, start: offset, end: offset + folded.length, index: index + 1, blockIndex }
     offset += folded.length + 1
     return paragraph
   })
-  const source = exported.map(block => block.text).join('\n')
+  const source = exported.map(({ block }) => block.text).join('\n')
   const anchors = docsLiteralPositions(source, text)
   if (nativeCount !== anchors.length) {
     throw docsFailure('select-paragraph-map', 'DOCS_EXPORT_COUNT_MISMATCH', `Native Find reported ${nativeCount} anchor matches but export contained ${anchors.length}`)
@@ -11217,6 +11379,7 @@ function docsParagraphPlan(blocks, text, occurrence, nativeCount) {
     occurrence: paragraphOccurrence,
     matchCount: matches.length,
     paragraphIndex: paragraph.index,
+    blockIndex: paragraph.blockIndex,
   }
 }
 
@@ -11348,9 +11511,8 @@ async function docsSelectUnique(context, text) {
   return docsSelectOccurrence(context, text, undefined)
 }
 
-async function docsSelectParagraph(context, text, occurrence) {
-  const exported = await docsExport(context, 'select-paragraph-export', 'html', { allowCache: 'any', cacheSource: 'read' })
-  const blocks = parseDocStructure(exported)
+async function docsSelectParagraph(context, text, occurrence, baselineBlocks = undefined) {
+  const blocks = baselineBlocks ?? parseDocStructure(await docsExport(context, 'select-paragraph-export', 'html', { allowCache: 'any', cacheSource: 'read' }))
   const anchor = await docsOpenFind(context, text)
   const plan = docsParagraphPlan(blocks, text, occurrence, anchor.match.total)
   const found = await docsFindQuery(context, 'select-paragraph-query', plan.text)
@@ -11358,7 +11520,7 @@ async function docsSelectParagraph(context, text, occurrence) {
     throw docsFailure('select-paragraph-query', 'DOCS_EXPORT_COUNT_MISMATCH', `Native Find reported ${found.match.total} paragraph matches but export contained ${plan.matchCount}`)
   }
   const selected = await docsSelectFoundOccurrence(context, plan.text, plan.occurrence, found)
-  return { ...selected, anchorText: text, paragraphIndex: plan.paragraphIndex }
+  return { ...selected, anchorText: text, paragraphIndex: plan.paragraphIndex, blockIndex: plan.blockIndex }
 }
 
 async function docsSelectTextFlow(context, args) {
@@ -11366,7 +11528,8 @@ async function docsSelectTextFlow(context, args) {
   const selected = scope === 'paragraph'
     ? await docsSelectParagraph(context, args.text, args.occurrence)
     : await docsSelectOccurrence(context, args.text, args.occurrence)
-  return { op: 'docs', docs: { action: 'select_text', status: 'selected', scope, ...selected } }
+  const { blockIndex: _blockIndex, ...publicSelected } = selected
+  return { op: 'docs', docs: { action: 'select_text', status: 'selected', scope, ...publicSelected } }
 }
 
 async function docsSelectTextLocked(settings, args, tab, driver) {
@@ -11807,7 +11970,79 @@ export async function docsFormat(settings, args, io = {}) {
 }
 
 const DOCS_FORMAT_MANY_DEADLINE_MS = 600_000
-const DOCS_FORMAT_MANY_ATTRIBUTES = [...DOCS_FORMAT_ATTRIBUTES, 'color', 'highlight']
+const DOCS_FORMAT_MANY_ATTRIBUTES = [...DOCS_FORMAT_ATTRIBUTES, 'color', 'highlight', 'strikethrough', 'superscript', 'subscript', 'align', 'link']
+const DOCS_EXTENDED_TOGGLE_KEYS = {
+  strikethrough: { spec: { key: '5', code: 'Digit5', keyCode: 53 }, mask: MODIFIER_BITS.alt | MODIFIER_BITS.shift },
+  superscript: { spec: { key: '.', code: 'Period', keyCode: 190 }, mask: MODIFIER_BITS.ctrl },
+  subscript: { spec: { key: ',', code: 'Comma', keyCode: 188 }, mask: MODIFIER_BITS.ctrl },
+}
+const DOCS_ALIGN_KEYS = {
+  left: { key: 'l', code: 'KeyL', keyCode: 76 },
+  center: { key: 'e', code: 'KeyE', keyCode: 69 },
+  right: { key: 'r', code: 'KeyR', keyCode: 82 },
+  justify: { key: 'j', code: 'KeyJ', keyCode: 74 },
+}
+
+async function docsApplyLink(context, url, baselineLink) {
+  const normalizedUrl = normalizeDocsHref(url)
+  if (baselineLink?.uniform === true && baselineLink.value === normalizedUrl) {
+    return docsFormatResult('link', url, 'already_applied', 'baseline-export')
+  }
+  let opened = false
+  try {
+    await docsKey(context, 'format-link-open', { key: 'k', code: 'KeyK', keyCode: 75 }, MODIFIER_BITS.ctrl)
+    const dialog = await docsWait(context, 'format-link-open', 'linkDialog', {}, state => state.open && state.enabled && state.point, 4_000)
+    opened = true
+    if (!dialog.focused) {
+      await docsClick(context, 'format-link-focus', dialog.point)
+      await docsWait(context, 'format-link-focus', 'linkDialog', {}, state => state.open && state.focused, 3_000)
+    }
+    if (dialog.value) {
+      await docsKey(context, 'format-link-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
+      await docsKey(context, 'format-link-clear', KEY_SPECS.Backspace)
+    }
+    await docsInsertText(context, 'format-link-input', url, false)
+    const ready = await docsWait(
+      context,
+      'format-link-ready',
+      'linkDialog',
+      {},
+      state => state.open && state.value === url && state.applyPoint,
+      4_000,
+    )
+    invalidateDocsExportCache(context.initialUrl)
+    await docsClick(context, 'format-link-apply', ready.applyPoint, true)
+    await docsWait(context, 'format-link-close', 'linkDialog', {}, state => !state.open, 4_000)
+    return docsFormatResult('link', url, 'applied', 'link-dialog')
+  } catch (error) {
+    if (opened) {
+      try { await docsKey(context, 'format-link-dismiss', KEY_SPECS.Escape) } catch {}
+    }
+    throw error
+  }
+}
+
+async function docsApplyBaselineToggle(context, attribute, value, state) {
+  if (state?.uniform === true && state.value === value) {
+    return docsFormatResult(attribute, value, 'already_applied', 'baseline-export')
+  }
+  const { spec, mask } = DOCS_EXTENDED_TOGGLE_KEYS[attribute]
+  invalidateDocsExportCache(context.initialUrl)
+  await docsKey(context, `format-${attribute}`, spec, mask, true)
+  if (state?.uniform === false && state.first === value) {
+    await docsKey(context, `format-${attribute}-align`, spec, mask, true)
+  }
+  return docsFormatResult(attribute, value, 'applied', 'export')
+}
+
+async function docsApplyAlign(context, value, baselineAlign) {
+  if (baselineAlign === value) {
+    return docsFormatResult('align', value, 'already_applied', 'baseline-export')
+  }
+  invalidateDocsExportCache(context.initialUrl)
+  await docsKey(context, `format-align-${value}`, DOCS_ALIGN_KEYS[value], MODIFIER_BITS.ctrl | MODIFIER_BITS.shift, true)
+  return docsFormatResult('align', value, 'applied', 'export')
+}
 const DOCS_FORMAT_MANY_INFRASTRUCTURE_ERRORS = new Set([
   'DOCS_STALE_TAB',
   'DOCS_DEADLINE',
@@ -11904,6 +12139,34 @@ async function docsFormatManyFlow(context, edits, options = {}) {
               throw error
             }
           }
+          const baselineState = docsFormatBaselineState(baseline, plan)
+          const hasNonLinkAttrs = DOCS_FORMAT_ATTRIBUTES.some(attribute => edit[attribute] !== undefined)
+            || ['color', 'highlight', 'strikethrough', 'superscript', 'subscript', 'align'].some(attribute => edit[attribute] !== undefined)
+          if (edit.link !== undefined) {
+            let linkRes
+            try {
+              linkRes = await docsApplyLink(context, edit.link, baselineState.link)
+            } catch (error) {
+              throw docsFormatError(error, 'link', attributeResults)
+            }
+            attributeResults.push(linkRes)
+            // Applying a link in Docs can collapse selection onto the link chip;
+            // re-select the target if other formatting attributes follow on the same edit.
+            if (linkRes.status === 'applied' && hasNonLinkAttrs) {
+              const reselected = await docsSelectOccurrence(context, edit.text, edit.occurrence)
+              if (reselected.occurrence !== plan.occurrence || reselected.matchCount !== plan.matchCount) {
+                throw docsFormatError(
+                  docsFailure(
+                    'format-many-reselect',
+                    'DOCS_FORMAT_SELECTION_MISMATCH',
+                    `Native Find re-selected occurrence ${reselected.occurrence} of ${reselected.matchCount}; expected ${plan.occurrence} of ${plan.matchCount}`,
+                  ),
+                  'reselect',
+                  attributeResults,
+                )
+              }
+            }
+          }
           const wanted = Object.fromEntries(DOCS_FORMAT_ATTRIBUTES
             .filter(attribute => edit[attribute] !== undefined)
             .map(attribute => [attribute, docsFormatValue(edit, attribute)]))
@@ -11916,7 +12179,7 @@ async function docsFormatManyFlow(context, edits, options = {}) {
             } finally {
               delete context.toggleEvidence
             }
-            attributeResults = applied.results
+            attributeResults.push(...applied.results)
             fontAdded = fontAdded || applied.fontAdded
             if (applied.fontMissing) {
               failedAttribute = 'font'
@@ -11931,6 +12194,50 @@ async function docsFormatManyFlow(context, edits, options = {}) {
             }
           }
           if (!editFailure) {
+            if (edit.strikethrough !== undefined) {
+              try {
+                attributeResults.push(await docsApplyBaselineToggle(context, 'strikethrough', edit.strikethrough, baselineState.strikethrough))
+              } catch (error) {
+                throw docsFormatError(error, 'strikethrough', attributeResults)
+              }
+            }
+            if (edit.superscript === true) {
+              try {
+                attributeResults.push(await docsApplyBaselineToggle(context, 'superscript', true, baselineState.superscript))
+              } catch (error) {
+                throw docsFormatError(error, 'superscript', attributeResults)
+              }
+              if (edit.subscript === false) {
+                const alreadyOff = baselineState.subscript?.uniform === true && baselineState.subscript.value === false
+                attributeResults.push(docsFormatResult('subscript', false, alreadyOff ? 'already_applied' : 'applied', alreadyOff ? 'baseline-export' : 'export'))
+              }
+            } else if (edit.subscript === true) {
+              try {
+                attributeResults.push(await docsApplyBaselineToggle(context, 'subscript', true, baselineState.subscript))
+              } catch (error) {
+                throw docsFormatError(error, 'subscript', attributeResults)
+              }
+              if (edit.superscript === false) {
+                const alreadyOff = baselineState.superscript?.uniform === true && baselineState.superscript.value === false
+                attributeResults.push(docsFormatResult('superscript', false, alreadyOff ? 'already_applied' : 'applied', alreadyOff ? 'baseline-export' : 'export'))
+              }
+            } else {
+              for (const attribute of ['superscript', 'subscript']) {
+                if (edit[attribute] === undefined) continue
+                try {
+                  attributeResults.push(await docsApplyBaselineToggle(context, attribute, edit[attribute], baselineState[attribute]))
+                } catch (error) {
+                  throw docsFormatError(error, attribute, attributeResults)
+                }
+              }
+            }
+            if (edit.align !== undefined) {
+              try {
+                attributeResults.push(await docsApplyAlign(context, edit.align, baselineState.align))
+              } catch (error) {
+                throw docsFormatError(error, 'align', attributeResults)
+              }
+            }
             for (const attribute of ['color', 'highlight']) {
               if (edit[attribute] === undefined) continue
               invalidateDocsExportCache(context.initialUrl)
@@ -12385,15 +12692,16 @@ function docsWriteValidateBlocks(blocks) {
   let totalChars = 0
   for (const [index, block] of blocks.entries()) {
     if (!block || typeof block !== 'object' || Array.isArray(block)) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}] must be an object`)
-    const allowed = new Set(['text', 'runs', 'items', 'list', 'blank', 'page_break', ...DOCS_WRITE_FORMAT_FIELDS])
+    const allowed = new Set(['text', 'runs', 'items', 'list', 'blank', 'page_break', 'horizontal_line', ...DOCS_WRITE_FORMAT_FIELDS])
     const unknownBlock = unknownArgumentMessage(`blocks[${index}]`, block, allowed)
     if (unknownBlock) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', unknownBlock)
     if (block.blank !== undefined && block.blank !== true) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}].blank must be true when present`)
     if (block.page_break !== undefined && block.page_break !== true) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}].page_break must be true when present`)
-    const kinds = [block.text !== undefined, block.runs !== undefined, block.items !== undefined, block.blank === true, block.page_break === true].filter(Boolean).length
-    if (kinds !== 1) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}] must contain exactly one of text, runs, items, blank:true, or page_break:true; put paragraph defaults and runs in the same block, not a formatting-only block`)
-    if (block.blank === true || block.page_break === true) {
-      const kind = block.blank === true ? 'blank' : 'page_break'
+    if (block.horizontal_line !== undefined && block.horizontal_line !== true) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}].horizontal_line must be true when present`)
+    const kinds = [block.text !== undefined, block.runs !== undefined, block.items !== undefined, block.blank === true, block.page_break === true, block.horizontal_line === true].filter(Boolean).length
+    if (kinds !== 1) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}] must contain exactly one of text, runs, items, blank:true, page_break:true, or horizontal_line:true; put paragraph defaults and runs in the same block, not a formatting-only block`)
+    if (block.blank === true || block.page_break === true || block.horizontal_line === true) {
+      const kind = block.blank === true ? 'blank' : block.page_break === true ? 'page_break' : 'horizontal_line'
       if (Object.keys(block).some(key => key !== kind)) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `blocks[${index}] ${kind} cannot have text, list, or formatting attributes`)
       normalized.push(block)
       continue
@@ -12569,9 +12877,21 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
       const onEmptyParagraph = owner === 0
         || blocks[owner - 1]?.blank === true
         || blocks[owner - 1]?.page_break === true
+        || blocks[owner - 1]?.horizontal_line === true
         || Boolean(blocks[owner - 1]?.list)
       expected.push({
         kind: 'pagebreak',
+        owner,
+        ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
+      })
+    } else if (block.horizontal_line === true) {
+      const onEmptyParagraph = owner === 0
+        || blocks[owner - 1]?.blank === true
+        || blocks[owner - 1]?.page_break === true
+        || blocks[owner - 1]?.horizontal_line === true
+        || Boolean(blocks[owner - 1]?.list)
+      expected.push({
+        kind: 'hr',
         owner,
         ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
       })
@@ -12603,7 +12923,7 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
       expected.push({ kind: 'para', style, text, runs, owner })
     }
   }
-  if (blocks.at(-1)?.list || blocks.at(-1)?.page_break) expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner: blocks.length - 1 })
+  if (blocks.at(-1)?.list || blocks.at(-1)?.page_break || blocks.at(-1)?.horizontal_line) expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner: blocks.length - 1 })
   return expected
 }
 
@@ -12671,6 +12991,8 @@ function docsComparablePrefixRuns(runs, inherited) {
       italic: run.italic === true,
       underline: run.underline === true,
       strike: run.strike === true,
+      ...(run.superscript === true ? { superscript: true } : {}),
+      ...(run.subscript === true ? { subscript: true } : {}),
       ...(run.font !== undefined ? { font: run.font } : inherited?.font !== undefined ? { font: inherited.font } : {}),
       ...(run.fontSize !== undefined ? { fontSize: run.fontSize } : inherited?.fontSize !== undefined ? { fontSize: inherited.fontSize } : {}),
       ...(run.color !== undefined ? { color: run.color } : inherited?.color !== undefined ? { color: inherited.color } : {}),
@@ -12681,6 +13003,7 @@ function docsComparablePrefixRuns(runs, inherited) {
     if (prev
       && prev.bold === next.bold && prev.italic === next.italic
       && prev.underline === next.underline && prev.strike === next.strike
+      && prev.superscript === next.superscript && prev.subscript === next.subscript
       && prev.font === next.font && prev.fontSize === next.fontSize
       && prev.color === next.color && prev.highlight === next.highlight
       && prev.href === next.href) {
@@ -12706,6 +13029,7 @@ function docsComparablePrefixBlock(block, inheritedMarks) {
       ...(block.number !== undefined ? { number: block.number } : {}),
       ...(block.checklist !== undefined ? { checklist: block.checklist } : {}),
       ...(block.checked !== undefined ? { checked: block.checked } : {}),
+      ...(block.align !== undefined ? { align: block.align } : {}),
     }
   }
   if (block.kind === 'table') {
@@ -12761,12 +13085,21 @@ function normalizeDocsSmartTypography(text) {
     .replace(/\u2026/gu, '...')
 }
 
-function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklistOwners = new Set(), inheritedMarks = new Map(), baselineInherited = new Map()) {
+function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklistOwners = new Set(), inheritedMarks = new Map(), baselineInherited = new Map(), suffix = []) {
   const prefixDiff = docsPrefixDifference(prefix, actual, baselineInherited, inheritedMarks)
   if (prefixDiff !== undefined) {
     return { ok: false, code: 'DOCS_WRITE_COLLATERAL', index: -1, verifiedCount: 0, message: `Content before the append position changed unexpectedly (${prefixDiff})` }
   }
-  const appended = actual.slice(prefix.length)
+  if (suffix.length > 0) {
+    if (actual.length < prefix.length + suffix.length) {
+      return { ok: false, code: 'DOCS_WRITE_COLLATERAL', index: blockCount, verifiedCount: 0, message: `Content after the insertion position was truncated (expected ${suffix.length} trailing block(s))` }
+    }
+    const suffixDiff = docsPrefixDifference(suffix, actual.slice(actual.length - suffix.length), baselineInherited, inheritedMarks)
+    if (suffixDiff !== undefined) {
+      return { ok: false, code: 'DOCS_WRITE_COLLATERAL', index: blockCount, verifiedCount: 0, message: `Content after the insertion position changed unexpectedly (${suffixDiff})` }
+    }
+  }
+  const appended = suffix.length > 0 ? actual.slice(prefix.length, actual.length - suffix.length) : actual.slice(prefix.length)
   for (const [index, block] of appended.entries()) {
     if (block.kind === 'para' && block.style === 'LI' && !block.text.trim()) {
       const owner = expected[index]?.owner ?? blockCount
@@ -12805,7 +13138,7 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
     // When Ctrl+Enter runs on an empty paragraph, Google Docs may emit one
     // extra empty Normal <p></p> right after the <hr> page break. Consume at
     // most one such empty P only when more appended blocks remain than expected.
-    if (block.kind === 'pagebreak' && block.allowTrailingEmptyPara === true) {
+    if ((block.kind === 'pagebreak' || block.kind === 'hr') && block.allowTrailingEmptyPara === true) {
       const nextActual = appended[aIdx]
       const remainingActual = appended.length - aIdx
       const remainingExpected = expected.length - (eIdx + 1)
@@ -12869,7 +13202,15 @@ async function docsFocusDocument(context, stage = 'write-focus-document') {
   throw docsFailure(stage, 'DOCS_FOCUS_FAILED', `Document content editor was not found or could not be focused in ${frames.length} frame(s)`)
 }
 
-function docsWritePositionMatches(baseline, positioned, reused) {
+function docsWritePositionMatches(baseline, positioned, reused, prefixLength = baseline.length, suffixLength = 0) {
+  if (suffixLength > 0) {
+    if (positioned.length !== baseline.length + 1) return false
+    const inserted = positioned[prefixLength]
+    if (inserted?.kind !== 'para' || inserted.style === 'LI' || inserted.text.trim()) return false
+    const prefixOk = baseline.slice(0, prefixLength).every((block, index) => JSON.stringify(block) === JSON.stringify(positioned[index]))
+    const suffixOk = baseline.slice(prefixLength).every((block, index) => JSON.stringify(block) === JSON.stringify(positioned[prefixLength + 1 + index]))
+    return prefixOk && suffixOk
+  }
   if (reused) {
     if (positioned.length !== baseline.length) return false
     const last = positioned.at(-1)
@@ -12887,12 +13228,20 @@ function docsWritePrefixMatches(baseline, current, count) {
   return current.length >= count && baseline.slice(0, count).every((block, index) => JSON.stringify(block) === JSON.stringify(current[index]))
 }
 
-function docsWriteListStartMatches(baseline, current, list, flattenedChecklist = false) {
-  const prefixLength = Math.max(0, baseline.length - 1)
-  if (current.length !== prefixLength + 1 || !docsWritePrefixMatches(baseline, current, prefixLength)) return false
-  const previous = baseline.at(-1)
+function docsWriteListStartMatches(baseline, current, list, flattenedChecklist = false, suffixLength = 0) {
+  const baseWork = suffixLength > 0 ? baseline.slice(0, baseline.length - suffixLength) : baseline
+  const currWork = suffixLength > 0 ? current.slice(0, current.length - suffixLength) : current
+  if (suffixLength > 0) {
+    if (current.length < suffixLength) return false
+    const baseSuffix = baseline.slice(baseline.length - suffixLength)
+    const currSuffix = current.slice(current.length - suffixLength)
+    if (!baseSuffix.every((block, index) => JSON.stringify(block) === JSON.stringify(currSuffix[index]))) return false
+  }
+  const prefixLength = Math.max(0, baseWork.length - 1)
+  if (currWork.length !== prefixLength + 1 || !docsWritePrefixMatches(baseWork, currWork, prefixLength)) return false
+  const previous = baseWork.at(-1)
   if (previous && (previous.kind !== 'para' || previous.style === 'LI' || previous.text.trim())) return false
-  const last = current.at(-1)
+  const last = currWork.at(-1)
   return last?.kind === 'para' && last.style === 'LI' && !last.text.trim() && last.listLevel === 0
     && last.ordered === (list === 'numbered')
     && (list !== 'numbered' || last.number === 1)
@@ -12901,11 +13250,19 @@ function docsWriteListStartMatches(baseline, current, list, flattenedChecklist =
       : last.checklist !== true)
 }
 
-function docsWriteListCompletionMatches(baseline, current, block, flattenedChecklist = false) {
-  const prefixLength = Math.max(0, baseline.length - 1)
-  if (current.length !== prefixLength + block.items.length + 1 || !docsWritePrefixMatches(baseline, current, prefixLength)) return false
+function docsWriteListCompletionMatches(baseline, current, block, flattenedChecklist = false, suffixLength = 0) {
+  const baseWork = suffixLength > 0 ? baseline.slice(0, baseline.length - suffixLength) : baseline
+  const currWork = suffixLength > 0 ? current.slice(0, current.length - suffixLength) : current
+  if (suffixLength > 0) {
+    if (current.length < suffixLength) return false
+    const baseSuffix = baseline.slice(baseline.length - suffixLength)
+    const currSuffix = current.slice(current.length - suffixLength)
+    if (!baseSuffix.every((block, index) => JSON.stringify(block) === JSON.stringify(currSuffix[index]))) return false
+  }
+  const prefixLength = Math.max(0, baseWork.length - 1)
+  if (currWork.length !== prefixLength + block.items.length + 1 || !docsWritePrefixMatches(baseWork, currWork, prefixLength)) return false
   const itemsMatch = block.items.every((entry, index) => {
-    const item = current[prefixLength + index]
+    const item = currWork[prefixLength + index]
     const text = typeof entry === 'string' ? entry : entry.text
     const checked = typeof entry === 'object' && entry.checked === true
     const checklistMatches = flattenedChecklist
@@ -12916,7 +13273,7 @@ function docsWriteListCompletionMatches(baseline, current, block, flattenedCheck
       && (block.list !== 'numbered' || item.number === index + 1)
       && (block.list === 'checklist' ? checklistMatches : item.checklist !== true)
   })
-  const last = current.at(-1)
+  const last = currWork.at(-1)
   return itemsMatch && last?.kind === 'para' && last.style === 'P' && !last.text.trim()
 }
 
@@ -12944,7 +13301,87 @@ function docsListWantedState(list) {
   }
 }
 
-async function docsWriteStart(context, baseline) {
+async function docsWriteInsertHorizontalLine(context) {
+  let menuOpened = false
+  try {
+    const insert = await docsProbe(context, 'write-hr-insert-menu', 'insertMenu')
+    if (!insert.present || insert.disabled || !insert.point) {
+      throw docsFailure('write-hr-insert-menu', 'DOCS_CONTROL_NOT_FOUND', 'The exact Insert menu is unavailable')
+    }
+    await docsClick(context, 'write-hr-insert-menu', insert.point)
+    menuOpened = true
+    const item = await docsWait(
+      context,
+      'write-hr-menu-item',
+      'tableMenuItem',
+      { name: 'Horizontal line' },
+      state => state.present && !state.disabled && state.point,
+      4_000,
+    )
+    await docsClick(context, 'write-hr-commit', item.point, true)
+    menuOpened = false
+  } catch (error) {
+    if (menuOpened) {
+      try { await docsKey(context, 'write-hr-dismiss', KEY_SPECS.Escape) } catch {}
+    }
+    throw error
+  }
+}
+
+async function docsWriteAnchoredStart(context, baseline, args) {
+  const mode = args.after_text !== undefined ? 'after' : 'before'
+  const anchorText = mode === 'after' ? args.after_text : args.before_text
+  const prevRequireProof = context.requireSelectionProof
+  context.requireSelectionProof = true
+  let selected
+  try {
+    selected = await docsSelectParagraph(context, anchorText, args.occurrence, baseline)
+  } catch (error) {
+    try { await docsCloseFind(context, 'write-anchor-close-find') } catch {}
+    throw error
+  } finally {
+    context.requireSelectionProof = prevRequireProof
+  }
+  const blockIndex = selected.blockIndex
+  const anchorBlock = baseline[blockIndex]
+  const isList = anchorBlock?.kind === 'para' && anchorBlock.style === 'LI'
+  if (mode === 'after') {
+    await docsKey(context, 'write-anchor-collapse', KEY_SPECS.ArrowRight)
+    invalidateDocsExportCache(context.initialUrl)
+    await docsKey(context, 'write-anchor-newline', KEY_SPECS.Enter, 0, true)
+    if (isList) {
+      await docsKey(context, 'write-anchor-list-exit', KEY_SPECS.Enter, 0, true)
+    }
+    return {
+      prefix: baseline.slice(0, blockIndex + 1),
+      suffix: baseline.slice(blockIndex + 1),
+      reused: false,
+      mutated: true,
+      anchorBlock,
+      anchorMode: 'after',
+    }
+  }
+  await docsKey(context, 'write-anchor-collapse', KEY_SPECS.ArrowLeft)
+  invalidateDocsExportCache(context.initialUrl)
+  await docsKey(context, 'write-anchor-newline', KEY_SPECS.Enter, 0, true)
+  await docsKey(context, 'write-anchor-move-up', KEY_SPECS.ArrowUp)
+  if (isList) {
+    await docsKey(context, 'write-anchor-list-exit', KEY_SPECS.Enter, 0, true)
+  }
+  return {
+    prefix: baseline.slice(0, blockIndex),
+    suffix: baseline.slice(blockIndex),
+    reused: false,
+    mutated: true,
+    anchorBlock,
+    anchorMode: 'before',
+  }
+}
+
+async function docsWriteStart(context, baseline, args = {}) {
+  if (args?.after_text !== undefined || args?.before_text !== undefined) {
+    return docsWriteAnchoredStart(context, baseline, args)
+  }
   const last = baseline.at(-1)
   let reused = false
   let mutated = false
@@ -12963,21 +13400,17 @@ async function docsWriteStart(context, baseline) {
     await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter, 0, true)
     mutated = true
   }
-  return { prefix: reused ? baseline.slice(0, -1) : baseline, reused, mutated }
+  return { prefix: reused ? baseline.slice(0, -1) : baseline, suffix: [], reused, mutated }
 }
 
 async function docsWriteFlow(context, args) {
   context.attemptedCount = 0
   const liveChecklistOwners = new Set()
+  const isAnchored = args.after_text !== undefined || args.before_text !== undefined
   try {
     const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
     const baseline = parseDocStructure(baselineHtml)
     const styles = parseNamedStyleDefaults(baselineHtml)
-    const lastRun = baseline.findLast(block => block.runs?.length)?.runs.at(-1)
-    context.writeColors = {
-      color: lastRun?.color ?? '#000000',
-      highlight: lastRun?.highlight ?? 'none',
-    }
     // Applying a named style recolors the caret to that style's text color (a
     // Subtitle typed in its gray while this cache still said black), so after
     // a style change the cache restarts from the style's color. Export
@@ -12987,12 +13420,19 @@ async function docsWriteFlow(context, args) {
         context.writeColors.color = styles.get(paragraphStyle)?.color ?? '#000000'
       }
     }
-    const { prefix } = await timeDocsStage(context, 'positionMs', async () => {
+    const { prefix, suffix } = await timeDocsStage(context, 'positionMs', async () => {
       await docsFocusDocument(context)
+      const startedPos = await docsWriteStart(context, baseline, args)
       invalidateDocsExportCache(context.initialUrl)
-      const startedPos = await docsWriteStart(context, baseline)
-      const lastBaseline = baseline.at(-1)
-      if (startedPos.mutated && lastBaseline?.kind === 'para' && !['P', 'LI'].includes(lastBaseline.style)) {
+      const refBlock = startedPos.anchorBlock ?? baseline.at(-1)
+      const refRun = startedPos.anchorBlock
+        ? (startedPos.anchorMode === 'before' ? startedPos.anchorBlock.runs?.[0] : startedPos.anchorBlock.runs?.at(-1))
+        : baseline.findLast(block => block.runs?.length)?.runs.at(-1)
+      context.writeColors = {
+        color: refRun?.color ?? '#000000',
+        highlight: refRun?.highlight ?? 'none',
+      }
+      if (startedPos.mutated && startedPos.anchorMode !== 'before' && refBlock?.kind === 'para' && !['P', 'LI'].includes(refBlock.style)) {
         // Pressing Enter at the end of a Title, Subtitle, or Heading resets the
         // new paragraph's style and caret color to Normal text in Google Docs.
         context.writeColors.color = styles.get('Normal text')?.color ?? '#000000'
@@ -13008,7 +13448,7 @@ async function docsWriteFlow(context, args) {
         let positionedOk = false
         while (true) {
           const positioned = parseDocStructure(await docsExport(context, 'write-position', 'html'))
-          if (docsWritePositionMatches(baseline, positioned, startedPos.reused)) {
+          if (docsWritePositionMatches(baseline, positioned, startedPos.reused, startedPos.prefix.length, startedPos.suffix.length)) {
             positionedOk = true
             break
           }
@@ -13018,7 +13458,13 @@ async function docsWriteFlow(context, args) {
           retryDelay = Math.min(2_000, retryDelay * 2)
         }
         if (!positionedOk) {
-          throw docsFailure('write-position', 'DOCS_WRITE_POSITION', 'Document end was not established before formatting; no blocks were typed')
+          throw docsFailure(
+            'write-position',
+            'DOCS_WRITE_POSITION',
+            isAnchored
+              ? 'The anchored insertion paragraph was not established cleanly before formatting; no blocks were typed'
+              : 'Document end was not established before formatting; no blocks were typed',
+          )
         }
       }
       return startedPos
@@ -13039,6 +13485,10 @@ async function docsWriteFlow(context, args) {
         const wanted = docsWriteBlockFormat(block, normalProbe, styles)
         if (block.page_break === true) {
           await docsKey(context, 'write-page-break', KEY_SPECS.Enter, MODIFIER_BITS.ctrl)
+          continue
+        }
+        if (block.horizontal_line === true) {
+          await docsWriteInsertHorizontalLine(context)
           continue
         }
         if (block.list) {
@@ -13077,7 +13527,7 @@ async function docsWriteFlow(context, args) {
             started = await docsWriteWaitStructure(
               context,
               'write-list-start-verify',
-              current => docsWriteListStartMatches(beforeList, current, block.list),
+              current => docsWriteListStartMatches(beforeList, current, block.list, false, suffix.length),
               `The exported document did not contain one new empty ${block.list} item at the append position`,
             )
           }
@@ -13100,7 +13550,7 @@ async function docsWriteFlow(context, args) {
             await docsWriteWaitStructure(
               context,
               'write-list-exit-verify',
-              current => docsWriteListCompletionMatches(started, current, block, false),
+              current => docsWriteListCompletionMatches(started, current, block, false, suffix.length),
               'The exported document did not contain the exact requested list items followed by one empty Normal paragraph',
             )
           }
@@ -13114,7 +13564,7 @@ async function docsWriteFlow(context, args) {
             await apply(wanted, index)
             if (!block.blank) await docsInsertText(context, 'write-paragraph', block.text)
           }
-          if (index < args.blocks.length - 1 && args.blocks[index + 1].page_break !== true) {
+          if (index < args.blocks.length - 1 && args.blocks[index + 1].page_break !== true && args.blocks[index + 1].horizontal_line !== true) {
             await docsKey(context, 'write-next-paragraph', KEY_SPECS.Enter)
             if (wanted.paragraph_style !== 'Normal text') {
               // Enter exits Title, Subtitle, and headings back to Normal text
@@ -13139,13 +13589,13 @@ async function docsWriteFlow(context, args) {
         const html = await docsExport(context, 'write-verify', 'html')
         verifiedHtml = html
         actual = parseDocStructure(html)
-        verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited)
+        verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited, suffix)
         if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || verification.retryable === false || context.driver.now() + retryDelay > verificationEnd) break
         await context.driver.sleep(retryDelay)
         retryDelay = Math.min(2_000, retryDelay * 2)
       }
     })
-    const outline = formatOutline(actual.slice(prefix.length))
+    const outline = formatOutline(suffix.length > 0 ? actual.slice(prefix.length, actual.length - suffix.length) : actual.slice(prefix.length))
     if (!verification.ok) {
       return await docsFinish(context, {
         status: verification.verifiedCount > 0 ? 'partial' : 'failed',
@@ -13210,7 +13660,23 @@ async function docsWriteLocked(settings, args, tab, driver) {
 
 export async function docsWrite(settings, args, io = {}) {
   if (args?.action !== 'write') throw docsFailure('validate', 'BAD_DOCS_ACTION', 'docs action must be write')
-  if (Object.keys(args).some(key => !['action', 'blocks'].includes(key))) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', 'unknown Docs write argument')
+  if (Object.keys(args).some(key => !['action', 'blocks', 'after_text', 'before_text', 'occurrence'].includes(key))) throw docsFailure('validate', 'BAD_DOCS_BLOCKS', 'unknown Docs write argument')
+  if (args.after_text !== undefined && args.before_text !== undefined) {
+    throw docsFailure('validate', 'BAD_DOCS_BLOCKS', 'Docs write cannot specify both after_text and before_text')
+  }
+  for (const field of ['after_text', 'before_text']) {
+    if (args[field] !== undefined && (typeof args[field] !== 'string' || args[field].trim().length === 0 || args[field].length > 1_000 || /[\r\n]/u.test(args[field]))) {
+      throw docsFailure('validate', 'BAD_DOCS_BLOCKS', `Docs write ${field} must be a non-empty single-line string of at most 1000 characters`)
+    }
+  }
+  if (args.occurrence !== undefined) {
+    if (args.after_text === undefined && args.before_text === undefined) {
+      throw docsFailure('validate', 'BAD_DOCS_BLOCKS', 'Docs write occurrence requires after_text or before_text')
+    }
+    if (args.occurrence !== 'first' && args.occurrence !== 'last' && (!Number.isInteger(args.occurrence) || args.occurrence < 1)) {
+      throw docsFailure('validate', 'BAD_DOCS_BLOCKS', 'Docs write occurrence must be "first", "last", or a positive integer')
+    }
+  }
   const blocks = docsWriteValidateBlocks(args.blocks)
   const normalizedArgs = { ...args, blocks }
   const driver = docsDriver(io)
@@ -13271,20 +13737,36 @@ function docsTableStyleMismatch(actualRuns, style) {
   return undefined
 }
 
-export function docsTableCreateVerification(prefix, tableCount, actual, args, baselineInherited, actualInherited) {
+export function docsTableCreateVerification(prefix, tableCount, actual, args, baselineInherited, actualInherited, suffix = []) {
   const prefixDiff = docsPrefixDifference(prefix, actual, baselineInherited, actualInherited)
   if (prefixDiff !== undefined) {
     return { ok: false, code: 'DOCS_TABLE_COLLATERAL', message: `The preserved document prefix changed during table creation (${prefixDiff})` }
   }
+  if (suffix.length > 0) {
+    if (actual.length < prefix.length + suffix.length) {
+      return { ok: false, code: 'DOCS_TABLE_COLLATERAL', message: `The preserved document suffix was truncated during table creation (expected ${suffix.length} trailing block(s))` }
+    }
+    const suffixDiff = docsPrefixDifference(suffix, actual.slice(actual.length - suffix.length), baselineInherited, actualInherited)
+    if (suffixDiff !== undefined) {
+      return { ok: false, code: 'DOCS_TABLE_COLLATERAL', message: `The preserved document suffix changed during table creation (${suffixDiff})` }
+    }
+  }
   if (docsTables(actual).length !== tableCount + 1) {
     return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: `Expected one new table, found ${docsTables(actual).length - tableCount}` }
   }
-  const leading = actual[prefix.length]
-  const tableOffset = leading?.kind === 'para' && !leading.text.trim() ? prefix.length + 1 : prefix.length
-  const table = actual[tableOffset]
-  if (table?.kind !== 'table') return { ok: false, code: 'DOCS_TABLE_VERIFY_FAILED', message: 'The new document-end block is not a table' }
-  const suffix = actual.slice(tableOffset + 1)
-  if (suffix.length > 1 || suffix.some(block => block?.kind !== 'para' || block.text.trim())) {
+  const middle = suffix.length > 0 ? actual.slice(prefix.length, actual.length - suffix.length) : actual.slice(prefix.length)
+  const leading = middle[0]
+  const tableOffset = leading?.kind === 'para' && !leading.text.trim() ? 1 : 0
+  const table = middle[tableOffset]
+  if (table?.kind !== 'table') {
+    return {
+      ok: false,
+      code: 'DOCS_TABLE_VERIFY_FAILED',
+      message: suffix.length > 0 ? 'The newly inserted block at the anchor position is not a table' : 'The new document-end block is not a table',
+    }
+  }
+  const trailing = middle.slice(tableOffset + 1)
+  if (trailing.length > 1 || trailing.some(block => block?.kind !== 'para' || block.text.trim())) {
     return { ok: false, code: 'DOCS_TABLE_COLLATERAL', message: 'Unexpected content followed the new table' }
   }
   const spec = resolveDocsTableCreateSpec(args)
@@ -13360,7 +13842,7 @@ async function docsTableCreateNative(context, args, grid) {
   }
 }
 
-async function docsTableCreateClipboard(context, args, baseline, knownPrefix) {
+async function docsTableCreateClipboard(context, args, baseline, knownPosition) {
   let preserved
   try {
     preserved = await context.driver.preserveClipboard()
@@ -13369,10 +13851,10 @@ async function docsTableCreateClipboard(context, args, baseline, knownPrefix) {
   }
   let pasteError
   let restoreError
-  let prefix = knownPrefix
+  let position = knownPosition
   try {
     await docsFocusDocument(context)
-    if (!prefix) prefix = (await docsWriteStart(context, baseline)).prefix
+    if (!position) position = await docsWriteStart(context, baseline, args)
     const content = docsTableCreateHtml(args)
     try {
       await context.driver.writeClipboardHtml(content.html, content.text)
@@ -13393,12 +13875,12 @@ async function docsTableCreateClipboard(context, args, baseline, knownPrefix) {
     if (restoreError && pasteError instanceof Error) pasteError.message += `; clipboard restoration also failed: ${restoreError.message}`
     throw pasteError
   }
-  return { prefix, restoreError }
+  return { prefix: position.prefix, suffix: position.suffix ?? [], restoreError }
 }
 
-async function docsTableCreateInPagePaste(context, args, baseline, knownPrefix) {
+async function docsTableCreateInPagePaste(context, args, baseline, knownPosition) {
   await docsFocusDocument(context)
-  const prefix = knownPrefix ?? (await docsWriteStart(context, baseline)).prefix
+  const position = knownPosition ?? await docsWriteStart(context, baseline, args)
   const content = docsTableCreateHtml(args)
   const frames = await listFrames(context.tab.id).catch(() => [{ frameId: 0 }])
   for (const frame of frames) {
@@ -13408,21 +13890,21 @@ async function docsTableCreateInPagePaste(context, args, baseline, knownPrefix) 
         : await docsFrameProbe(context, frame.frameId, 'table-create-paste', 'pasteHtml', { html: content.html, text: content.text })
       if (pasted?.handled === true) {
         context.attemptedCount = 1
-        return { handled: true, prefix }
+        return { handled: true, prefix: position.prefix, suffix: position.suffix ?? [] }
       }
     } catch (error) {
       if (!['DOCS_PROBE_FAILED', 'BAD_PROBE', 'DOC_CONTENT_AMBIGUOUS'].includes(error?.code)) throw error
     }
   }
-  return { handled: false, prefix }
+  return { handled: false, prefix: position.prefix, suffix: position.suffix ?? [] }
 }
 
-async function docsTableCreateOsStaged(context, baseline) {
+async function docsTableCreateOsStaged(context, baseline, args) {
   await docsFocusDocument(context)
-  const prefix = (await docsWriteStart(context, baseline)).prefix
+  const position = await docsWriteStart(context, baseline, args)
   context.attemptedCount = 1
   await docsKey(context, 'table-create-paste', { key: 'v', code: 'KeyV', keyCode: 86 }, MODIFIER_BITS.ctrl, true)
-  return { prefix }
+  return { prefix: position.prefix, suffix: position.suffix ?? [] }
 }
 
 async function docsTableCreateFlow(context, args) {
@@ -13448,24 +13930,27 @@ async function docsTableCreateFlow(context, args) {
   let native = false
   let directPaste = false
   let prefix
+  let suffix = []
   let restoreError
   const isPreMutationGridOpenFailure = error => context.attemptedCount === 0
     && (error?.code === 'DOCS_WAIT_TIMEOUT' || error?.code === 'DOCS_CONTROL_NOT_FOUND')
   if (args.osStaged === true) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
-      const staged = await docsTableCreateOsStaged(context, baseline)
+      const staged = await docsTableCreateOsStaged(context, baseline, args)
       prefix = staged.prefix
+      suffix = staged.suffix
     })
   } else if (prefersHtmlPaste) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
       const direct = await docsTableCreateInPagePaste(context, args, baseline)
       prefix = direct.prefix
+      suffix = direct.suffix
       if (direct.handled) {
         directPaste = true
       } else {
-        const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+        const copied = await docsTableCreateClipboard(context, args, baseline, { prefix, suffix })
         restoreError = copied.restoreError
       }
     })
@@ -13492,7 +13977,9 @@ async function docsTableCreateFlow(context, args) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
       await docsFocusDocument(context)
-      prefix = (await docsWriteStart(context, baseline)).prefix
+      const position = await docsWriteStart(context, baseline, args)
+      prefix = position.prefix
+      suffix = position.suffix ?? []
       const reopened = await docsTableCreateGridOpen(context, args)
       await docsTableCreateNative(context, args, reopened)
     })
@@ -13500,7 +13987,9 @@ async function docsTableCreateFlow(context, args) {
     await timeDocsStage(context, 'mutateMs', async () => {
       invalidateDocsExportCache(context.initialUrl)
       await docsFocusDocument(context)
-      prefix = (await docsWriteStart(context, baseline)).prefix
+      const position = await docsWriteStart(context, baseline, args)
+      prefix = position.prefix
+      suffix = position.suffix ?? []
       let grid
       try {
         grid = await docsTableCreateGridOpen(context, args)
@@ -13513,11 +14002,11 @@ async function docsTableCreateFlow(context, args) {
         await docsTableCreateNative(context, args, grid)
       } else {
         try { await docsTableCreateGridDismiss(context) } catch {}
-        const direct = await docsTableCreateInPagePaste(context, args, baseline, prefix)
+        const direct = await docsTableCreateInPagePaste(context, args, baseline, { prefix, suffix })
         if (direct.handled) {
           directPaste = true
         } else {
-          const copied = await docsTableCreateClipboard(context, args, baseline, prefix)
+          const copied = await docsTableCreateClipboard(context, args, baseline, { prefix, suffix })
           restoreError = copied.restoreError
         }
       }
@@ -13534,7 +14023,7 @@ async function docsTableCreateFlow(context, args) {
       const actualHtml = await docsExport(context, 'table-create-verify', 'html')
       verifiedHtml = actualHtml
       actual = parseDocStructure(actualHtml)
-      verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml))
+      verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml), suffix)
       if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) break
       await context.driver.sleep(retryDelay)
       retryDelay = Math.min(2_000, retryDelay * 2)
@@ -13544,9 +14033,10 @@ async function docsTableCreateFlow(context, args) {
     seedDocsExportCache(context.initialUrl, 'html', verifiedHtml, 'verify', context.driver.now())
   }
   context.createVerification = verification
-  const leading = actual[prefix.length]
-  const tableOffset = leading?.kind === 'para' && !leading.text.trim() ? prefix.length + 1 : prefix.length
-  context.createTable = verification.ok ? verification.table : actual[tableOffset]?.kind === 'table' ? actual[tableOffset] : undefined
+  const middle = suffix.length > 0 ? actual.slice(prefix.length, actual.length - suffix.length) : actual.slice(prefix.length)
+  const leading = middle[0]
+  const tableOffset = leading?.kind === 'para' && !leading.text.trim() ? 1 : 0
+  context.createTable = verification.ok ? verification.table : middle[tableOffset]?.kind === 'table' ? middle[tableOffset] : undefined
   const details = {
     tableAction: 'create',
     status: verification?.ok ? 'completed' : 'failed',

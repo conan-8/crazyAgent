@@ -163,7 +163,7 @@ export function buildFullHeaderLines(result) {
   return [
     `tab ${tab.id ?? '?'} "${tab.title ?? ''}" ${tab.url ?? ''}`,
     regionGrid
-      ? `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; zoomed region loupe (${regionGrid.zoom ?? 1}x)`
+      ? `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; ${Number(result?.capture?.regionCount) > 1 ? `${result.capture.regionCount} zoomed region loupes` : `zoomed region loupe (${regionGrid.zoom ?? 1}x)`}`
         + (viewId === undefined ? '' : `; view #${viewId}`)
       : `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
         + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : '')

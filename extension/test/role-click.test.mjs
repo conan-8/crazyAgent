@@ -1316,3 +1316,83 @@ test('a pre-press hang before onPress reports ROLE_CLICK_STEP_TIMEOUT rather tha
     return true
   })
 })
+
+test('S4b roleClickProbe matches accessible visual picker buttons/options inside open .goog-menu submenus without leaking outside menus', t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    Node: globalThis.Node,
+    getComputedStyle: globalThis.getComputedStyle,
+    __crazyagentRoleClickIdentities: globalThis.__crazyagentRoleClickIdentities,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 }
+  globalThis.location = { href: 'https://docs.google.com/document/d/abc/edit' }
+  const win = { innerWidth: 1200, innerHeight: 800 }
+  win.top = win
+  globalThis.window = win
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', contentVisibility: 'visible', opacity: '1' })
+
+  const makeEl = ({ tag = 'div', attrs = {}, className = '', childNodes = [], parent = null, rect = { left: 0, top: 0, width: 100, height: 30 } }) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className,
+    isConnected: true,
+    hidden: false,
+    inert: false,
+    disabled: false,
+    isContentEditable: false,
+    parentElement: parent,
+    childNodes,
+    get children() { return this.childNodes.filter(c => c.nodeType === 1) },
+    getAttribute: name => (name in attrs ? attrs[name] : null),
+    hasAttribute: name => name in attrs,
+    getBoundingClientRect: () => ({ ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height }),
+    getRootNode: () => globalThis.document,
+    matches: sel => sel.split(',').some(part => {
+      const p = part.trim()
+      if (p === tag) return true
+      if (p.startsWith('.')) return className.split(/\s+/u).includes(p.slice(1))
+      return false
+    }),
+  })
+
+  const submenu = makeEl({ tag: 'div', attrs: { role: 'menu' }, className: 'goog-menu', rect: { left: 200, top: 100, width: 220, height: 140 } })
+  const plainCard = makeEl({ tag: 'div', attrs: { role: 'button', 'data-tooltip': 'Plain text' }, parent: submenu, rect: { left: 210, top: 110, width: 60, height: 80 } })
+  const dottedCard = makeEl({ tag: 'div', attrs: { role: 'option', 'aria-label': 'Dotted ►' }, parent: submenu, rect: { left: 280, top: 110, width: 60, height: 80 } })
+  const outsideBtn = makeEl({ tag: 'button', attrs: { 'aria-label': 'Outside button' }, rect: { left: 20, top: 20, width: 100, height: 30 } })
+  submenu.childNodes = [plainCard, dottedCard]
+
+  const all = [submenu, plainCard, dottedCard, outsideBtn]
+  globalThis.document = {
+    designMode: 'off',
+    querySelectorAll: () => all,
+    elementFromPoint: (x, y) => [plainCard, dottedCard, outsideBtn].find(el => {
+      const r = el.getBoundingClientRect()
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    }) ?? null,
+  }
+
+  // Visual picker button with data-tooltip inside .goog-menu matches menuitem request
+  const plain = roleClickProbe({ role: 'menuitem', name: 'Plain text' })
+  assert.equal(plain.ok, true)
+  assert.equal(plain.matches.length, 1)
+  assert.equal(plain.matches[0].name, 'Plain text')
+
+  // Visual picker option with trailing submenu arrow inside .goog-menu matches menuitem request
+  const dotted = roleClickProbe({ role: 'menuitem', name: 'Dotted' })
+  assert.equal(dotted.ok, true)
+  assert.equal(dotted.matches.length, 1)
+  assert.equal(dotted.matches[0].name, 'Dotted')
+
+  // Button OUTSIDE menu overlay NEVER matches a menuitem request
+  const leak = roleClickProbe({ role: 'menuitem', name: 'Outside button' })
+  assert.equal(leak.ok, true)
+  assert.equal(leak.matches.length, 0)
+})

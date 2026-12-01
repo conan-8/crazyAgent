@@ -1806,3 +1806,123 @@ test('Docs table create skips Insert > Table menu for >11-row tables and falls b
   assert.equal(smallRes.docs.verifiedCount, 4)
   assert.deepEqual(selectDocsTable(menuStuck.state.blocks).rows.map(r => r.map(c => c.text)), [['A', 'B'], ['C', 'D']])
 })
+
+test('S3a Docs table create supports after_text/before_text anchoring, verifies shifted suffix tables, and fails closed pre-mutation', async () => {
+  // 1) docsTableCreateVerification preserves suffix containing an existing table whose index shifts 1 -> 2
+  const baselineHtml = '<html><body><h1>Intro</h1><p>Afterward</p><table><tr><td>Old1</td><td>Old2</td></tr></table></body></html>'
+  const baselineBlocks = parseDocStructure(baselineHtml)
+  const prefix = baselineBlocks.slice(0, 1)
+  const suffix = baselineBlocks.slice(1)
+  const actualHtml = '<html><body><h1>Intro</h1><table><tr><td>New1</td><td>New2</td></tr></table><p></p><p>Afterward</p><table><tr><td>Old1</td><td>Old2</td></tr></table></body></html>'
+  const actualBlocks = parseDocStructure(actualHtml)
+  const ok = docsTableCreateVerification(prefix, 1, actualBlocks, { rows: 1, columns: 2, values: [['New1', 'New2']] }, new Map(), new Map(), suffix)
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+  assert.equal(ok.table.index, 1, 'newly inserted table before existing table receives index 1')
+
+  // Suffix collateral change fails closed as DOCS_TABLE_COLLATERAL
+  const damagedHtml = '<html><body><h1>Intro</h1><table><tr><td>New1</td><td>New2</td></tr></table><p>Changed!</p><table><tr><td>Old1</td><td>Old2</td></tr></table></body></html>'
+  const bad = docsTableCreateVerification(prefix, 1, parseDocStructure(damagedHtml), { rows: 1, columns: 2, values: [['New1', 'New2']] }, new Map(), new Map(), suffix)
+  assert.equal(bad.ok, false)
+  assert.equal(bad.code, 'DOCS_TABLE_COLLATERAL')
+  assert.match(bad.message, /suffix changed/)
+
+  // 2) End-to-end anchored HTML-paste table creation via after_text and before_text
+  const makeAnchoredTableFake = blocks => {
+    const fake = fakeDocs(blocks)
+    fake.state.caretBlockIndex = fake.state.blocks.length - 1
+    fake.state.pendingSide = undefined
+    const origKey = fake.io.dispatchTrustedKey
+    fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+      const key = spec.key.toLowerCase()
+      if (key === 'arrowright' && !fake.state.findOpen && fake.state.selection && fake.state.selection.entry?.tableIndex === undefined) {
+        const blockIdx = fake.state.blocks.indexOf(fake.state.selection.entry.block)
+        fake.state.caretBlockIndex = blockIdx
+        fake.state.pendingSide = 'after'
+        fake.state.selection = undefined
+        return
+      }
+      if (key === 'arrowleft' && !fake.state.findOpen && fake.state.selection && fake.state.selection.entry?.tableIndex === undefined) {
+        const blockIdx = fake.state.blocks.indexOf(fake.state.selection.entry.block)
+        fake.state.caretBlockIndex = blockIdx
+        fake.state.pendingSide = 'before'
+        fake.state.selection = undefined
+        return
+      }
+      if (key === 'arrowup' && fake.state.caretBlockIndex > 0) {
+        fake.state.caretBlockIndex -= 1
+        return
+      }
+      if (key === 'enter' && mask === 0 && !fake.state.findOpen) {
+        if (fake.state.pendingSide === 'after') {
+          fake.state.pendingSide = undefined
+          fake.state.blocks.splice(fake.state.caretBlockIndex + 1, 0, para(''))
+          fake.state.caretBlockIndex += 1
+          return
+        }
+        if (fake.state.pendingSide === 'before') {
+          fake.state.pendingSide = undefined
+          fake.state.blocks.splice(fake.state.caretBlockIndex, 0, para(''))
+          fake.state.caretBlockIndex += 1
+          return
+        }
+      }
+      if (key === 'v' && mask === 2) {
+        const inserted = parseDocStructure(`<html><body>${fake.state.clipboardHtml.html}</body></html>`)
+        fake.state.blocks.splice(fake.state.caretBlockIndex, 1, ...inserted, para(''))
+        let ti = 0
+        for (const b of fake.state.blocks) if (b.kind === 'table') b.index = ++ti
+        return
+      }
+      return origKey(tabId, spec, mask)
+    }
+    return fake
+  }
+
+  const afterFake = makeAnchoredTableFake([para('Section 1'), para('Section 2'), table([['OldA', 'OldB']])])
+  const afterRes = await docsTable({}, {
+    action: 'create',
+    after_text: 'Section 1',
+    rows: 2,
+    columns: 2,
+    values: [['H1', 'H2'], ['V1', 'V2']],
+    styles: [{ row: 1, bold: true }],
+  }, afterFake.io)
+  assert.equal(afterRes.docs.status, 'completed', JSON.stringify(afterRes.docs))
+  assert.equal(afterRes.docs.tableIndex, 1)
+  assert.equal(afterFake.state.blocks[0].text, 'Section 1')
+  assert.equal(afterFake.state.blocks[1].kind, 'table')
+  assert.equal(afterFake.state.blocks[3].text, 'Section 2')
+  assert.equal(afterFake.state.blocks[4].kind, 'table')
+  assert.equal(afterFake.state.blocks[4].rows[0][0].text, 'OldA')
+
+  // 3) Anchor inside a table or duplicate anchor fails closed BEFORE any mutation
+  const failFake = makeAnchoredTableFake([para('Dup'), para('Dup'), table([['InsideCell', 'B']])])
+  await assert.rejects(
+    () => docsTable({}, { action: 'create', after_text: 'Dup', rows: 2, columns: 2, styles: [{ row: 1, bold: true }] }, failFake.io),
+    error => error.code === 'DOCS_MATCH_NOT_UNIQUE' && error.mutationPossible === false && /no document mutation was sent/.test(error.message),
+  )
+  await assert.rejects(
+    () => docsTable({}, { action: 'create', before_text: 'InsideCell', rows: 2, columns: 2, styles: [{ row: 1, bold: true }] }, failFake.io),
+    error => error.code === 'DOCS_PARAGRAPH_UNMAPPABLE' && error.mutationPossible === false && /no document mutation was sent/.test(error.message),
+  )
+})
+
+test('S3c selectDocsTable enriches DOCS_TABLE_REQUIRED and DOCS_TABLE_NOT_FOUND with valid 1..N indices and previews', () => {
+  const blocks = [
+    table([['Name', 'Role'], ['Alice', 'Eng']], 1),
+    table([['Metric', 'Value', 'Notes'], ['P50', '120ms', 'ok'], ['P99', '400ms', 'ok']], 2),
+  ]
+  assert.throws(
+    () => selectDocsTable(blocks),
+    error => error.code === 'DOCS_TABLE_REQUIRED'
+      && /Available tables \(1\.\.2\):/.test(error.message)
+      && /1 \(2x2: "Name \| Role"\)/.test(error.message)
+      && /2 \(3x3: "Metric \| Value \| Notes"\)/.test(error.message),
+  )
+  assert.throws(
+    () => selectDocsTable(blocks, 5),
+    error => error.code === 'DOCS_TABLE_NOT_FOUND'
+      && /Available tables \(1\.\.2\):/.test(error.message)
+      && /1 \(2x2: "Name \| Role"\)/.test(error.message),
+  )
+})

@@ -5,14 +5,17 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import yaml from 'js-yaml'
 import {
+  baseEffortFor,
   buildLlmConfig,
   buildLlmPatch,
   fetchModels,
+  findModel,
   mapModel,
   normalizeReasoningEffort,
   normalizeSupportedEfforts,
   readLlmConfig,
   resolveRequestMaxTokens,
+  splitRoutingSuffix,
   validateApiKey,
   writeLlmConfig,
 } from '../openrouter.mjs'
@@ -126,8 +129,27 @@ test('buildLlmPatch targets the generated llm-pi-ai row and contains no key', ()
   assert.equal(provider.models[0].reasoningEfforts.low, 'low')
   assert.equal(provider.models[0].reasoningEfforts.off, 'none')
   assert.equal(provider.models[0].reasoningEfforts.minimal, 'minimal')
+  assert.equal(provider.models[0].reasoningEfforts.medium, 'medium')
+  assert.equal(provider.models[0].reasoningEfforts.high, 'high')
   assert.equal(provider.models[0].reasoningEfforts.xhigh, 'xhigh')
   assert.equal(provider.models[0].reasoningEfforts.max, 'max')
+
+  // Keep all seven canonical levels on the wire (including minimal/medium) until
+  // the S0 OpenRouter effort probe settles how undeclared levels behave on 1017.
+  const dsModel = mapModel({
+    ...RAW_VISION,
+    id: 'deepseek/deepseek-v4.1-flash-1017',
+    reasoning: { mandatory: false, supported_efforts: ['none', 'low', 'high', 'max'] },
+  })
+  const dsPatch = yaml.load(buildLlmPatch(buildLlmConfig('https://openrouter.ai/api/v1', dsModel, 'auto')))
+  assert.equal(dsPatch[0].config.providers.openrouter.models[0].reasoningEfforts.minimal, 'minimal')
+  assert.equal(dsPatch[0].config.providers.openrouter.models[0].reasoningEfforts.medium, 'medium')
+  assert.equal(dsPatch[0].config.providers.openrouter.models[0].reasoningEfforts.off, 'none')
+  assert.equal(baseEffortFor('auto'), 'low')
+  assert.equal(baseEffortFor('medium'), 'medium')
+  assert.equal(baseEffortFor('minimal'), 'minimal')
+  assert.equal(baseEffortFor('off'), 'off')
+  assert.equal(baseEffortFor('high'), 'high')
 })
 
 test('llm config persists non-secret model metadata', async t => {
@@ -178,4 +200,31 @@ test('normalizeReasoningEffort accepts extended explicit levels', () => {
   }
   assert.equal(normalizeReasoningEffort('MAX'), 'max')
   assert.equal(normalizeReasoningEffort('unknown'), 'auto')
+})
+
+test('findModel resolves OpenRouter :nitro/:floor/:online routing suffixes while preserving base capabilities', () => {
+  assert.deepEqual(splitRoutingSuffix('deepseek/deepseek-v4.1-flash-1017:nitro'), {
+    baseId: 'deepseek/deepseek-v4.1-flash-1017',
+    suffix: ':nitro',
+  })
+  assert.deepEqual(splitRoutingSuffix('vendor/model:free'), {
+    baseId: 'vendor/model:free',
+    suffix: undefined,
+  })
+  const base = mapModel({
+    ...RAW_VISION,
+    id: 'deepseek/deepseek-v4.1-flash-1017',
+    name: 'DeepSeek V4.1 Flash 1017',
+    reasoning: { mandatory: false, supported_efforts: ['none', 'low', 'high', 'max'] },
+  })
+  const resolved = findModel([base], 'deepseek/deepseek-v4.1-flash-1017:nitro')
+  assert.ok(resolved)
+  assert.equal(resolved.id, 'deepseek/deepseek-v4.1-flash-1017:nitro')
+  assert.equal(resolved.name, 'DeepSeek V4.1 Flash 1017 (nitro)')
+  assert.deepEqual(resolved.reasoningEfforts, ['off', 'low', 'high', 'max'])
+  assert.deepEqual(resolved.pricing, base.pricing)
+  assert.equal(findModel([base], 'deepseek/unknown:nitro'), undefined)
+
+  const patch = yaml.load(buildLlmPatch(buildLlmConfig('https://openrouter.ai/api/v1', resolved, 'auto')))
+  assert.equal(patch[0].config.providers.openrouter.models[0].id, 'deepseek/deepseek-v4.1-flash-1017:nitro')
 })

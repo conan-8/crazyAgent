@@ -216,3 +216,29 @@ test('Docs structure decodes Google Docs typographic, math, Greek, and Latin nam
   assert.equal(blocks[1].text, 'Parts: pump (List A) · LCD (List A) · button (List B)')
   assert.equal(formatOutline(blocks), 'P: Teacher Feedback — Proposal Draft Marked\nP: Parts: pump (List A) · LCD (List A) · button (List B)')
 })
+
+test('S3b docs structure parses vertical-align superscript/subscript, sup/sub tags, and paragraph text-align', () => {
+  const html = '<html><head><style>'
+    + 'p{text-align:left;font-family:"Arial";font-size:11pt}'
+    + '.c_sup{vertical-align:super}.c_sub{vertical-align:sub}.c_base{vertical-align:baseline}'
+    + '.c_center{text-align:center}.c_right{text-align:right}.c_just{text-align:justify}'
+    + '</style></head><body>'
+    + '<p class="c_center"><span>H</span><span class="c_sub">2</span><span>O and E=mc</span><span class="c_sup">2</span></p>'
+    + '<p class="c_right"><sup>up</sup><sub>down</sub><span class="c_sup"><span class="c_base">flat</span></span></p>'
+    + '<p class="c_just"><span>Justified</span></p>'
+    + '<p><span>Default left</span></p>'
+    + '</body></html>'
+  const blocks = parseDocStructure(html)
+  assert.equal(blocks[0].align, 'center')
+  assert.equal(blocks[0].runs[1].text, '2')
+  assert.equal(blocks[0].runs[1].subscript, true)
+  assert.equal(blocks[0].runs[3].text, '2')
+  assert.equal(blocks[0].runs[3].superscript, true)
+  assert.equal(blocks[1].align, 'right')
+  assert.equal(blocks[1].runs[0].superscript, true)
+  assert.equal(blocks[1].runs[1].subscript, true)
+  assert.equal(blocks[1].runs[2].superscript, undefined)
+  assert.equal(blocks[1].runs[2].subscript, undefined)
+  assert.equal(blocks[2].align, 'justify')
+  assert.equal(blocks[3].align, undefined, 'default left align omits redundant align property')
+})

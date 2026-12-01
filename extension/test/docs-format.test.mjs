@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
+import { planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
 import { parseDocStructure, parseInheritedTextMarks } from '../sidepanel/docs-structure.js'
 
 const NORMAL = {
@@ -496,4 +496,77 @@ test('Docs format verification reads a heading weight that Docs left to the elem
   const html = exportHtml('.c23{font-size:20pt}', '<h1 class="c2"><span class="c23">Section Three</span></h1>')
   const result = verifyExports(html, html, [{ text: 'Section Three', bold: true, font_size: 20 }])
   assert.equal(result.ok, true, JSON.stringify(result))
+})
+
+test('S3b Docs format validates and verifies strikethrough, superscript, subscript, align, and link with collateral guards', () => {
+  // 1) Validation guards: conflicting superscript+subscript, unsafe links, align conflict on same paragraph
+  assert.throws(
+    () => validateDocsFormatEdits([{ text: 'x', superscript: true, subscript: true }]),
+    e => e.code === 'DOCS_FORMAT_CONFLICTING_ATTRIBUTES',
+  )
+  assert.throws(
+    () => validateDocsFormatEdits([{ text: 'x', link: 'javascript:alert(1)' }]),
+    e => e.code === 'DOCS_FORMAT_INVALID_ATTRIBUTE',
+  )
+  assert.throws(
+    () => validateDocsFormatEdits([{ text: 'x', align: 'diagonal' }]),
+    e => e.code === 'DOCS_FORMAT_INVALID_ATTRIBUTE',
+  )
+  const conflictDoc = parseDocStructure('<p><span>alpha beta</span></p>')
+  assert.throws(
+    () => planDocsFormatEdits(conflictDoc, [{ text: 'alpha', align: 'center' }, { text: 'beta', align: 'right' }]),
+    e => e.code === 'DOCS_FORMAT_ALIGN_CONFLICT',
+  )
+
+  // 2) Strikethrough, superscript, subscript, align, and link verify cleanly (including automatic link color/underline + URL origin slash normalization)
+  const baselineHtml = exportHtml(
+    `.c0{${FULL_ROBOTO}}`,
+    '<p><span class="c0">Delete old, visit Docs Site, H2O, x2, and keep intact.</span></p>'
+    + '<p><span class="c0">Centered line</span></p>',
+  )
+  const finalHtml = exportHtml(
+    `.c0{${FULL_ROBOTO}}.cs{text-decoration:line-through}.cl{color:#1155cc;text-decoration:underline}.csub{vertical-align:sub}.csup{vertical-align:super}.cc{text-align:center}`,
+    '<p><span class="c0">Delete </span><span class="c0 cs">old</span><span class="c0">, visit </span>'
+    + '<span class="c0 cl"><a href="https://www.google.com/url?q=https://example.com/&sa=D">Docs Site</a></span>'
+    + '<span class="c0">, H</span><span class="c0 csub">2</span><span class="c0">O, x</span>'
+    + '<span class="c0 csup">2</span><span class="c0">, and keep intact.</span></p>'
+    + '<p class="cc"><span class="c0">Centered line</span></p>',
+  )
+  const edits = [
+    { text: 'old', strikethrough: true },
+    { text: 'Docs Site', link: 'https://example.com' },
+    { text: '2', occurrence: 1, subscript: true },
+    { text: '2', occurrence: 2, superscript: true },
+    { text: 'Centered line', align: 'center' },
+  ]
+  const verified = verifyExports(baselineHtml, finalHtml, edits)
+  assert.equal(verified.ok, true, JSON.stringify(verified))
+
+  // 3) Unrequested alignment change on another paragraph fails closed as collateral
+  const badAlignHtml = exportHtml(
+    `.c0{${FULL_ROBOTO}}.cr{text-align:right}.cc{text-align:center}`,
+    '<p class="cr"><span class="c0">Delete old, visit Docs Site, H2O, x2, and keep intact.</span></p>'
+    + '<p class="cc"><span class="c0">Centered line</span></p>',
+  )
+  const alignCol = verifyExports(baselineHtml, badAlignHtml, [{ text: 'Centered line', align: 'center' }])
+  assert.equal(alignCol.ok, false)
+  assert.equal(alignCol.failure.code, 'DOCS_FORMAT_COLLATERAL')
+  assert.equal(alignCol.failure.attribute, 'align')
+
+  // 4) Switching subscript -> superscript allows automatic subscript clearing without collateral failure
+  const subBase = exportHtml(`.c0{${FULL_ROBOTO}}.csub{vertical-align:sub}`, '<p><span class="c0">x</span><span class="c0 csub">2</span></p>')
+  const supFinal = exportHtml(`.c0{${FULL_ROBOTO}}.csup{vertical-align:super}`, '<p><span class="c0">x</span><span class="c0 csup">2</span></p>')
+  const switched = verifyExports(subBase, supFinal, [{ text: '2', superscript: true }])
+  assert.equal(switched.ok, true, JSON.stringify(switched))
+
+  // 5) Wrong link destination fails target verification
+  const wrongLinkHtml = exportHtml(
+    `.c0{${FULL_ROBOTO}}.cl{color:#1155cc;text-decoration:underline}`,
+    '<p><span class="c0">Delete old, visit </span><span class="c0 cl"><a href="https://wrong.example/">Docs Site</a></span><span class="c0">, H2O, x2, and keep intact.</span></p>'
+    + '<p><span class="c0">Centered line</span></p>',
+  )
+  const wrongLink = verifyExports(baselineHtml, wrongLinkHtml, [{ text: 'Docs Site', link: 'https://example.com' }])
+  assert.equal(wrongLink.ok, false)
+  assert.equal(wrongLink.failure.code, 'DOCS_FORMAT_VERIFY_FAILED')
+  assert.equal(wrongLink.failure.attribute, 'link')
 })

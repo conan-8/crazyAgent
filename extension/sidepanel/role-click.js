@@ -170,7 +170,9 @@ export function roleClickProbe(request) {
       if (text) return text
       const alt = normalize(element.getAttribute('alt'))
       if (alt) return alt
-      return normalize(element.getAttribute('title'))
+      const title = normalize(element.getAttribute('title'))
+      if (title) return title
+      return normalize(element.getAttribute('data-tooltip'))
     }
     const roleFor = element => {
       const explicit = normalize(element.getAttribute('role')).toLowerCase()
@@ -312,7 +314,9 @@ export function roleClickProbe(request) {
     }
     collect(document)
     const rawMatches = []
+    const rawMenuPickerMatches = []
     const rawNextMatches = []
+    const rawNextMenuPickerMatches = []
     let surfaceCount = 0
     for (const element of elements) {
       const role = roleFor(element)
@@ -321,15 +325,36 @@ export function roleClickProbe(request) {
         const box = element.getBoundingClientRect()
         if (!hidden(element) && box.width > 0 && box.height > 0) surfaceCount += 1
       }
+      const isMenuPickerRole = role === 'option' || role === 'button'
       const wanted = role === request.role
+      const wantedPicker = !wanted && request.role === 'menuitem' && isMenuPickerRole
       const wantedNext = request.next && role === request.next.role
-      if (!wanted && !wantedNext) continue
+      const wantedNextPicker = Boolean(request.next && !wantedNext && request.next.role === 'menuitem' && isMenuPickerRole)
+      if (!wanted && !wantedPicker && !wantedNext && !wantedNextPicker) continue
       if (!element.isConnected || hidden(element)) continue
-      const name = accessibleName(element)
+      let inMenubar = false
+      let inMenuOverlay = false
       const menuitemRole = role === 'menuitem' || role === 'menuitemcheckbox' || role === 'menuitemradio'
+      if (menuitemRole || isMenuPickerRole) {
+        for (let cur = composedParent(element); cur; cur = composedParent(cur)) {
+          const curRole = normalize(cur.getAttribute?.('role')).toLowerCase()
+          if (curRole === 'menubar') {
+            inMenubar = true
+            break
+          }
+          if (curRole === 'menu' || curRole === 'listbox' || safeMatches(cur, '.goog-menu')) {
+            inMenuOverlay = true
+          }
+        }
+      }
+      const allowPicker = wantedPicker && inMenuOverlay
+      const allowNextPicker = wantedNextPicker && inMenuOverlay
+      if (!wanted && !allowPicker && !wantedNext && !allowNextPicker) continue
+      const name = accessibleName(element)
       const hasExplicitAria = Boolean(normalize(element.getAttribute('aria-label')) || normalize(element.getAttribute('aria-labelledby')))
-      const visibleText = menuitemRole && !hasExplicitAria ? normalize(element.innerText) : ''
-      const cleanMenuText = menuitemRole && !hasExplicitAria ? normalize(textFor(element, new Set(), true)) : ''
+      const menuLike = menuitemRole || inMenuOverlay
+      const visibleText = menuLike && !hasExplicitAria ? normalize(element.innerText) : ''
+      const cleanMenuText = menuLike && !hasExplicitAria ? normalize(textFor(element, new Set(), true)) : ''
       const stripMenuSuffixes = value => value
         .replace(/\s*[►▸›]+$/u, '')
         .replace(/\s+(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|Meta)\+|(?:[⌘⌥⇧⌃]+))[A-Za-z0-9F/+?.,;'"[\]\\`~=-]+$/u, '')
@@ -337,7 +362,7 @@ export function roleClickProbe(request) {
       const stripMenuBadges = value => value.replace(/\s+(?:Updated|New|Premium|Beta)$/u, '').trim()
       const nameMatches = wantedName => {
         if (name === wantedName) return true
-        if (!menuitemRole) return false
+        if (!menuLike) return false
         const candidates = [name]
         if (visibleText && !candidates.includes(visibleText)) candidates.push(visibleText)
         if (cleanMenuText && !candidates.includes(cleanMenuText)) candidates.push(cleanMenuText)
@@ -352,23 +377,9 @@ export function roleClickProbe(request) {
         }
         return false
       }
-      const matchesCurrent = wanted && nameMatches(request.name)
-      const matchesNext = wantedNext && nameMatches(request.next.name)
+      const matchesCurrent = (wanted || allowPicker) && nameMatches(request.name)
+      const matchesNext = (wantedNext || allowNextPicker) && nameMatches(request.next.name)
       if (!matchesCurrent && !matchesNext) continue
-      let inMenubar = false
-      let inMenuOverlay = false
-      if (role === 'menuitem' || menuitemRole || role === 'option') {
-        for (let cur = composedParent(element); cur; cur = composedParent(cur)) {
-          const curRole = normalize(cur.getAttribute?.('role')).toLowerCase()
-          if (curRole === 'menubar') {
-            inMenubar = true
-            break
-          }
-          if (curRole === 'menu' || curRole === 'listbox' || safeMatches(cur, '.goog-menu')) {
-            inMenuOverlay = true
-          }
-        }
-      }
       const hasPopup = normalize(element.getAttribute('aria-haspopup')).toLowerCase()
       const submenuTrigger = role === 'menuitem' && !inMenubar && (
         hasPopup === 'true'
@@ -407,8 +418,14 @@ export function roleClickProbe(request) {
         ...(submenuTrigger ? { submenuTrigger: true } : {}),
         state: stateFor(element),
       }
-      if (matchesCurrent) rawMatches.push({ element, item: { ...result, name: request.name } })
-      if (matchesNext) rawNextMatches.push({ element, item: { ...result, name: request.next.name } })
+      if (matchesCurrent) {
+        if (wanted) rawMatches.push({ element, item: { ...result, name: request.name } })
+        else rawMenuPickerMatches.push({ element, item: { ...result, name: request.name } })
+      }
+      if (matchesNext) {
+        if (wantedNext) rawNextMatches.push({ element, item: { ...result, name: request.next.name } })
+        else rawNextMenuPickerMatches.push({ element, item: { ...result, name: request.next.name } })
+      }
     }
     // If a Web Component shadow host (e.g. <sl-button role="button">) and its
     // own direct shadow control (<button>) both match, keep the inner control
@@ -421,8 +438,8 @@ export function roleClickProbe(request) {
       }
       return list.filter(entry => !hostsWithInner.has(entry.element)).map(entry => entry.item)
     }
-    const matches = dedupeShadowHosts(rawMatches)
-    const nextMatches = dedupeShadowHosts(rawNextMatches)
+    const matches = dedupeShadowHosts(rawMatches.length > 0 ? rawMatches : rawMenuPickerMatches)
+    const nextMatches = dedupeShadowHosts(rawNextMatches.length > 0 ? rawNextMatches : rawNextMenuPickerMatches)
     return { ok: true, url: location.href, matches, nextMatches, surfaceCount }
   } catch (error) {
     return {

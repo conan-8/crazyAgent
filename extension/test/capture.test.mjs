@@ -126,3 +126,32 @@ test('capture geometry drift names any resize, scale, pinch zoom, or document sc
   assert.equal(captureGeometryDrift(expected, undefined), 'the viewport could not be measured')
   assert.equal(captureGeometryDrift(expected, { ...same, width: 0 }), 'the viewport could not be measured')
 })
+
+test('S4a screenshot args parse multi-region regions[] and enforce limits and exclusions', () => {
+  const parsed = parseScreenshotArgs({
+    regions: [
+      { x: 10, y: 20, width: 100, height: 80 },
+      { x: 200, y: 40, width: 120, height: 60 },
+    ],
+    space: 'css',
+  })
+  assert.equal(parsed.scope, 'region')
+  assert.equal(parsed.region, undefined)
+  assert.deepEqual(parsed.regions, [
+    { x: 10, y: 20, width: 100, height: 80 },
+    { x: 200, y: 40, width: 120, height: 60 },
+  ])
+  assert.equal(parsed.space, 'css')
+
+  const rejected = [
+    [{ region: { x: 0, y: 0, width: 10, height: 10 }, regions: [{ x: 0, y: 0, width: 10, height: 10 }] }, 'BAD_REGION'],
+    [{ regions: [] }, 'BAD_REGION'],
+    [{ regions: Array.from({ length: 7 }, () => ({ x: 0, y: 0, width: 10, height: 10 })) }, 'BAD_REGION'],
+    [{ regions: [{ x: 0, y: 0, width: 10, height: 10 }], to_clipboard: true }, 'BAD_REGION'],
+    [{ scope: 'viewport', regions: [{ x: 0, y: 0, width: 10, height: 10 }] }, 'BAD_REGION'],
+    [{ regions: [{ x: 0, y: 0, width: 0, height: 10 }] }, 'BAD_REGION'],
+  ]
+  for (const [args, code] of rejected) {
+    assert.throws(() => parseScreenshotArgs(args), error => error.code === code, JSON.stringify(args))
+  }
+})

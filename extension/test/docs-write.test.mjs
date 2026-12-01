@@ -51,6 +51,11 @@ function exportHtml(blocks, options = {}) {
       index += 1
       continue
     }
+    if (block.kind === 'hr') {
+      body.push('<hr>')
+      index += 1
+      continue
+    }
     if (block.style !== 'LI') {
       const tag = block.style === 'P' || block.style === 'TITLE' || block.style === 'SUBTITLE' ? 'p' : block.style.toLowerCase()
       const className = block.style === 'TITLE' ? ' class="title"' : block.style === 'SUBTITLE' ? ' class="subtitle"' : ''
@@ -1105,4 +1110,333 @@ test('Docs write allows single-line whitespace inline runs between styled runs w
     () => runWrite(blankOnly, [{ runs: [{ text: ' ' }, { text: '  ' }] }]),
     error => error.code === 'DOCS_BAD_DOCS_BLOCKS' && /runs must contain non-whitespace text/.test(error.message),
   )
+})
+
+function fakeAnchoredWrite(initialBlocks, options = {}) {
+  const base = fakeWrite({ blocks: initialBlocks, ...options })
+  const state = base.state
+  state.caretIndex = state.blocks.length - 1
+  state.findOpen = false
+  state.findQuery = ''
+  state.findMatches = []
+  state.findCurrent = 0
+  state.selectedBlockIndex = undefined
+  state.selectedText = undefined
+  state.selectionCollapsed = true
+  state.pendingAnchorSide = undefined
+
+  const findMatchesFor = query => {
+    if (!query) return []
+    const needle = query.toLowerCase()
+    const matches = []
+    for (let i = 0; i < state.blocks.length; i += 1) {
+      const b = state.blocks[i]
+      if (b.kind !== 'para') continue
+      const hay = b.text.toLowerCase()
+      let pos = hay.indexOf(needle)
+      while (pos >= 0) {
+        matches.push({ blockIndex: i, text: b.text.slice(pos, pos + query.length) })
+        pos = hay.indexOf(needle, pos + needle.length)
+      }
+    }
+    return matches
+  }
+
+  const origRun = base.io.runInTab
+  const origKey = base.io.dispatchTrustedKey
+  const origInsert = base.io.insertTrustedText
+  const origClick = base.io.trustedClick
+
+  base.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'find') {
+      const total = state.findMatches.length
+      return {
+        ok: true,
+        open: state.findOpen,
+        enabled: state.findOpen,
+        focused: state.findOpen,
+        value: state.findQuery,
+        match: {
+          current: total > 0 ? state.findCurrent : 0,
+          total,
+          text: `${total > 0 ? state.findCurrent : 0} of ${total}`,
+        },
+      }
+    }
+    if (command === 'setFind') {
+      state.findQuery = args.value
+      state.findMatches = findMatchesFor(args.value)
+      state.findCurrent = state.findMatches.length > 0 ? 1 : 0
+      return { ok: true, readback: true, value: state.findQuery }
+    }
+    if (command === 'documentSelection') {
+      return {
+        ok: true,
+        present: true,
+        collapsed: state.selectionCollapsed,
+        text: state.selectionCollapsed ? '' : (state.selectedText ?? ''),
+      }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+
+  base.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+    const key = spec.key.toLowerCase()
+    if (mask === 2 && key === 'f') {
+      state.findOpen = true
+      return
+    }
+    if (state.findOpen) {
+      if (key === 'enter') {
+        const total = state.findMatches.length
+        if (total > 0) {
+          state.findCurrent = mask === 8
+            ? (state.findCurrent - 2 + total) % total + 1
+            : state.findCurrent % total + 1
+        }
+        return
+      }
+      if (key === 'escape') {
+        state.findOpen = false
+        const hit = state.findMatches[state.findCurrent - 1]
+        if (hit) {
+          state.selectedBlockIndex = hit.blockIndex
+          state.selectedText = state.blocks[hit.blockIndex].text
+          state.selectionCollapsed = false
+        }
+        return
+      }
+    }
+    if (key === 'arrowright' && !state.selectionCollapsed && state.selectedBlockIndex !== undefined) {
+      state.caretIndex = state.selectedBlockIndex
+      state.pendingAnchorSide = 'after'
+      state.selectionCollapsed = true
+      state.selectedText = undefined
+      return
+    }
+    if (key === 'arrowleft' && !state.selectionCollapsed && state.selectedBlockIndex !== undefined) {
+      state.caretIndex = state.selectedBlockIndex
+      state.pendingAnchorSide = 'before'
+      state.selectionCollapsed = true
+      state.selectedText = undefined
+      return
+    }
+    if (key === 'arrowup' && state.caretIndex > 0) {
+      state.caretIndex -= 1
+      const landed = state.blocks[state.caretIndex]
+      if (landed?.kind === 'para') {
+        state.paragraphStyle = landed.style === 'P' || landed.style === 'LI' ? 'Normal text'
+          : landed.style === 'TITLE' ? 'Title'
+            : landed.style === 'SUBTITLE' ? 'Subtitle'
+              : `Heading ${landed.style.slice(1)}`
+      }
+      return
+    }
+    if (key === 'enter' && mask === 0 && !state.fontSizeFocused && !state.hexFocused) {
+      const cur = state.blocks[state.caretIndex]
+      if (state.pendingAnchorSide === 'before') {
+        state.pendingAnchorSide = undefined
+        const newBlock = cur?.style === 'LI'
+          ? item('', cur.ordered, undefined, { ...NORMAL })
+          : para('', cur?.style && !['P', 'LI'].includes(cur.style) ? cur.style : 'P', { ...NORMAL })
+        state.blocks.splice(state.caretIndex, 0, newBlock)
+        // Caret stays on the shifted anchor block until ArrowUp moves it into the new empty block.
+        state.caretIndex += 1
+        return
+      }
+      if (state.pendingAnchorSide === 'after') {
+        state.pendingAnchorSide = undefined
+        if (cur?.style === 'LI') {
+          state.blocks.splice(state.caretIndex + 1, 0, item('', cur.ordered, undefined, { ...NORMAL }))
+        } else {
+          state.blocks.splice(state.caretIndex + 1, 0, para('', 'P', { ...NORMAL }))
+        }
+        state.caretIndex += 1
+        return
+      }
+      if (cur?.style === 'LI' && !cur.text) {
+        state.blocks[state.caretIndex] = para('', 'P', { ...NORMAL })
+        state.listMode = undefined
+        state.numbered = false
+        state.bulleted = false
+        state.checklist = false
+        return
+      }
+      state.blocks.splice(state.caretIndex + 1, 0, para('', 'P', { ...NORMAL }))
+      state.caretIndex += 1
+      return
+    }
+    return origKey(tabId, spec, mask)
+  }
+
+  base.io.insertTrustedText = async (tabId, text) => {
+    if (state.hexFocused || state.fontSizeFocused) return origInsert(tabId, text)
+    const cur = state.blocks[state.caretIndex]
+    const format = {
+      font: state.font,
+      fontSize: state.fontSize,
+      bold: state.bold,
+      italic: state.italic,
+      underline: state.underline,
+      strike: false,
+      color: state.color,
+      highlight: state.highlight,
+    }
+    if (cur?.style === 'P' && !cur.text) {
+      cur.text = text
+      cur.style = state.paragraphStyle === 'Normal text' ? 'P' : state.paragraphStyle === 'Title' ? 'TITLE' : state.paragraphStyle === 'Subtitle' ? 'SUBTITLE' : `H${state.paragraphStyle.slice(-1)}`
+      cur.format = format
+      cur.runsData = [{ text, format }]
+    } else if (cur) {
+      cur.runsData ??= [{ text: cur.text, format: cur.format }]
+      cur.text += text
+      cur.format = format
+      cur.runsData.push({ text, format })
+    }
+  }
+
+  base.io.trustedClick = async (tabId, x, y) => {
+    if (x === 101) {
+      state.paragraphStyle = state.requestedStyle
+      const cur = state.blocks[state.caretIndex]
+      if (cur?.style !== 'LI' && !cur?.text) {
+        cur.style = state.paragraphStyle === 'Normal text' ? 'P' : state.paragraphStyle === 'Title' ? 'TITLE' : state.paragraphStyle === 'Subtitle' ? 'SUBTITLE' : `H${state.paragraphStyle.slice(-1)}`
+      }
+      state.styleMenuOpen = false
+      return
+    }
+    return origClick(tabId, x, y)
+  }
+
+  return base
+}
+
+test('S3a Docs write supports after_text, before_text, occurrence, and verifies preserved prefix and suffix', async () => {
+  // 1) after_text inserts between H1 and trailing P without disturbing either
+  const after = fakeAnchoredWrite([para('Intro', 'H1'), para('Trailing section')])
+  const afterRes = await docsWrite({}, {
+    action: 'write',
+    after_text: 'Intro',
+    blocks: [{ text: 'Inserted paragraph', bold: true }, { text: 'Second line' }],
+  }, after.io)
+  assert.equal(afterRes.docs.status, 'completed', JSON.stringify(afterRes.docs))
+  assert.equal(afterRes.docs.verifiedCount, 2)
+  assert.deepEqual(after.state.blocks.map(b => `${b.style}:${b.text}`), [
+    'H1:Intro',
+    'P:Inserted paragraph',
+    'P:Second line',
+    'P:Trailing section',
+  ])
+  assert.equal(afterRes.docs.outline, 'P: **Inserted paragraph**\nP: Second line')
+
+  // 2) before_text inserts before a heading and preserves prefix + suffix
+  const before = fakeAnchoredWrite([para('Opening'), para('Conclusion', 'H2')])
+  const beforeRes = await docsWrite({}, {
+    action: 'write',
+    before_text: 'Conclusion',
+    blocks: [{ text: 'Bridge paragraph' }],
+  }, before.io)
+  assert.equal(beforeRes.docs.status, 'completed', JSON.stringify(beforeRes.docs))
+  assert.deepEqual(before.state.blocks.map(b => `${b.style}:${b.text}`), [
+    'P:Opening',
+    'P:Bridge paragraph',
+    'H2:Conclusion',
+  ])
+
+  // 3) after_text on a list item exits the list cleanly before writing
+  const afterList = fakeAnchoredWrite([item('First bullet', false, undefined), para('Closing')])
+  const afterListRes = await docsWrite({}, {
+    action: 'write',
+    after_text: 'First bullet',
+    blocks: [{ text: 'Post-list note' }],
+  }, afterList.io)
+  assert.equal(afterListRes.docs.status, 'completed', JSON.stringify(afterListRes.docs))
+  assert.deepEqual(afterList.state.blocks.map(b => `${b.style}:${b.text}`), [
+    'LI:First bullet',
+    'P:Post-list note',
+    'P:Closing',
+  ])
+
+  // 4) Duplicate anchor fails closed without occurrence, succeeds with explicit occurrence
+  const dup = fakeAnchoredWrite([para('Repeated heading'), para('Alpha'), para('Repeated heading'), para('Beta')])
+  await assert.rejects(
+    () => docsWrite({}, { action: 'write', after_text: 'Repeated heading', blocks: [{ text: 'Inserted' }] }, dup.io),
+    error => error.code === 'DOCS_MATCH_NOT_UNIQUE',
+  )
+  assert.equal(dup.state.blocks.length, 4, 'duplicate anchor refusal sends no mutation')
+
+  const dupOk = await docsWrite({}, {
+    action: 'write',
+    after_text: 'Repeated heading',
+    occurrence: 2,
+    blocks: [{ text: 'After second' }],
+  }, dup.io)
+  assert.equal(dupOk.docs.status, 'completed', JSON.stringify(dupOk.docs))
+  assert.deepEqual(dup.state.blocks.map(b => b.text), ['Repeated heading', 'Alpha', 'Repeated heading', 'After second', 'Beta'])
+
+  // 5) Suffix collateral change fails verification as DOCS_WRITE_COLLATERAL
+  const collateral = fakeAnchoredWrite([para('Anchor'), para('Keep intact')], {
+    transformVerifyBlocks: (blocks, exportNum) => exportNum > 2
+      ? blocks.map(b => b.text === 'Keep intact' ? { ...b, text: 'Corrupted', runsData: [{ text: 'Corrupted', format: b.format }] } : b)
+      : blocks,
+  })
+  const colRes = await docsWrite({}, {
+    action: 'write',
+    after_text: 'Anchor',
+    blocks: [{ text: 'Middle' }],
+  }, collateral.io)
+  assert.equal(colRes.docs.status, 'failed')
+  assert.equal(colRes.docs.failure.code, 'DOCS_WRITE_COLLATERAL')
+  assert.match(colRes.docs.failure.message, /Content after the insertion position changed/)
+
+  // 5b) Suffix drift during positioning fails before any blocks are typed (DOCS_WRITE_POSITION)
+  const posDrift = fakeAnchoredWrite([para('Anchor'), para('Keep intact')], {
+    transformVerifyBlocks: blocks => blocks.map(b => b.text === 'Keep intact' ? { ...b, text: 'Shifted', runsData: [{ text: 'Shifted', format: b.format }] } : b),
+  })
+  await assert.rejects(
+    () => docsWrite({}, { action: 'write', after_text: 'Anchor', blocks: [{ text: 'Never typed' }] }, posDrift.io),
+    error => error.code === 'DOCS_WRITE_POSITION',
+  )
+
+  // 6) Validation rejects conflicting/orphan anchor arguments before browser access
+  await assert.rejects(
+    () => docsWrite({}, { action: 'write', after_text: 'A', before_text: 'B', blocks: [{ text: 'X' }] }, after.io),
+    error => error.code === 'DOCS_BAD_DOCS_BLOCKS' && /both after_text and before_text/.test(error.message),
+  )
+  await assert.rejects(
+    () => docsWrite({}, { action: 'write', occurrence: 1, blocks: [{ text: 'X' }] }, after.io),
+    error => error.code === 'DOCS_BAD_DOCS_BLOCKS' && /occurrence requires after_text or before_text/.test(error.message),
+  )
+})
+
+test('S3c Docs write inserts and export-verifies {horizontal_line:true} via Insert > Horizontal line', async () => {
+  const fake = fakeWrite({ blocks: [para('')] })
+  let insertMenuOpen = false
+  const origRun = fake.io.runInTab
+  const origClick = fake.io.trustedClick
+  fake.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'insertMenu') return { ok: true, present: true, disabled: false, point: { x: 80, y: 12 } }
+    if (command === 'tableMenuItem' && args?.name === 'Horizontal line') {
+      return { ok: true, present: insertMenuOpen, disabled: false, point: insertMenuOpen ? { x: 85, y: 90 } : undefined }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+  fake.io.trustedClick = async (tabId, x, y) => {
+    if (x === 80) { insertMenuOpen = true; return }
+    if (x === 85 && insertMenuOpen) {
+      insertMenuOpen = false
+      fake.state.blocks.push({ kind: 'hr' }, para(''))
+      return
+    }
+    return origClick(tabId, x, y)
+  }
+
+  const res = await runWrite(fake, [
+    { text: 'Above the rule', paragraph_style: 'Heading 1' },
+    { horizontal_line: true },
+    { text: 'Below the rule' },
+  ])
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 3)
+  assert.equal(res.docs.outline, 'H1: Above the rule\n— horizontal line —\nP: Below the rule')
 })

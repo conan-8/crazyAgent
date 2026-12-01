@@ -1149,6 +1149,9 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   assert.match(DOCS_MODE_GUIDANCE, /list:"numbered"\|"bulleted"\|"checklist"/)
   assert.match(DOCS_MODE_GUIDANCE, /\{text,checked\}/)
   assert.match(DOCS_MODE_GUIDANCE, /\{page_break:true\}/)
+  assert.match(DOCS_MODE_GUIDANCE, /\{horizontal_line:true\}/)
+  assert.match(DOCS_MODE_GUIDANCE, /after_text\/before_text/)
+  assert.doesNotMatch(DOCS_MODE_GUIDANCE, /does not insert elsewhere/i)
   assert.match(DOCS_MODE_GUIDANCE, /Never send blank:false/)
   assert.match(DOCS_MODE_GUIDANCE, /always pair every items array with list and every list with items/)
   assert.match(DOCS_MODE_GUIDANCE, /formats every run ahead of the caret/)
@@ -1157,6 +1160,7 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   assert.match(DOCS_MODE_GUIDANCE, /browser_docs_page_setup/)
   assert.match(DOCS_MODE_GUIDANCE, /browser_docs_rename/)
   assert.match(DOCS_MODE_GUIDANCE, /Returned export results suffice/)
+  assert.match(DOCS_MODE_GUIDANCE, /after generic UI\/key\/menu Docs edits, call browser_docs_read\(format:"html",offset:0,max_chars:100000\) once before answering/)
   assert.match(DOCS_MODE_GUIDANCE, /partial\/failed\/non-export mutations stay unverified/)
   assert.match(guidance, /browser_wait_for waits for text, URL substring, idle:true, or fixed ms/)
   assert.match(guidance, /Optional view:"full"\|"compact"\|"none"\|"auto"/)
@@ -2545,6 +2549,7 @@ test('browser_docs_format routes ordinal, color, highlight, and multiple edits t
   assert.deepEqual(editSchema.anyOf, [
     { required: ['paragraph_style'] }, { required: ['font_size'] }, { required: ['bold'] }, { required: ['italic'] },
     { required: ['underline'] }, { required: ['font'] }, { required: ['color'] }, { required: ['highlight'] },
+    { required: ['strikethrough'] }, { required: ['superscript'] }, { required: ['subscript'] }, { required: ['align'] }, { required: ['link'] },
   ])
   assert.equal(editSchema.properties.text.maxLength, 1000)
   assert.equal(editSchema.properties.font.maxLength, 100)
@@ -3122,7 +3127,7 @@ test('Docs tools reject invalid actions and unbounded inputs before the bridge',
     ['browser_docs_page_setup', { margins: { top: -1 } }, /numbers from 0 to 10 inches/],
     ['browser_docs_write', {}, /blocks must be an array/],
     ['browser_docs_write', { blocks: [] }, /blocks must be an array/],
-    ['browser_docs_write', { blocks: [{ text: 'x', items: ['y'], list: 'bulleted' }] }, /blocks\[0\] has both "text" and "items"; it must contain exactly one of text, runs, items, blank:true, or page_break:true/],
+    ['browser_docs_write', { blocks: [{ text: 'x', items: ['y'], list: 'bulleted' }] }, /blocks\[0\] has both "text" and "items"; it must contain exactly one of text, runs, items, blank:true, page_break:true, or horizontal_line:true/],
     ['browser_docs_write', { blocks: [{ text: 'x', runs: [{ text: 'y' }], items: ['z'], list: 'bulleted' }] }, /blocks\[0\] has "text", "runs", "items"; it must contain exactly one/],
     ['browser_docs_write', { blocks: [{ paragraph_style: 'Subtitle' }] }, /Put paragraph_style and other defaults in the SAME block as runs/],
     ['browser_docs_write', { blocks: [{ text: 'two\nlines' }] }, /one non-empty single-line paragraph/],
@@ -5775,7 +5780,7 @@ test('Auto selects inspection and synthesis effort before request preparation', 
   assert.equal(synthConfig.reasoningEffort, 'medium')
 })
 
-test('Auto reasoning escalates minimal to low during tool/result before next step prepareRequest', async t => {
+test('Auto reasoning holds the turn effort through consecutive no-progress tool results', async t => {
   const { server, url, logEvents } = await startFakeBridge()
   t.after(() => {
     for (const client of server.clients) client.terminate()
@@ -5787,15 +5792,11 @@ test('Auto reasoning escalates minimal to low during tool/result before next ste
 
   await waitFor(() => server.clients.size > 0)
   const selections = []
-  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'low' }
   const agent = {
-    session: { id: 'session-escalate' },
+    session: { id: 'session-hold-effort' },
     model: {
-      current: () => ({ ...activeModel }),
-      select: selection => {
-        activeModel = { ...selection }
-        selections.push(selection)
-      },
+      current: () => ({ provider: 'openrouter', model: 'model-x', reasoningEffort: 'minimal' }),
+      select: selection => selections.push(selection),
     },
   }
   const claimed = fake.listeners.get('agent/inbox/claimed')
@@ -5810,26 +5811,27 @@ test('Auto reasoning escalates minimal to low during tool/result before next ste
     return proposed
   }
   assert.equal((await prepareStepRequest()).reasoningEffort, 'minimal')
+  const selectionsAtStart = selections.length
 
-  const session = { id: 'session-escalate', surface: { nodes: [] } }
+  const session = { id: 'session-hold-effort', surface: { nodes: [] } }
   const result = data => fake.listeners.get('session/event')(session, { type: 'tool/result', data })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: no such label' }], isError: true } })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'result: NO VISIBLE CHANGE — the pixels did not change.' }] } })
+  // A long no-progress streak never switches the turn to `low`: on the default
+  // model both draw the same reasoning budget, so there is nothing to escalate
+  // into (S2 decision, docs/SPEED-AND-EFFORT-PLAN.md).
+  for (const text of [
+    'Error: no such label',
+    'result: NO VISIBLE CHANGE — the pixels did not change.',
+    'Error: still stuck',
+    'Error: fourth failure',
+    'Error: fifth failure',
+  ]) {
+    result({ turn: 1, message: { content: [{ type: 'text', text }], isError: true } })
+  }
   assert.equal((await prepareStepRequest()).reasoningEffort, 'minimal')
+  assert.equal(agent.model.current().reasoningEffort, 'minimal')
+  assert.equal(selections.length, selectionsAtStart, 'tool results never call model.select()')
+  await waitFor(() => logEvents.some(event => event.type === 'reasoning.policy'))
   assert.ok(!logEvents.some(event => event.type === 'reasoning.escalated'))
-
-  // Escalation must happen during the 3rd tool/result so preStep reads 'low' before step 4.
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: still stuck' }], isError: true } })
-  assert.equal(agent.model.current().reasoningEffort, 'low')
-  await waitFor(() => logEvents.some(event => event.type === 'reasoning.escalated'))
-  const escalated = logEvents.find(event => event.type === 'reasoning.escalated')
-  assert.deepEqual(escalated.data, { turn: 1, from: 'minimal', to: 'low', noProgress: 3 })
-  assert.deepEqual(selections.at(-1), { provider: 'openrouter', model: 'model-x', reasoningEffort: 'low' })
-
-  assert.equal((await prepareStepRequest()).reasoningEffort, 'low')
-  // Once escalated, subsequent steps stay at low without re-escalating.
-  assert.equal((await prepareStepRequest()).reasoningEffort, 'low')
-  assert.equal(logEvents.filter(event => event.type === 'reasoning.escalated').length, 1)
 })
 
 test('agent/request never mutates reasoningEffort when agent.model.current is present', async t => {
@@ -5862,39 +5864,7 @@ test('agent/request never mutates reasoningEffort when agent.model.current is pr
   assert.equal(agent.model.current().reasoningEffort, 'minimal', 'next step selection is updated via model.select')
 })
 
-test('Auto reasoning resets consecutive no-progress counter on a progressing tool result', async t => {
-  const { server, url, logEvents } = await startFakeBridge()
-  t.after(() => {
-    for (const client of server.clients) client.terminate()
-    server.close()
-  })
-  const fake = makeContext()
-  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
-  t.after(() => fake.dispose())
-
-  await waitFor(() => server.clients.size > 0)
-  fake.listeners.get('agent/inbox/claimed')({ message: { content: [{ type: 'text', text: 'click the Bold button' }] }, turn: 1 })
-  const request = fake.listeners.get('agent/request')
-  const next = async () => ({ reasoningEffort: 'medium' })
-  const payload = { agent: { session: { id: 'session-reset' } }, turn: 1 }
-  const session = { id: 'session-reset', surface: { nodes: [] } }
-  const result = data => fake.listeners.get('session/event')(session, { type: 'tool/result', data })
-
-  assert.equal((await request(payload, next)).reasoningEffort, 'minimal')
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: no such label' }], isError: true } })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: no such label again' }], isError: true } })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'clicked label 3: button "Bold"' }] } })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: still stuck' }], isError: true } })
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: still stuck' }], isError: true } })
-  assert.equal((await request(payload, next)).reasoningEffort, 'minimal')
-  assert.ok(!logEvents.some(event => event.type === 'reasoning.escalated'))
-
-  result({ turn: 1, message: { content: [{ type: 'text', text: 'Error: now three in a row' }], isError: true } })
-  assert.equal((await request(payload, next)).reasoningEffort, 'low')
-  await waitFor(() => logEvents.some(event => event.type === 'reasoning.escalated'))
-})
-
-test('a manual reasoning policy is never escalated', async t => {
+test('tool results never change a manual reasoning policy', async t => {
   for (const manualPolicy of ['off', 'minimal']) {
     const { server, url, logEvents } = await startFakeBridge()
     t.after(() => {
@@ -5914,10 +5884,14 @@ test('a manual reasoning policy is never escalated', async t => {
     const result = data => fake.listeners.get('session/event')(session, { type: 'tool/result', data })
 
     assert.equal((await request(payload, next)).reasoningEffort, manualPolicy)
-    for (const text of ['Error: one', 'Error: two', 'Error: three']) {
+    for (const text of ['Error: one', 'Error: two', 'Error: three', 'Error: four', 'Error: five']) {
       result({ turn: 1, message: { content: [{ type: 'text', text }], isError: true } })
     }
     assert.equal((await request(payload, next)).reasoningEffort, manualPolicy)
+    await waitFor(() => logEvents.some(event => event.type === 'reasoning.policy'))
+    const policies = logEvents.filter(event => event.type === 'reasoning.policy')
+    assert.ok(policies.length > 0)
+    assert.ok(policies.every(event => event.data.effort === manualPolicy && event.data.classification !== 'escalated'))
     assert.ok(!logEvents.some(event => event.type === 'reasoning.escalated'))
   }
 })
@@ -6319,8 +6293,7 @@ test('a continuation notice does not re-arm the empty-step retry or rewrite the 
 
   // Max-token continuation: the notice claim and its surface user/message must
   // not re-arm the empty-step retry (the turn already made a tool call) and
-  // must not become the session prompt. The same skip also preserves the
-  // no-progress count, which shares this code path.
+  // must not become the session prompt.
   sessionEvent(session, { type: 'assistant/message', data: { turn: 1, step: 4, usage: { outputTokens: 8_192 }, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }] } })
   await turnStopping({ agent, turn: 1, signal: new AbortController().signal })
   assert.equal(steered.length, 1)
@@ -7358,4 +7331,352 @@ test('Auto reasoning keeps effort floor after PARTIAL or BLOCKED final replies a
   assert.equal(policies[1].data.carryReason, 'partial')
   assert.equal(policies[2].data.carryReason, 'blocked')
   assert.equal(policies[3].data.carryReason, undefined)
+})
+
+test('S0 bridge.command.result retains sanitized clickMs and clickTimings', async t => {
+  const { server, url, logEvents } = await startFakeBridge({
+    respond: () => ({
+      op: 'click',
+      clicked: { label: 3, role: 'button', text: 'Save' },
+      changed: true,
+      signals: ['dom-mutations:1'],
+      view: 'compact',
+      clickMs: 540,
+      clickTimings: {
+        lookupMs: 8,
+        runTabMs: 55,
+        sleepMs: 4,
+        waitMs: 280,
+        lateModal: 'found',
+        lateModalWaitMs: 150,
+        snapshotMs: 190,
+        tabStatus: 'complete',
+        rawPageText: 'SHOULD_NOT_LEAK',
+      },
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const tool = fake.tools.get('browser_click')
+  await tool.execute({ label: 3 }, { callId: 'c-click-timings', signal: new AbortController().signal })
+  await waitFor(() => logEvents.some(event => event.type === 'bridge.command.result' && event.data?.callId === 'c-click-timings'))
+  const entry = logEvents.find(event => event.type === 'bridge.command.result' && event.data?.callId === 'c-click-timings')
+  assert.equal(entry.data.result.clickMs, 540)
+  assert.deepEqual(entry.data.result.clickTimings, {
+    lookupMs: 8,
+    runTabMs: 55,
+    sleepMs: 4,
+    waitMs: 280,
+    lateModal: 'found',
+    lateModalWaitMs: 150,
+    snapshotMs: 190,
+    tabStatus: 'complete',
+  })
+})
+
+test('S2 Auto effort ignores no-progress streaks across intervening observations and keeps 3 tiers', async t => {
+  const { server, url, logEvents } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, {
+    bridgeUrl: url,
+    bridgeToken: 'test',
+    requestTimeoutMs: 2_000,
+    reasoningPolicy: 'auto',
+  })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  let activeModel = { provider: 'openrouter', model: 'model-x', reasoningEffort: 'low' }
+  const selections = []
+  const session = { id: 'session-obs-immune', surface: { nodes: [] } }
+  const agent = {
+    session,
+    model: {
+      current: () => ({ ...activeModel }),
+      select: selection => {
+        activeModel = { ...selection }
+        selections.push(selection)
+      },
+    },
+  }
+  const claimed = fake.listeners.get('agent/inbox/claimed')
+  const onEvent = fake.listeners.get('session/event')
+
+  claimed({ agent, message: { content: [{ type: 'text', text: 'click the Bold button' }] }, turn: 1 })
+  assert.equal(activeModel.reasoningEffort, 'minimal')
+  const selectionsAtStart = selections.length
+
+  // Failed clicks separated by ok observations (screenshot, wait_for) no longer
+  // feed an escalation counter: the turn keeps the effort it started with.
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'browser_click' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'c1', isError: true, content: [{ type: 'text', text: 'Error: obscured' }] } } })
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 2, callId: 'c2', name: 'browser_screenshot' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 2, message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'tab 1' }] } } })
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 3, callId: 'c3', name: 'browser_click' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 3, message: { toolCallId: 'c3', isError: false, content: [{ type: 'text', text: 'result: NO VISIBLE CHANGE' }] } } })
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 4, callId: 'c4', name: 'browser_wait_for' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 4, message: { toolCallId: 'c4', isError: false, content: [{ type: 'text', text: 'waited 1000ms' }] } } })
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 5, callId: 'c5', name: 'browser_click' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 5, message: { toolCallId: 'c5', isError: true, content: [{ type: 'text', text: 'Error: still obscured' }] } } })
+  onEvent(session, { type: 'tool/call', data: { turn: 1, step: 6, callId: 'c6', name: 'browser_click' } })
+  onEvent(session, { type: 'tool/result', data: { turn: 1, step: 6, message: { toolCallId: 'c6', isError: true, content: [{ type: 'text', text: 'Error: fourth failure' }] } } })
+  assert.equal(activeModel.reasoningEffort, 'minimal')
+  assert.equal(selections.length, selectionsAtStart)
+  const next = await fake.listeners.get('agent/request')({ agent, turn: 1 }, async () => ({ ...activeModel }))
+  assert.equal(next.reasoningEffort, 'minimal')
+  await waitFor(() => logEvents.some(event => event.type === 'reasoning.policy'))
+  assert.ok(!logEvents.some(event => event.type === 'reasoning.escalated'))
+
+  // Synthesize turns keep medium.
+  claimed({ agent, message: { content: [{ type: 'text', text: 'summarize and compare all sections' }] }, turn: 2 })
+  assert.equal(activeModel.reasoningEffort, 'medium')
+})
+
+test('S3a provider validates and forwards anchored insert args on browser_docs_write and browser_docs_table create', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: command => {
+      if (command.args?.action === 'write') {
+        return {
+          op: 'docs',
+          view: 'none',
+          screenshotSkipped: true,
+          docs: { action: 'write', status: 'completed', blockCount: 1, attemptedCount: 1, verifiedCount: 1, verifiedBy: 'export', outline: 'P: Added' },
+        }
+      }
+      return {
+        op: 'docs',
+        view: 'none',
+        screenshotSkipped: true,
+        docs: { action: 'table', tableAction: 'create', status: 'completed', cellCount: 4, verifiedCount: 4, tableIndex: 1, verifiedBy: 'export' },
+        tables: [{ index: 1, rows: 2, columns: 2, cells: [[{ value: 'A', rowspan: 1, colspan: 1 }, { value: 'B', rowspan: 1, colspan: 1 }], [{ value: 'C', rowspan: 1, colspan: 1 }, { value: 'D', rowspan: 1, colspan: 1 }]] }],
+      }
+    },
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const exec = { callId: 'c-s3a', signal: new AbortController().signal }
+  const writeTool = fake.tools.get('browser_docs_write')
+  const tableTool = fake.tools.get('browser_docs_table')
+  const validateWrite = new Ajv({ allErrors: true }).compile(writeTool.parameters)
+  const validateTable = new Ajv({ allErrors: true }).compile(tableTool.parameters)
+
+  assert.equal(validateWrite({ after_text: 'Intro', occurrence: 2, blocks: [{ text: 'Added' }] }), true)
+  assert.equal(validateWrite({ after_text: 'A', before_text: 'B', blocks: [{ text: 'Added' }] }), false)
+  assert.equal(validateTable({ action: 'create', before_text: 'Summary', occurrence: 'last', rows: 2, columns: 2 }), true)
+  assert.equal(validateTable({ action: 'create', after_text: 'A', before_text: 'B', rows: 2, columns: 2 }), false)
+
+  await writeTool.execute({ after_text: 'Intro', occurrence: 2, blocks: [{ text: 'Added' }] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'write', blocks: [{ text: 'Added' }], after_text: 'Intro', occurrence: 2 })
+
+  await tableTool.execute({ action: 'create', before_text: 'Summary', occurrence: 'last', rows: 2, columns: 2 }, exec)
+  assert.equal(commands.at(-1).args.before_text, 'Summary')
+  assert.equal(commands.at(-1).args.occurrence, 'last')
+
+  // Rejections before bridge traffic
+  const beforeCount = commands.length
+  await assert.rejects(() => writeTool.execute({ after_text: 'A', before_text: 'B', blocks: [{ text: 'X' }] }, exec), /both after_text and before_text/)
+  await assert.rejects(() => writeTool.execute({ occurrence: 1, blocks: [{ text: 'X' }] }, exec), /occurrence requires after_text or before_text/)
+  await assert.rejects(() => writeTool.execute({ after_text: 'a\nb', blocks: [{ text: 'X' }] }, exec), /single-line/)
+  await assert.rejects(() => tableTool.execute({ action: 'create', after_text: 'A', before_text: 'B', rows: 2, columns: 2 }, exec), /both after_text and before_text/)
+  await assert.rejects(() => tableTool.execute({ action: 'create', occurrence: 'first', rows: 2, columns: 2 }, exec), /occurrence requires after_text or before_text/)
+  assert.equal(commands.length, beforeCount, 'invalid anchor args never hit bridge')
+})
+
+test('S3b browser_docs_format routes strikethrough, superscript, subscript, align, and link to format_many and rejects unsafe links', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: () => ({
+      op: 'docs',
+      view: 'none',
+      screenshotSkipped: true,
+      docs: { action: 'format_many', status: 'completed', editCount: 1, attemptedCount: 1, appliedCount: 1, verifiedCount: 1, remainingCount: 0, verifiedBy: 'export', results: [{ index: 0, status: 'verified' }] },
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const tool = fake.tools.get('browser_docs_format')
+  const exec = { callId: 'c-s3b', signal: new AbortController().signal }
+
+  // Even a single edit with link / strikethrough / align routes to format_many (export-verified)
+  await tool.execute({ edits: [{ text: 'OpenAI', link: ' https://example.com/docs ' }] }, exec)
+  assert.equal(commands.at(-1).args.action, 'format_many')
+  assert.deepEqual(commands.at(-1).args.edits, [{ text: 'OpenAI', link: 'https://example.com/docs' }])
+
+  await tool.execute({ edits: [{ text: 'x', strikethrough: true, superscript: true, align: 'center' }] }, exec)
+  assert.equal(commands.at(-1).args.action, 'format_many')
+  assert.deepEqual(commands.at(-1).args.edits, [{ text: 'x', strikethrough: true, superscript: true, align: 'center' }])
+
+  await tool.execute({ edits: [{ text: 'bookmark', link: '#bookmark=id.abc123' }] }, exec)
+  assert.equal(commands.at(-1).args.edits[0].link, '#bookmark=id.abc123')
+
+  const beforeReject = commands.length
+  await assert.rejects(() => tool.execute({ edits: [{ text: 'bad', link: 'javascript:alert(1)' }] }, exec), /valid http\(s\)/)
+  await assert.rejects(() => tool.execute({ edits: [{ text: 'bad', superscript: true, subscript: true }] }, exec), /both superscript and subscript/)
+  await assert.rejects(() => tool.execute({ edits: [{ text: 'bad', align: 'middle' }] }, exec), /align must be one of/)
+  assert.equal(commands.length, beforeReject, 'invalid S3b format args never hit bridge')
+})
+
+test('S3c browser_docs_write validates and forwards horizontal_line blocks', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: () => ({
+      op: 'docs',
+      view: 'none',
+      screenshotSkipped: true,
+      docs: { action: 'write', status: 'completed', blockCount: 3, attemptedCount: 3, verifiedCount: 3, verifiedBy: 'export', outline: 'P: Above\n— horizontal line —\nP: Below' },
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const tool = fake.tools.get('browser_docs_write')
+  const exec = { callId: 'c-s3c', signal: new AbortController().signal }
+  await tool.execute({ blocks: [{ text: 'Above' }, { horizontal_line: true }, { text: 'Below' }] }, exec)
+  assert.deepEqual(commands.at(-1).args, { action: 'write', blocks: [{ text: 'Above' }, { horizontal_line: true }, { text: 'Below' }] })
+
+  const beforeReject = commands.length
+  await assert.rejects(() => tool.execute({ blocks: [{ horizontal_line: false }] }, exec), /horizontal_line must be true/)
+  await assert.rejects(() => tool.execute({ blocks: [{ horizontal_line: true, bold: true }] }, exec), /horizontal_line cannot have text, list, or formatting attributes/)
+  await assert.rejects(() => tool.execute({ blocks: [{ horizontal_line: true, text: 'x' }] }, exec), /both "text" and "horizontal_line:true"/)
+  assert.equal(commands.length, beforeReject)
+})
+
+test('S4a browser_screenshot validates and forwards multi-region regions[] and attaches all region loupes', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: () => ({
+      op: 'snapshot',
+      view: 'full',
+      tab: { id: 1, title: 'Board', url: 'https://example.test/board' },
+      viewport: { width: 1000, height: 800, dpr: 1 },
+      scroll: { container: 'document', x: 0, y: 0, maxY: 0, atTop: true, atBottom: true },
+      labels: [],
+      image: { data: 'cmVnMQ==', mimeType: 'image/jpeg', width: 480, height: 320, cssPerImagePixel: 0.25 },
+      regions: [
+        { index: 1, region: { x: 10, y: 20, width: 100, height: 80 }, image: { data: 'cmVnMQ==', mimeType: 'image/jpeg', width: 480, height: 320 }, coordGrid: { kind: 'region', space: 'image', viewId: 2, zoom: 4, majorStep: 25, minorStep: 5 } },
+        { index: 2, region: { x: 400, y: 50, width: 120, height: 90 }, image: { data: 'cmVnMg==', mimeType: 'image/jpeg', width: 480, height: 360 }, coordGrid: { kind: 'region', space: 'image', viewId: 2, zoom: 3.5, majorStep: 25, minorStep: 5 } },
+      ],
+      capture: {
+        scope: 'region',
+        unlabelled: true,
+        regionCount: 2,
+        regions: [{ x: 10, y: 20, width: 100, height: 80 }, { x: 400, y: 50, width: 120, height: 90 }],
+        cssWidth: 1000,
+        cssHeight: 800,
+        coordGrid: { kind: 'region', space: 'image', viewId: 2, zoom: 4, majorStep: 25, minorStep: 5 },
+      },
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const tool = fake.tools.get('browser_screenshot')
+  const exec = { callId: 'c-s4a', signal: new AbortController().signal }
+  const out = await tool.execute({
+    regions: [{ x: 10, y: 20, width: 100, height: 80 }, { x: 400, y: 50, width: 120, height: 90 }],
+    view_id: 2,
+  }, exec)
+  assert.equal(commands.at(-1).args.scope, 'region')
+  assert.equal(commands.at(-1).args.regions.length, 2)
+  assert.equal(commands.at(-1).args.view_id, 2)
+  const images = out.content.filter(b => b.type === 'image')
+  assert.equal(images.length, 2)
+  assert.equal(images[0].data, 'cmVnMQ==')
+  assert.equal(images[1].data, 'cmVnMg==')
+  const texts = out.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+  assert.match(texts, /2 zoomed region loupes/)
+  assert.match(texts, /region 1\/2/)
+  assert.match(texts, /region 2\/2/)
+
+  const beforeReject = commands.length
+  await assert.rejects(() => tool.execute({ region: { x: 0, y: 0, width: 10, height: 10 }, regions: [{ x: 0, y: 0, width: 10, height: 10 }] }, exec), /not both/)
+  await assert.rejects(() => tool.execute({ regions: [] }, exec), /1 to 6/)
+  await assert.rejects(() => tool.execute({ regions: [{ x: 0, y: 0, width: 10, height: 10 }], to_clipboard: true }, exec), /to_clipboard:true is not supported/)
+  assert.equal(commands.length, beforeReject)
+})
+
+test('S4b browser_click and browser_batch forward wait_enabled_ms and descriptions keep examples/Docs notes within budgets', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: command => {
+      if (command.op === 'batch') {
+        return {
+          op: 'batch',
+          ok: true,
+          view: 'none',
+          screenshotSkipped: true,
+          actions: [
+            { index: 1, op: 'type', ok: true, changed: true },
+            { index: 2, op: 'click', ok: true, changed: true },
+          ],
+        }
+      }
+      return { op: 'click', view: 'none', screenshotSkipped: true, clicked: { label: 11, tag: 'button', text: 'INSERT IMAGE' }, changed: true }
+    },
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const clickTool = fake.tools.get('browser_click')
+  const batchTool = fake.tools.get('browser_batch')
+  const exec = { callId: 'c-s4b', signal: new AbortController().signal }
+
+  await clickTool.execute({ label: 11, wait_enabled_ms: 2500 }, exec)
+  assert.deepEqual(commands.at(-1).args, { label: 11, wait_enabled_ms: 2500 })
+
+  await batchTool.execute({
+    actions: [
+      { op: 'type', label: 10, text: 'https://example.com/a.png' },
+      { op: 'click', label: 11, wait_enabled_ms: 3000 },
+    ],
+  }, exec)
+  assert.equal(commands.at(-1).args.actions[1].args.wait_enabled_ms, 3000)
+
+  const beforeReject = commands.length
+  await assert.rejects(() => clickTool.execute({ label: 11, wait_enabled_ms: 3001 }, exec), /0 to 3000/)
+  await assert.rejects(() => batchTool.execute({ actions: [{ op: 'click', label: 11, wait_enabled_ms: -1 }] }, exec), /0 to 3000/)
+  assert.equal(commands.length, beforeReject)
+
+  assert.match(fake.tools.get('browser_batch').description, /wait_enabled_ms/)
+  assert.match(fake.tools.get('browser_drag').description, /Unsupported on Google Docs/)
+  assert.match(fake.tools.get('browser_find').description, /Unsupported on Google Docs/)
 })

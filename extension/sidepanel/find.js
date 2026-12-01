@@ -962,27 +962,67 @@ export async function findScrollScanProbe(request) {
     }
   }
 
+  const pickLiveMatch = (scan, wanted) => {
+    const candidates = scan.matches.filter(item => item.signature === wanted.signature)
+    let best = null
+    let bestDist = Infinity
+    for (const cand of candidates) {
+      const dist = Math.abs(cand.virtualY - wanted.virtualY)
+      if (dist < bestDist) {
+        bestDist = dist
+        best = cand
+      }
+    }
+    return best
+  }
+  const isRectVisible = rect => Boolean(rect && rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw)
   const target = ordered[occurrence === undefined ? 0 : selectedIndex]
   if (container) container.scrollTop = target.scrollTop
   await waitFrame()
-  const post = scanRoot(container)
-  const candidates = post.matches.filter(item => item.signature === target.signature)
-  let picked = null
-  let bestDist = Infinity
-  for (const cand of candidates) {
-    const dist = Math.abs(cand.virtualY - target.virtualY)
-    if (dist < bestDist) {
-      bestDist = dist
-      picked = cand
-    }
-  }
+  let post = scanRoot(container)
+  const picked = pickLiveMatch(post, target)
   if (!picked || !picked.element?.isConnected || isHidden(picked.element)) {
     return { ok: false, code: 'FIND_STALE', restored: restore(), message: 'The matched content changed before reveal; nothing was scrolled. Search again.' }
   }
-  picked.element.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' })
-  await waitFrame()
-  const rect = picked.element.getBoundingClientRect()
-  const inViewport = rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+  if (container && container !== doc) {
+    // Center via container.scrollTop directly instead of element.scrollIntoView
+    // so virtualized lists that replace DOM nodes on scroll can be re-scanned cleanly.
+    const cRect = container.getBoundingClientRect()
+    const eRect = picked.element.getBoundingClientRect()
+    const desiredTop = Math.max(0, Math.min(maxScroll, Math.round(
+      (Number(container.scrollTop) || 0) + (eRect.top - cRect.top) - (container.clientHeight - eRect.height) / 2,
+    )))
+    if (Math.abs(desiredTop - (Number(container.scrollTop) || 0)) > 2) {
+      container.scrollTop = desiredTop
+      await waitFrame()
+      await waitFrame()
+    }
+    const cRectAfter = container.getBoundingClientRect()
+    if (cRectAfter.bottom <= 0 || cRectAfter.top >= vh || cRectAfter.top < 0 || cRectAfter.bottom > vh) {
+      container.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' })
+      await waitFrame()
+    }
+  } else {
+    picked.element.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' })
+    await waitFrame()
+    await waitFrame()
+  }
+  // Virtualized lists (e.g. windowed feeds) often unmount/replace row DOM nodes on scroll.
+  // Always re-scan when the original element disconnected or fell outside the visible rect.
+  let finalMatch = picked.element?.isConnected ? picked : null
+  if (!finalMatch || !isRectVisible(finalMatch.element.getBoundingClientRect()) || !finalMatch.inContainer) {
+    post = scanRoot(container)
+    finalMatch = pickLiveMatch(post, target)
+  }
+  if (!finalMatch && container) {
+    container.scrollTop = target.scrollTop
+    await waitFrame()
+    await waitFrame()
+    post = scanRoot(container)
+    finalMatch = pickLiveMatch(post, target)
+  }
+  const rect = finalMatch?.element?.isConnected ? finalMatch.element.getBoundingClientRect() : null
+  const inViewport = Boolean(finalMatch && !isHidden(finalMatch.element) && isRectVisible(rect))
   if (!inViewport) {
     return { ok: false, code: 'FIND_REVEAL_FAILED', restored: restore(), message: 'The matched element could not be brought into its frame viewport; inspect the page visually.' }
   }

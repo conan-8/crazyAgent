@@ -20,7 +20,7 @@ import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
 import { buildFullHeaderLines, ViewDeltaTracker } from './view-delta.js'
 import { planImageOffload, planMidTurnOffload } from './image-budget.js'
-import { applyInterruptedEffortFloor, classifyPrompt, effortFor, escalateEffort, reportedOutcomeLabel, shouldEscalate } from './reasoning.js'
+import { applyInterruptedEffortFloor, classifyPrompt, effortFor, reportedOutcomeLabel } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
 import { createOsClipboard, detectImageMime, OS_CLIPBOARD_MAX_BYTES } from './os-clipboard.js'
 import { createPlanRuntime } from './plan-runtime.js'
@@ -43,9 +43,11 @@ import {
 } from './action-expect.js'
 import {
   CLICK_AT_VIEW_MODES,
+  DOCS_ALIGN_VALUES,
   DOCS_FONT_MAX_CHARS,
   DOCS_FORMAT_MANY_ATTRIBUTES,
   DOCS_PARAGRAPH_STYLES,
+  DOCS_TABLE_FORMAT_ATTRIBUTES,
   VIEW_MODES,
   assertBatchArgumentNames,
   buildDocsTableCreateHtml,
@@ -54,6 +56,7 @@ import {
   checkedView,
   isPositiveSafeInteger,
   isRecord,
+  normalizeDocsAnchorArgs,
   normalizeDocsFormatAttributes,
   normalizeDocsTableArgs,
   normalizeKeyChord,
@@ -63,9 +66,9 @@ import {
   validateDocsWriteBlocks,
 } from './validate.js'
 export { unknownArgumentMessage } from './validate.js'
-import { NAVIGATION_KEYS, createCallGuard, toolResultText, noProgressResultText } from './repeat-guards.js'
-// V2 (§3.3): re-export the shared no-progress predicate so the watch ledger and
-// the provider agree by construction (the ledger imports it from repeat-guards).
+import { NAVIGATION_KEYS, createCallGuard } from './repeat-guards.js'
+// V2 (§3.3): re-export the shared no-progress predicate; the watch ledger imports
+// the same function from repeat-guards so both agree by construction.
 export { noProgressResultText } from './repeat-guards.js'
 import { formatViewLabels } from './view-labels.js'
 export { formatViewLabels, selectListedLabels } from './view-labels.js'
@@ -118,7 +121,7 @@ function docsTableSchema() {
   }
   const format = {
     ...closed({ row, column, paragraph_style: { type: 'string', enum: DOCS_PARAGRAPH_STYLES }, ...style }),
-    anyOf: [...DOCS_FORMAT_MANY_ATTRIBUTES, 'cell_background'].map(key => ({ required: [key] })),
+    anyOf: [...DOCS_TABLE_FORMAT_ATTRIBUTES, 'cell_background'].map(key => ({ required: [key] })),
   }
   const styles = array({
     ...closed({
@@ -136,13 +139,20 @@ function docsTableSchema() {
     ],
   }, 50)
   const action = (name, properties, required = []) => closed({ action: { const: name }, ...properties }, ['action', ...required])
+  const anchorText = { type: 'string', minLength: 1, maxLength: DOCS_TEXT_MAX_CHARS, pattern: '^[^\\r\\n]*\\S[^\\r\\n]*$' }
   const variants = [
     action('read', { table }),
-    action('create', {
-      rows: row, columns: column,
-      values: { ...array(array(value, 20), 100), description: 'Exact rows by columns matrix; covered merge cells must be empty.' },
-      merges, styles,
-    }, ['rows', 'columns']),
+    {
+      ...action('create', {
+        rows: row, columns: column,
+        values: { ...array(array(value, 20), 100), description: 'Exact rows by columns matrix; covered merge cells must be empty.' },
+        merges, styles,
+        after_text: { ...anchorText, description: 'Optional exact anchor text; insert the new table immediately after its containing paragraph instead of at document end.' },
+        before_text: { ...anchorText, description: 'Optional exact anchor text; insert the new table immediately before its containing paragraph instead of at document end.' },
+        occurrence: DOCS_OCCURRENCE_SCHEMA,
+      }, ['rows', 'columns']),
+      not: { required: ['after_text', 'before_text'] },
+    },
     action('write', { table, edits: array(closed({ row, column, value }, ['row', 'column', 'value']), 100) }, ['table', 'edits']),
     action('format', {
       table,
@@ -670,12 +680,33 @@ function activityFromFrame(frame) {
 }
 
 /**
+ * Retain only numeric stage durations and short safe status tags from executor
+ * clickTimings so logs stay privacy-safe even when browser.result is offloaded.
+ * @param {unknown} value
+ * @returns {Record<string, number | string> | undefined}
+ */
+function sanitizeClickTimings(value) {
+  if (!isRecord(value)) return undefined
+  /** @type {Record<string, number | string>} */
+  const out = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'number' && Number.isFinite(entry) && entry >= 0) {
+      out[key] = entry
+    } else if ((key === 'tabStatus' || key === 'lateModal') && typeof entry === 'string' && entry.length > 0 && entry.length <= 32) {
+      out[key] = entry
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/**
  * @param {unknown} value
  * @returns {Record<string, unknown>}
  */
 function summarizeResult(value) {
   if (!isRecord(value)) return { valueType: typeof value }
   const result = value
+  const clickTimings = sanitizeClickTimings(result.clickTimings)
   return {
     op: result.op,
     tab: result.tab ? { id: result.tab.id, title: result.tab.title, url: result.tab.url } : undefined,
@@ -716,8 +747,11 @@ function summarizeResult(value) {
       mimeType: result.image.mimeType,
       cssPerImagePixel: result.image.cssPerImagePixel,
     } : undefined,
+    regionCount: Array.isArray(result.regions) ? result.regions.length : undefined,
     captureMs: result.captureMs,
     encodeMs: result.encodeMs,
+    ...(typeof result.clickMs === 'number' && Number.isFinite(result.clickMs) && result.clickMs >= 0 ? { clickMs: result.clickMs } : {}),
+    ...(clickTimings !== undefined ? { clickTimings } : {}),
     docs: isRecord(result.docs) ? {
       action: result.docs.action,
       tableAction: result.docs.tableAction,
@@ -725,21 +759,6 @@ function summarizeResult(value) {
       ...(isRecord(result.docs.stageTimings) ? { stageTimings: result.docs.stageTimings } : {}),
     } : undefined,
   }
-}
-
-/**
- * Whether one durable tool/result marks a no-progress attempt: a failed result
- * (error flag, error info, or `ok: false`) or the pixel NO VISIBLE CHANGE
- * marker both mean the turn did not advance.
- * @param {Record<string, any>} data
- * @returns {boolean}
- */
-function toolResultNoProgress(data) {
-  if (!isRecord(data)) return false
-  if (data.ok === false) return true
-  if (data.error !== undefined) return true
-  if (isRecord(data.message) && data.message.isError === true) return true
-  return noProgressResultText(toolResultText(data.message))
 }
 
 const DOCS_MUTATION_ACTIONS = new Set([
@@ -983,7 +1002,8 @@ function formatView(result, options = {}) {
   if (result?.wheel === true) lines.push('scroll handled by a trusted wheel event (canvas app)')
   if (typeof result?.capture?.scope === 'string') {
     const capture = result.capture
-    lines.push(`capture: ${capture.scope}; ${capture.cssWidth ?? '?'}x${capture.cssHeight ?? '?'} CSS px; unlabelled=${capture.unlabelled === true}; not a viewport coordinate basis${capture.region ? `; region=${JSON.stringify(capture.region)}` : ''}`)
+    const multiCount = Array.isArray(result?.regions) && result.regions.length > 0 ? result.regions.length : undefined
+    lines.push(`capture: ${capture.scope}; ${capture.cssWidth ?? '?'}x${capture.cssHeight ?? '?'} CSS px; unlabelled=${capture.unlabelled === true}; not a viewport coordinate basis${multiCount ? `; regions=${multiCount}` : capture.region ? `; region=${JSON.stringify(capture.region)}` : ''}`)
     if (regionGrid) {
       const stepNote = regionGrid.minorStep
         ? `major ${regionGrid.majorStep}, minor ${regionGrid.minorStep}`
@@ -1051,6 +1071,24 @@ function viewContent(result, prefix, options = {}) {
   const header = typeof prefix === 'string' && prefix.length > 0 ? `${prefix}\n${body}` : body
   /** @type {Array<Record<string, unknown>>} */
   const content = [{ type: 'text', text: header }]
+  if (Array.isArray(result?.regions) && result.regions.length > 0) {
+    const total = result.regions.length
+    for (const [idx, entry] of result.regions.entries()) {
+      const img = entry?.image
+      if (typeof img?.data !== 'string' || img.data.length === 0 || typeof img?.mimeType !== 'string') continue
+      const grid = entry?.coordGrid
+      const step = grid?.minorStep ? `major ${grid.majorStep}, minor ${grid.minorStep}` : grid?.majorStep ? `step ${grid.majorStep}` : ''
+      const meta = [
+        `region ${entry.index ?? idx + 1}/${total}`,
+        entry.region ? JSON.stringify(entry.region) : undefined,
+        grid?.zoom ? `${grid.zoom}x` : undefined,
+        step || undefined,
+      ].filter(Boolean).join(' · ')
+      content.push({ type: 'text', text: meta })
+      content.push({ type: 'image', data: img.data, mimeType: img.mimeType })
+    }
+    return { content }
+  }
   const image = result?.image
   if (typeof image?.data === 'string' && image.data.length > 0 && typeof image?.mimeType === 'string') {
     content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
@@ -2632,14 +2670,15 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_screenshot',
     rawName: 'browser_screenshot',
-    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view (and draws a 4-edge pixel grid on unlabelled/canvas pages); "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures {x,y,width,height} inside the current viewport and returns a zoomed precision loupe with 4-edge coordinate rulers in the requested space (pass top-level view_id for image px, or top-level space:"css"; never put space/view_id inside region). Set to_clipboard:true to store clean PNG without overlays in the agent virtual clipboard for browser_clipboard paste. detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
+    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view (and draws a 4-edge pixel grid on unlabelled/canvas pages); "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures one {x,y,width,height} (via region) or 1-6 rectangles in one call (via regions:[...], cropped locally from one viewport capture with zero inter-region drift) and returns zoomed precision loupes with 4-edge coordinate rulers in the requested space (pass top-level view_id for image px, or top-level space:"css"; never put space/view_id inside region). Set to_clipboard:true to store clean PNG without overlays in the agent virtual clipboard for browser_clipboard paste (single capture/region only). detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
+      not: { required: ['region', 'regions'] },
       properties: {
         detail: { type: 'string', enum: ['normal', 'high', 'fast'], description: 'Model-image resolution. fast = small 640px check; normal = default; high = maximum detail for tiny text. Clipboard capture remains PNG.' },
         delay_ms: { type: 'integer', minimum: 0, maximum: 5000, description: 'Wait this many milliseconds in the page before capturing, e.g. for a countdown or animation. Default 0.' },
-        scope: { type: 'string', enum: ['viewport', 'full_page', 'region'], description: 'viewport (default), the whole document, or one region inside the current viewport.' },
+        scope: { type: 'string', enum: ['viewport', 'full_page', 'region'], description: 'viewport (default), the whole document, or one/multiple regions inside the current viewport.' },
         region: {
           type: 'object',
           additionalProperties: false,
@@ -2650,11 +2689,28 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             width: { type: 'number', exclusiveMinimum: 0 },
             height: { type: 'number', exclusiveMinimum: 0 },
           },
-          description: 'Required with scope:"region". Fully inside the current viewport, in screenshot pixels by default or CSS pixels with space:"css".',
+          description: 'Single region for scope:"region" (mutually exclusive with regions). Fully inside the current viewport, in screenshot pixels by default or CSS pixels with space:"css".',
+        },
+        regions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['x', 'y', 'width', 'height'],
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number', exclusiveMinimum: 0 },
+              height: { type: 'number', exclusiveMinimum: 0 },
+            },
+          },
+          description: '1-6 regions cropped from one viewport capture in a single call (mutually exclusive with region and to_clipboard:true). Use when inspecting multiple areas of the same screen.',
         },
         space: { type: 'string', enum: ['image', 'css'], description: 'Region coordinate space. Default image (pixels from a previous viewport screenshot).' },
         view_id: { type: 'integer', minimum: 1, description: 'Viewport screenshot view number used to measure region image coordinates.' },
-        to_clipboard: { type: 'boolean', description: 'Also replace the agent virtual clipboard with this clean PNG. Default false.' },
+        to_clipboard: { type: 'boolean', description: 'Also replace the agent virtual clipboard with this clean PNG (single capture/region only). Default false.' },
       },
     },
     async call(args, exec) {
@@ -2663,29 +2719,44 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       if (args.delay_ms !== undefined && (!Number.isSafeInteger(args.delay_ms) || args.delay_ms < 0 || args.delay_ms > 5_000)) {
         throw new Error('browser_screenshot delay_ms must be an integer from 0 to 5000')
       }
+      const hasRegion = args.region !== undefined
+      const hasRegions = args.regions !== undefined
+      if (hasRegion && hasRegions) throw new Error('browser_screenshot accepts either region or regions, not both')
       const scope = args.scope === undefined
-        ? (args.region !== undefined ? 'region' : 'viewport')
+        ? ((hasRegion || hasRegions) ? 'region' : 'viewport')
         : args.scope
       if (!['viewport', 'full_page', 'region'].includes(scope)) throw new Error('browser_screenshot scope must be viewport, full_page, or region')
-      if (scope !== 'region' && (args.region !== undefined || args.space !== undefined || args.view_id !== undefined)) {
-        throw new Error('browser_screenshot region, space, and view_id are valid only with scope:"region"')
+      if (scope !== 'region' && (hasRegion || hasRegions || args.space !== undefined || args.view_id !== undefined)) {
+        throw new Error('browser_screenshot region, regions, space, and view_id are valid only with scope:"region"')
       }
       if (args.to_clipboard !== undefined && typeof args.to_clipboard !== 'boolean') throw new Error('browser_screenshot to_clipboard must be true or false')
+      if (args.to_clipboard === true && hasRegions) {
+        throw new Error('browser_screenshot to_clipboard:true is not supported with multi-region regions[]; use a single region instead')
+      }
+      const parseRect = (value, label) => {
+        if (!isRecord(value) || Object.keys(value).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
+          throw new Error(`browser_screenshot ${label} must contain only x, y, width, and height (pass space and view_id as top-level arguments, e.g. {"scope":"region","region":{"x":100,"y":200,"width":160,"height":120},"space":"css"})`)
+        }
+        const rect = Object.fromEntries(['x', 'y', 'width', 'height'].map(key => [key, Number(value[key])]))
+        if (Object.values(rect).some(number => !Number.isFinite(number)) || rect.width <= 0 || rect.height <= 0) {
+          throw new Error(`browser_screenshot ${label} requires finite x/y and positive width/height`)
+        }
+        return rect
+      }
       const forward = { detail }
       if (args.delay_ms !== undefined) forward.delay_ms = args.delay_ms
       if (scope !== 'viewport') forward.scope = scope
       if (scope === 'region') {
-        const value = args.region
-        if (!isRecord(value) || Object.keys(value).some(key => !['x', 'y', 'width', 'height'].includes(key))) {
-          throw new Error('browser_screenshot region must contain only x, y, width, and height (pass space and view_id as top-level arguments, e.g. {"scope":"region","region":{"x":100,"y":200,"width":160,"height":120},"space":"css"})')
-        }
-        const region = Object.fromEntries(['x', 'y', 'width', 'height'].map(key => [key, Number(value[key])]))
-        if (Object.values(region).some(number => !Number.isFinite(number)) || region.width <= 0 || region.height <= 0) {
-          throw new Error('browser_screenshot region requires finite x/y and positive width/height')
+        if (hasRegions) {
+          if (!Array.isArray(args.regions) || args.regions.length === 0 || args.regions.length > 6) {
+            throw new Error('browser_screenshot regions must be an array of 1 to 6 region rectangles')
+          }
+          forward.regions = args.regions.map((item, idx) => parseRect(item, `regions[${idx}]`))
+        } else {
+          forward.region = parseRect(args.region, 'region')
         }
         const space = args.space === undefined ? 'image' : args.space
         if (space !== 'image' && space !== 'css') throw new Error('browser_screenshot space must be image or css')
-        forward.region = region
         forward.space = space
         if (args.view_id !== undefined) {
           if (!isPositiveSafeInteger(args.view_id)) throw new Error('browser_screenshot view_id must be a positive integer view number')
@@ -2752,13 +2823,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_click',
     rawName: 'browser_click',
-    description: 'Click a numbered interactive element from the current view. Use the yellow badge numbers and the "labels" list; coordinates are not accepted. Returns a confirmation of the click; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full". If the result says NO VISIBLE CHANGE, try a different label instead of repeating.',
+    description: 'Click a numbered interactive element from the current view. Use the yellow badge numbers and the "labels" list; coordinates are not accepted. Returns a confirmation of the click; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full". Pass wait_enabled_ms (up to 3000) when clicking a dialog submit button that enables asynchronously after typing/validation (e.g. INSERT IMAGE). If the result says NO VISIBLE CHANGE, try a different label instead of repeating.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['label'],
       properties: {
         label: { type: 'integer', minimum: 1, description: 'Label id from the current view.' },
+        wait_enabled_ms: { type: 'integer', minimum: 0, maximum: 3000, description: 'Optional bounded wait (0-3000ms) for a currently disabled button to become enabled in the live DOM before clicking.' },
         view: { type: 'string', enum: ['auto', 'full', 'compact', 'none'], description: 'View mode. auto (default) confirms compactly and escalates to full when the page changes; full returns a screenshot; compact/none return text only. Ask for full when you need to see.' },
         expect: actionExpectSchemaForOperation('click'),
       },
@@ -2766,11 +2838,24 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     async call(args, exec) {
       const label = Number(args.label)
       if (!Number.isSafeInteger(label) || label <= 0) throw new Error('browser_click requires a positive integer label from the current view. Example: {"label":12}')
+      let waitEnabledMs
+      if (args.wait_enabled_ms !== undefined) {
+        const parsed = Number(args.wait_enabled_ms)
+        if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 3_000) {
+          throw new Error('browser_click wait_enabled_ms must be an integer from 0 to 3000')
+        }
+        waitEnabledMs = parsed
+      }
       const view = checkedView(args.view)
       const expect = checkedActionExpect(args.expect, 'click', 'browser_click.expect')
       const result = await bridge.request({
         op: 'click',
-        args: { label, ...view === undefined ? {} : { view }, ...expect === undefined ? {} : { expect } },
+        args: {
+          label,
+          ...waitEnabledMs === undefined ? {} : { wait_enabled_ms: waitEnabledMs },
+          ...view === undefined ? {} : { view },
+          ...expect === undefined ? {} : { expect },
+        },
       }, exec.callId, exec.signal, undefined, exec.agent?.session?.id)
       return clickContent(result)
     },
@@ -2908,7 +2993,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_drag',
     rawName: 'browser_drag',
-    description: 'Drag one labelled/ref source or coordinate point to a labelled/ref destination, coordinate point, or CSS dx/dy delta. Uses trusted pointer activation, hold, interpolated movement, and native HTML5 drag interception. Source and destination movement/value/selection/child/text evidence is reported separately; drop dispatch alone is not success. x/y and to_x/to_y default to current screenshot pixels with view_id/space guards; space:"css" uses viewport CSS pixels. dx/dy are always CSS pixels. from:{x,y}/to:{x,y} point aliases are accepted and normalized to x/y/to_x/to_y with a note. to_position supports center/top/right/bottom/left for labelled destinations. hold_ms is bounded to 3000. Google Docs drag selection is rejected. Prefer browser_type with an exact value for native range inputs when a spatial drag is not required. For exact crosshair or handle alignment on canvas/unlabelled UIs, zoom the target first with browser_screenshot scope:"region" and read coordinates directly from its 4-edge rulers.',
+    description: 'Drag one labelled/ref source or coordinate point to a labelled/ref destination, coordinate point, or CSS dx/dy delta. Unsupported on Google Docs (Docs drag selection is rejected; use browser_docs_select_text/browser_docs_format instead). Uses trusted pointer activation, hold, interpolated movement, and native HTML5 drag interception. Source and destination movement/value/selection/child/text evidence is reported separately; drop dispatch alone is not success. x/y and to_x/to_y default to current screenshot pixels with view_id/space guards; space:"css" uses viewport CSS pixels. dx/dy are always CSS pixels. from:{x,y}/to:{x,y} point aliases are accepted and normalized to x/y/to_x/to_y with a note. to_position supports center/top/right/bottom/left for labelled destinations. hold_ms is bounded to 3000. Prefer browser_type with an exact value for native range inputs when a spatial drag is not required. For exact crosshair or handle alignment on canvas/unlabelled UIs, zoom the target first with browser_screenshot scope:"region" and read coordinates directly from its 4-edge rulers.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3156,7 +3241,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_find',
     rawName: 'browser_find',
-    description: 'Fallback semantic find on ordinary pages when labels, read_text, and dedicated tools are insufficient. Searches rendered text, accessible control names, and non-password values across frames and open shadow roots, including off-screen content. Set scroll:true to scan virtualized lists that unmount off-screen rows. Returns at most 20 bounded matches without a screenshot. reveal:true scrolls only a unique or explicit occurrence into view and returns a fresh view; it never focuses, selects, clicks, or edits. Canvas editors are unsupported.',
+    description: 'Fallback semantic find on ordinary pages when labels, read_text, and dedicated tools are insufficient. Unsupported on Google Docs and canvas editors (use browser_docs_read/browser_docs_select_text instead). Searches rendered text, accessible control names, and non-password values across frames and open shadow roots, including off-screen content. Set scroll:true to scan virtualized lists that unmount off-screen rows. Returns at most 20 bounded matches without a screenshot. reveal:true scrolls only a unique or explicit occurrence into view and returns a fresh view; it never focuses, selects, clicks, or edits.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3943,17 +4028,21 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_write',
     rawName: 'browser_docs_write',
     docsGuidance: true,
-    description: 'Append a compound sequence at the current Google Doc’s end in one guarded call, including a fresh document. Use this FIRST for rich document creation instead of typing everything and repairing formatting later. Each block is one single-line paragraph {text,...formatting}, a mixed inline paragraph {runs:[...]}, one flat list group {items:[...], list:"numbered"|"bulleted"|"checklist"}, an intentional blank Normal paragraph {blank:true}, or {page_break:true}. Checklist items may be strings or {text,checked} objects; checked state is applied to the intended new item. Every run is formatted ahead of the caret before insertion. The executor verifies exported text, per-run formatting, list type/order, checklist checked states, page breaks, and the preserved prefix, then returns the appended outline. Completed export-verified results are text-only with explicit skipped-capture evidence; other outcomes retain their views. Does not insert at an arbitrary caret or convert existing lists.',
+    description: 'Insert a compound sequence at the current Google Doc’s end (default) or immediately after/before an exact anchor paragraph (via optional after_text or before_text + optional occurrence) in one guarded call, including a fresh document. Use this FIRST for rich document creation instead of typing everything and repairing formatting later. Each block is one single-line paragraph {text,...formatting}, a mixed inline paragraph {runs:[...]}, one flat list group {items:[...], list:"numbered"|"bulleted"|"checklist"}, an intentional blank Normal paragraph {blank:true}, {page_break:true}, or {horizontal_line:true}. Checklist items may be strings or {text,checked} objects; checked state is applied to the intended new item. Every run is formatted ahead of the caret before insertion. The executor verifies exported text, per-run formatting, list type/order, checklist checked states, page breaks, horizontal lines, and preserved surrounding prefix/suffix, then returns the inserted outline. Completed export-verified results are text-only with explicit skipped-capture evidence; other outcomes retain their views. Does not insert at an arbitrary unanchored caret or convert existing lists.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['blocks'],
+      not: { required: ['after_text', 'before_text'] },
       properties: {
+        after_text: { type: 'string', minLength: 1, maxLength: DOCS_TEXT_MAX_CHARS, description: 'Optional exact anchor text; insert blocks immediately after its containing paragraph instead of appending at document end.' },
+        before_text: { type: 'string', minLength: 1, maxLength: DOCS_TEXT_MAX_CHARS, description: 'Optional exact anchor text; insert blocks immediately before its containing paragraph instead of appending at document end.' },
+        occurrence: DOCS_OCCURRENCE_SCHEMA,
         blocks: {
           type: 'array',
           minItems: 1,
           maxItems: 50,
-          description: 'Up to 50 blocks and 20000 total characters. Each block must be exactly one of text, runs, items, blank:true, or page_break:true.',
+          description: 'Up to 50 blocks and 20000 total characters. Each block must be exactly one of text, runs, items, blank:true, page_break:true, or horizontal_line:true.',
           items: {
             type: 'object',
             additionalProperties: false,
@@ -3993,6 +4082,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
               list: { type: 'string', enum: ['numbered', 'bulleted', 'checklist'], description: 'Required for every items block, and items is required for every list block. Do not use to convert existing text.' },
               blank: { type: 'boolean', const: true, description: 'Standalone block kind only: true creates an empty Normal paragraph with no other fields. Omit this field otherwise; never send false or combine it with text/formatting.' },
               page_break: { type: 'boolean', const: true, description: 'Standalone block kind only: true inserts a page break with no other fields. Omit this field otherwise; never send false or combine it with text/formatting.' },
+              horizontal_line: { type: 'boolean', const: true, description: 'Standalone block kind only: true inserts a horizontal line (Insert > Horizontal line) with no other fields. Omit this field otherwise; never send false or combine it with text/formatting.' },
               paragraph_style: { type: 'string', enum: DOCS_PARAGRAPH_STYLES, description: 'Paragraph style; default Normal text. Not allowed on list groups.' },
               font_size: { type: 'integer', minimum: 1, maximum: 400, description: 'Desired whole-point font size.' },
               font: { type: 'string', minLength: 1, maxLength: DOCS_FONT_MAX_CHARS, description: 'Exact visible font name.' },
@@ -4007,7 +4097,8 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       },
     },
     async call(args, exec) {
-      rejectUnknownArguments('browser_docs_write', args, ['blocks'])
+      rejectUnknownArguments('browser_docs_write', args, ['blocks', 'after_text', 'before_text', 'occurrence'])
+      const anchor = normalizeDocsAnchorArgs(args, 'browser_docs_write')
       validateDocsWriteBlocks(args.blocks)
       const normalize = entry => ({
         ...entry,
@@ -4022,7 +4113,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         } : {},
         ...block.runs ? { runs: block.runs.map(normalize) } : {},
       }))
-      const result = await bridge.request({ op: 'docs', args: { action: 'write', blocks } }, exec.callId, exec.signal, 300_000, exec.agent?.session?.id)
+      const result = await bridge.request({ op: 'docs', args: { action: 'write', blocks, ...anchor } }, exec.callId, exec.signal, 300_000, exec.agent?.session?.id)
       return docsContent(result)
     },
   }))
@@ -4031,7 +4122,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
-    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in ONE call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. For any styled or merged new table, pass values + merges + styles together in action:"create" (e.g. {"action":"create","rows":2,"columns":2,"values":[["Banner",""],["A","B"]],"merges":[{"row":1,"column":1,"colspan":2}],"styles":[{"row":1,"bold":true,"cell_background":"#1f3d33","color":"#ffffff"}]}) instead of creating plain and following up with merge/format calls. Table/row/column addresses are one-based; all mutations of existing tables require table from read or create. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
+    description: 'Operate on Google Docs tables semantically instead of canvas coordinates, TSV pastes, or Tab sequences. Actions: read; create a 1-100 by 1-20 table at document end (or immediately after/before an anchor paragraph via optional after_text/before_text + occurrence) with optional values, merges ([{row,column,rowspan,colspan}]), and layered styles ([{row|rows,column|columns,cell_background,bold,italic,underline,font,font_size,color,highlight}]) in ONE call; write 1-100 cells with {row,column,value}; format 1-50 cell/row/column/table regions with text attributes and/or native cell_background shading in one call; insert_rows/insert_columns with optional row/column, before/after position, and 1-20 count; delete_rows/delete_columns with explicit index arrays; merge/unmerge exactly two horizontal cells; delete_table. For any styled or merged new table, pass values + merges + styles together in action:"create" (e.g. {"action":"create","rows":2,"columns":2,"values":[["Banner",""],["A","B"]],"merges":[{"row":1,"column":1,"colspan":2}],"styles":[{"row":1,"bold":true,"cell_background":"#1f3d33","color":"#ffffff"}]}) instead of creating plain and following up with merge/format calls. Table/row/column addresses are one-based; all mutations of existing tables require table from read or create. Empty values clear cells. Every mutation is export-verified with collateral checks and partial reporting. Other merged-cell writes and structural edits fail closed; reads and whole-table text formatting support them. Empty-table edits require a safe non-empty anchor.',
     inputSchema: docsTableSchema(),
     async call(args, exec) {
       const warnings = []
@@ -4191,7 +4282,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_format',
     rawName: 'browser_docs_format',
     docsGuidance: true,
-    description: 'Format 1-50 exact Google Docs text ranges in order in one guarded call. For known exact targets, make this your FIRST tool call without screenshots or manual Find/menu actions. Each edit requires text and at least one of paragraph_style, font_size, bold, italic, underline, font, color, or highlight. occurrence is optional: first, last, or a positive one-based integer; omitting it requires a unique current match and never defaults to first. Simple unique single edits use per-attribute toolbar verification; multi-edit, ordinal, color, and highlight requests use final per-edit export verification. Booleans are desired states, paragraph style affects the containing paragraph, and colors use #RRGGBB (highlight also accepts none). A single font-only edit may set remove_if_missing to delete only the matched text when the font is unavailable. Partial or failed results do not confirm failed or unverified edits.',
+    description: 'Format 1-50 exact Google Docs text ranges in order in one guarded call. For known exact targets, make this your FIRST tool call without screenshots or manual Find/menu actions. Each edit requires text and at least one of paragraph_style, align, font_size, bold, italic, underline, strikethrough, superscript, subscript, font, color, highlight, or link. occurrence is optional: first, last, or a positive one-based integer; omitting it requires a unique current match and never defaults to first. Simple unique single edits use per-attribute toolbar verification; multi-edit, ordinal, color, highlight, strikethrough, superscript, subscript, align, and link requests use final per-edit export verification. Booleans are desired states (superscript and subscript cannot both be true), paragraph_style and align affect the containing paragraph, colors use #RRGGBB (highlight also accepts none), and link accepts http(s)://, mailto:, or #heading=/#bookmark= URLs. A single font-only edit may set remove_if_missing to delete only the matched text when the font is unavailable. Partial or failed results do not confirm failed or unverified edits.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -4211,10 +4302,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
               text: { type: 'string', minLength: 1, maxLength: DOCS_TEXT_MAX_CHARS, description: 'Exact text to format. Without occurrence, the current match must be unique.' },
               occurrence: DOCS_OCCURRENCE_SCHEMA,
               paragraph_style: { type: 'string', enum: DOCS_PARAGRAPH_STYLES, description: 'Desired paragraph style for the containing paragraph.' },
+              align: { type: 'string', enum: DOCS_ALIGN_VALUES, description: 'Desired paragraph alignment (left, center, right, justify) for the containing paragraph.' },
               font_size: { type: 'integer', minimum: 1, maximum: 400, description: 'Desired whole-point font size.' },
               bold: { type: 'boolean', description: 'Desired bold state; false removes bold.' },
               italic: { type: 'boolean', description: 'Desired italic state; false removes italic.' },
               underline: { type: 'boolean', description: 'Desired underline state; false removes underline.' },
+              strikethrough: { type: 'boolean', description: 'Desired strikethrough state; false removes strikethrough.' },
+              superscript: { type: 'boolean', description: 'Desired superscript state; mutually exclusive with superscript:true + subscript:true.' },
+              subscript: { type: 'boolean', description: 'Desired subscript state; mutually exclusive with superscript:true + subscript:true.' },
               font: { type: 'string', minLength: 1, maxLength: DOCS_FONT_MAX_CHARS, description: 'Exact visible font name; partial names do not match.' },
               color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Desired six-digit text color; normalized to lowercase.' },
               highlight: {
@@ -4224,6 +4319,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
                 ],
                 description: 'Desired six-digit highlight color or none to remove highlighting.',
               },
+              link: { type: 'string', minLength: 1, maxLength: 2048, description: 'Apply hyperlink (http(s)://, mailto:, or #heading=/#bookmark= URL) to the matched text.' },
               remove_if_missing: { type: 'boolean', description: 'Only for one unique font-only edit: if the font is missing, delete the matched text only, never its paragraph break.' },
             },
           },
@@ -4260,6 +4356,8 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       const legacyFontRemoval = edits.length === 1 && edit.remove_if_missing !== undefined
       const simpleSingle = edits.length === 1 && edit.occurrence === undefined
         && edit.color === undefined && edit.highlight === undefined
+        && edit.strikethrough === undefined && edit.superscript === undefined
+        && edit.subscript === undefined && edit.align === undefined && edit.link === undefined
       const forward = legacyFontRemoval
         ? { action: 'set_font', ...edit }
         : simpleSingle ? { action: 'format', ...edit }
@@ -4301,7 +4399,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_batch',
     rawName: 'browser_batch',
-    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors accept mutating batches only when anchored to labelled controls in an open dialog/bubble/comment card (optionally with field-editing keys like ctrl+a/Enter/Tab, unlabelled type into that focused field, and wait_for).',
+    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Examples: open dialog fill+submit [{"op":"type","label":10,"text":"https://..."},{"op":"click","label":11,"wait_enabled_ms":3000}]; non-Docs click+wait [{"op":"click","label":4},{"op":"wait_for","text":"Saved"}]. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors accept mutating batches only when anchored to labelled controls in an open dialog/bubble/comment card (optionally with field-editing keys like ctrl+a/Enter/Tab, unlabelled type into that focused field, and wait_for).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -4359,6 +4457,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         }
         const expect = checkedActionExpect(actionArgs.expect, op, `browser_batch.actions[${index}].expect`, true)
         if (expect !== undefined) actionArgs.expect = expect
+        if (op === 'click' && actionArgs.wait_enabled_ms !== undefined) {
+          const waitEnabled = Number(actionArgs.wait_enabled_ms)
+          if (!Number.isSafeInteger(waitEnabled) || waitEnabled < 0 || waitEnabled > 3_000) {
+            throw new Error(`browser_batch actions[${index}] click wait_enabled_ms must be an integer from 0 to 3000`)
+          }
+          actionArgs = { ...actionArgs, wait_enabled_ms: waitEnabled }
+          declaredWaitMs += waitEnabled
+        }
         if (op === 'wait_for') {
           const { before: _before, after: _after, expect: _expect, ...waitArgs } = actionArgs
           actionArgs = {
@@ -4546,22 +4652,10 @@ export function apply(ctx, config = {}) {
     const osClipboard = config.osClipboard ?? createOsClipboard()
     const singleTableEditBySession = new Map()
     const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta)
-    /** @type {Map<string, number>} consecutive no-progress tool results per session:turn */
-    const noProgressByTurn = new Map()
-    /** @type {Map<string, any>} live agent handle by session id for pre-step model selection */
-    const agentBySession = new Map()
     /** @type {Map<string, { effort: string, reason: 'aborted'|'interrupted'|'partial'|'blocked' }>} effort of an immediately preceding aborted or PARTIAL/BLOCKED turn per session */
     const interruptedEffortBySession = new Map()
     /** @type {Map<string, { turn: number, label: 'DONE'|'PARTIAL'|'BLOCKED'|undefined }>} latest final assistant completion label per session */
     const lastAssistantLabelBySession = new Map()
-    const rememberSessionAgent = (sessionId, agent) => {
-      if (sessionId === undefined || agent === undefined || agent === null) return
-      agentBySession.set(sessionId, agent)
-      if (agentBySession.size > 50) {
-        const oldest = agentBySession.keys().next().value
-        if (oldest !== undefined) agentBySession.delete(oldest)
-      }
-    }
     const resolveTurnEffort = (agent, turn, explicitSessionId = undefined) => {
       const sessionId = explicitSessionId ?? (agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id))
       if (!Number.isSafeInteger(turn) || sessionId === undefined) return undefined
@@ -4593,30 +4687,6 @@ export function apply(ctx, config = {}) {
       }
       return effort
     }
-    const maybeEscalateTurnEffort = (sessionId, turn, agent) => {
-      if (!Number.isSafeInteger(turn) || sessionId === undefined) return undefined
-      const key = `${sessionId}:${turn}`
-      let effort = effortByTurn.get(key) ?? resolveTurnEffort(agent, turn, sessionId)
-      if (reasoningPolicy === 'auto' && (effort === 'off' || effort === 'minimal')) {
-        // The turn started with reasoning off or minimal for direct browser
-        // work, but the page keeps refusing to move. Switch to `low` for
-        // the rest of the turn: the effort cache makes this fire once, and
-        // a manual operator policy is never overridden.
-        const noProgress = noProgressByTurn.get(key) ?? 0
-        if (shouldEscalate(noProgress)) {
-          const from = effort
-          effort = escalateEffort(effort)
-          effortByTurn.set(key, effort)
-          const current = agent?.model?.current?.()
-          if (current !== undefined) {
-            try { agent.model.select({ ...current, reasoningEffort: effort }) } catch {}
-          }
-          bridge.logEvent('reasoning.escalated', { turn, from, to: effort, noProgress }, 'info')
-          bridge.activity({ kind: 'policy', policy: reasoningPolicy, classification: 'escalated', effort })
-        }
-      }
-      return effort
-    }
     // Transient live model activity: reasoning/thinking deltas, visible text,
     // partial tool calls, usage, and finish reasons. The durable session events
     // still drive the committed transcript.
@@ -4627,11 +4697,10 @@ export function apply(ctx, config = {}) {
         planRuntime.claim(agent, turn)
         confirmRuntime.claim(agent, turn)
         const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
-        rememberSessionAgent(sessionId, agent)
         if (!isRecord(message)) return
         // An internal continuation or retry notice stays inside the current
-        // turn: it must not reset the repeat guard, the executor circuit, or
-        // the no-progress count, and it is not the turn's user prompt.
+        // turn: it must not reset the repeat guard or the executor circuit,
+        // and it is not the turn's user prompt.
         if (isInternalNotice(message.source)) return
         watchSteerRuntime.claim(agent, turn)
         singleTableEditBySession.delete(sessionId ?? 'default')
@@ -4640,14 +4709,6 @@ export function apply(ctx, config = {}) {
           guard.setTurn(messageId ? `message:${messageId}` : `turn:${turn}`)
           bridge.resetExecutorCircuit()
           bridge.lastRejection = undefined
-          if (sessionId !== undefined) {
-            noProgressByTurn.delete(`${sessionId}:${turn}`)
-          } else {
-            const suffix = `:${turn}`
-            for (const key of noProgressByTurn.keys()) {
-              if (key.endsWith(suffix)) noProgressByTurn.delete(key)
-            }
-          }
         }
         const blocks = Array.isArray(message.content) ? message.content : []
         const text = blocks
@@ -4845,19 +4906,6 @@ export function apply(ctx, config = {}) {
           const data = isRecord(event.data) ? event.data : {}
           docsFinalCheck.observeToolResult(session?.id, data)
           planRuntime.observeToolResult(session, data)
-          const sessionId = session?.id === undefined || session?.id === null ? undefined : String(session.id)
-          const turn = Number.isSafeInteger(data.turn) ? data.turn : undefined
-          if (turn !== undefined && sessionId !== undefined) {
-            const key = `${sessionId}:${turn}`
-            // Consecutive results without visible progress count toward
-            // escalation; any other tool result resets the run to zero.
-            noProgressByTurn.set(key, toolResultNoProgress(data) ? (noProgressByTurn.get(key) ?? 0) + 1 : 0)
-            if (noProgressByTurn.size > 200) {
-              const oldest = noProgressByTurn.keys().next().value
-              if (oldest !== undefined) noProgressByTurn.delete(oldest)
-            }
-            maybeEscalateTurnEffort(sessionId, turn, agentBySession.get(sessionId))
-          }
           scheduleImagePrune(session, 'mid')
           return
         }
@@ -5047,7 +5095,8 @@ export function apply(ctx, config = {}) {
     let lastAttemptId = ''
 
     // Reasoning policy: classify the turn once and hold that effort for every
-    // step of the turn. Only routes that declare reasoning efforts participate.
+    // step of the turn, whatever the tool results bring. Only routes that
+    // declare reasoning efforts participate.
     ctx.on('agent/request', async ({ agent, turn, step }, next) => {
       planRuntime.claim(agent, turn)
       confirmRuntime.claim(agent, turn)
@@ -5056,10 +5105,9 @@ export function apply(ctx, config = {}) {
       try {
         // Session identity prevents separate chats from sharing turn-1 fingerprints.
         const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
-        rememberSessionAgent(sessionId, agent)
         if (Number.isSafeInteger(turn)) guard.setTurn(`${sessionId ?? 'unknown'}:${turn}`)
         if (config.reasoningEffort && sessionId !== undefined) {
-          const effort = maybeEscalateTurnEffort(sessionId, turn, agent)
+          const effort = resolveTurnEffort(agent, turn, sessionId)
           if (effort !== undefined && effort !== config.reasoningEffort) {
             // DSH's prepareRequest throws if agent/request proposes a different
             // reasoningEffort after preStep fixed selection. Queue any mismatch via

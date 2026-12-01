@@ -182,12 +182,34 @@ function validateCreateStyles(styles, rows, columns) {
   })
 }
 
+function validateAnchorArgs(args) {
+  const hasAfter = args.after_text !== undefined
+  const hasBefore = args.before_text !== undefined
+  if (hasAfter && hasBefore) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'create cannot specify both after_text and before_text')
+  const out = {}
+  for (const field of ['after_text', 'before_text']) {
+    if (args[field] === undefined) continue
+    if (typeof args[field] !== 'string' || args[field].trim().length === 0 || args[field].length > 1_000 || /[\r\n]/u.test(args[field])) {
+      throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', `${field} must be a non-empty single-line string of at most 1000 characters`)
+    }
+    out[field] = args[field]
+  }
+  if (args.occurrence !== undefined) {
+    if (!hasAfter && !hasBefore) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'occurrence requires after_text or before_text')
+    if (args.occurrence !== 'first' && args.occurrence !== 'last' && (!Number.isInteger(args.occurrence) || args.occurrence < 1)) {
+      throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'occurrence must be "first", "last", or a positive integer')
+    }
+    out.occurrence = args.occurrence
+  }
+  return out
+}
+
 export function parseDocsTableArgs(args = {}) {
   if (args?.action === 'table' && typeof args.tableAction === 'string') {
     const { tableAction, ...rest } = args
     args = { ...rest, action: tableAction }
   }
-  checkKeys(args, ['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count'], 'browser_docs_table')
+  checkKeys(args, ['action', 'table', 'rows', 'columns', 'values', 'merges', 'styles', 'edits', 'row', 'column', 'position', 'count', 'after_text', 'before_text', 'occurrence'], 'browser_docs_table')
   if (typeof args.action !== 'string') throw tableFailure('DOCS_TABLE_BAD_ACTION', 'action is required')
   optionalTable(args)
   switch (args.action) {
@@ -195,9 +217,10 @@ export function parseDocsTableArgs(args = {}) {
       if (Object.keys(args).some(key => !['action', 'table'].includes(key))) throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'read accepts only action and table')
       return { action: 'read', table: args.table }
     case 'create': {
-      if (Object.keys(args).some(key => !['action', 'rows', 'columns', 'values', 'merges', 'styles'].includes(key))) {
-        throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'create accepts only rows, columns, and optional values, merges, and styles')
+      if (Object.keys(args).some(key => !['action', 'rows', 'columns', 'values', 'merges', 'styles', 'after_text', 'before_text', 'occurrence'].includes(key))) {
+        throw tableFailure('DOCS_TABLE_BAD_ARGUMENT', 'create accepts only rows, columns, and optional values, merges, styles, after_text, before_text, and occurrence')
       }
+      const anchor = validateAnchorArgs(args)
       const rows = boundedIndex(args.rows, DOCS_TABLE_MAX_ROWS, 'rows')
       const columns = boundedIndex(args.columns, DOCS_TABLE_MAX_COLUMNS, 'columns')
       let total = 0
@@ -219,6 +242,7 @@ export function parseDocsTableArgs(args = {}) {
         ...values === undefined ? {} : { values },
         ...merges === undefined ? {} : { merges },
         ...styles === undefined ? {} : { styles },
+        ...anchor,
       }
     }
     case 'write': {
@@ -304,15 +328,35 @@ export function docsTableCellOrder(table) {
   return cells
 }
 
+function formatAvailableTablesSummary(tables) {
+  if (!Array.isArray(tables) || tables.length === 0) return ''
+  const shown = tables.slice(0, 6).map(table => {
+    const cols = docsTableColumns(table)
+    const preview = (table.rows?.[0] ?? [])
+      .slice(0, 3)
+      .map(cell => String(cell?.text ?? '').replace(/\s+/gu, ' ').trim().slice(0, 20))
+      .filter(Boolean)
+      .join(' | ')
+    return `${table.index} (${table.rows.length}x${cols}${preview ? `: ${JSON.stringify(preview)}` : ''})`
+  })
+  const extra = tables.length > shown.length ? `, +${tables.length - shown.length} more` : ''
+  return ` Available tables (1..${tables.length}): ${shown.join(', ')}${extra}.`
+}
+
 export function selectDocsTable(blocks, selector) {
   const tables = docsTables(blocks)
   if (selector !== undefined) {
     const table = tables.find(item => item.index === selector)
-    if (!table) throw tableFailure('DOCS_TABLE_NOT_FOUND', `Table ${selector} was not found; read the document tables again`)
+    if (!table) {
+      const hint = tables.length > 0 ? formatAvailableTablesSummary(tables) : ' The document contains no tables.'
+      throw tableFailure('DOCS_TABLE_NOT_FOUND', `Table ${selector} was not found; read the document tables again.${hint}`)
+    }
     return table
   }
   if (tables.length === 0) throw tableFailure('DOCS_TABLE_NOT_FOUND', 'The document contains no tables')
-  if (tables.length > 1) throw tableFailure('DOCS_TABLE_REQUIRED', `The document contains ${tables.length} tables; pass a one-based table index`)
+  if (tables.length > 1) {
+    throw tableFailure('DOCS_TABLE_REQUIRED', `The document contains ${tables.length} tables; pass a one-based table index.${formatAvailableTablesSummary(tables)}`)
+  }
   return tables[0]
 }
 

@@ -214,6 +214,75 @@ assert.equal(reveal.staleError.attempted, false, 'the refused click was not atte
 assert.equal(reveal.staleError.hasImage, true, 'the refusal carries a fresh full view')
 console.log('PASS reveal scrolls only, preserves user state, returns a fresh view, and rejects old coordinates')
 
+// S4b regression: virtualized list that replaces row DOM nodes on every scroll event
+// (reproduces Gauntlet div.feed where scrollIntoView detached the matched node -> FIND_REVEAL_FAILED).
+const virtualFeed = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      document.body.innerHTML = ''
+      document.body.style.margin = '0'
+      const spacerTop = document.createElement('div')
+      spacerTop.style.height = '180px'
+      spacerTop.textContent = 'Header above feed'
+      const feed = document.createElement('div')
+      feed.className = 'feed'
+      feed.tabIndex = 0
+      feed.style.cssText = 'height: 460px; width: 700px; overflow-y: auto; border: 1px solid #888; position: relative;'
+      const inner = document.createElement('div')
+      inner.style.cssText = 'height: 18000px; position: relative;'
+      feed.appendChild(inner)
+      document.body.appendChild(spacerTop)
+      document.body.appendChild(feed)
+      const ROW_H = 45
+      const TOTAL = 400
+      const render = () => {
+        const top = feed.scrollTop
+        const start = Math.max(0, Math.floor(top / ROW_H) - 2)
+        const end = Math.min(TOTAL, Math.ceil((top + feed.clientHeight) / ROW_H) + 2)
+        // Replace all DOM nodes on every scroll (real virtualizer recycling behavior)
+        inner.innerHTML = ''
+        for (let i = start; i < end; i += 1) {
+          const row = document.createElement('div')
+          row.style.cssText = 'position:absolute;left:0;right:0;height:44px;top:' + (i * ROW_H) + 'px;'
+          const span = document.createElement('span')
+          span.textContent = i === 360 ? 'ORD-1089-S' : ('ORD-' + (1000 + i) + '-A')
+          const btn = document.createElement('button')
+          btn.textContent = 'Flag'
+          row.appendChild(span)
+          row.appendChild(btn)
+          inner.appendChild(row)
+        }
+      }
+      feed.addEventListener('scroll', render)
+      render()
+    },
+  })
+  const result = await mod.execute('find', { query: 'ORD-1089-S', scroll: true, reveal: true }, settings)
+  const [{ result: live }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      const feed = document.querySelector('.feed')
+      const span = [...document.querySelectorAll('.feed span')].find(el => el.textContent === 'ORD-1089-S')
+      const rect = span?.getBoundingClientRect()
+      return {
+        scrollTop: feed?.scrollTop ?? -1,
+        foundLive: Boolean(span),
+        rect: rect ? { top: Math.round(rect.top), bottom: Math.round(rect.bottom), height: Math.round(rect.height) } : null,
+        vh: window.innerHeight,
+      }
+    },
+  })
+  return { result, live }
+})()`)
+assert.equal(virtualFeed.result.find.matchCount, 1)
+assert.equal(virtualFeed.result.find.revealed, true)
+assert.equal(virtualFeed.result.reveal.inViewport, true)
+assert.equal(virtualFeed.live.foundLive, true, 'virtualized target row remains mounted after reveal')
+assert.ok(virtualFeed.live.scrollTop > 15_000, `feed scrolled to virtualized needle (got ${virtualFeed.live.scrollTop})`)
+assert.ok(virtualFeed.live.rect && virtualFeed.live.rect.top >= 0 && virtualFeed.live.rect.bottom <= virtualFeed.live.vh, `needle is visible in viewport (${JSON.stringify(virtualFeed.live.rect)})`)
+console.log('PASS S4b virtualized DOM-recycling feed scroll+reveal lands with needle visible in viewport')
+
 const canvas = await evaluate(`(async () => { ${prefix}
   await chrome.tabs.update(tabId, { active: true, url: '${BASE}/canvas.html' })
   await new Promise(resolve => setTimeout(resolve, 700))
