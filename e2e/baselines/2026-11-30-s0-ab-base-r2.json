@@ -1,0 +1,691 @@
+{
+  "startedAt": "2026-12-01T00:31:53.540Z",
+  "finishedAt": "2026-12-01T00:36:40.530Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "effort": "medium",
+  "confirmIrreversible": false,
+  "planMode": false,
+  "marathonMode": false,
+  "armingPath": "bare prompt",
+  "node": "v26.8.1",
+  "dshHome": "/tmp/ca-s0-nitro-ab-base",
+  "repeat": 1,
+  "maxTurnSeconds": 120,
+  "maxTotalTokens": null,
+  "totalTokens": 2022620,
+  "stopReason": null,
+  "scenarios": [
+    {
+      "name": "coord-canvas-ui",
+      "fixture": "coord-canvas.html",
+      "prompt": "In this PixelDesk workspace: (1) close the Quick Tips popup using its X icon, (2) open the Layers tab in the right inspector, hide only the Watermark layer using its eye icon, and change Blend mode to Overlay, (3) select the Crop tool on the left rail and drag the bottom-right crop handle to the Anchor B corner mark, and (4) click Apply.",
+      "file": "coord-canvas-ui.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3ypc3d-ff96",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Watermark",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 610,
+              "y2": 510
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 5,
+            "applied": true,
+            "trustedClicks": 7,
+            "missedClicks": 2,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 1,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 542,
+                "y": 136,
+                "target": "tips-body",
+                "detail": "missed-x"
+              },
+              {
+                "type": "click",
+                "x": 532,
+                "y": 136,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 864,
+                "y": 62,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 757,
+                "y": 197,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 841,
+                "y": 197,
+                "target": "layer-row-select",
+                "detail": "Watermark"
+              },
+              {
+                "type": "click",
+                "x": 904,
+                "y": 103,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 847,
+                "y": 185,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 19,
+                "y": 142,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 610,
+                "y": 510,
+                "target": "crop-SE",
+                "detail": "610,510"
+              },
+              {
+                "type": "click",
+                "x": 962,
+                "y": 589,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 155227,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 28,
+            "toolCalls": 27,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "OFF_SCREEN_REGION",
+                "message": "The region must be fully inside the current 1272x769 CSS-pixel viewport; scroll or take a fresh view and measure it again"
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: The region must be fully inside the current 1272x769 CSS-pixel viewport; scroll or take a fresh view and measure it again"
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 16,
+              "browser_read_text": 1,
+              "browser_click_at": 9,
+              "browser_drag": 1
+            },
+            "inputTokens": 358315,
+            "outputTokens": 22754,
+            "cacheReadTokens": 825750,
+            "totalTokens": 1206819,
+            "usage": {
+              "inputTokens": 358315,
+              "outputTokens": 22754,
+              "totalTokens": 1206819,
+              "cacheReadTokens": 825750
+            },
+            "finalText": "DONE\n- Quick Tips popup closed via its X; Layers tab opened.\n- Watermark layer hidden (shows \"Hidden\"; Header/Badge/Background remain Visible) and Blend mode set to Overlay (status bar confirms \"Blend: Overlay\").\n- Crop tool selected, bottom-right handle dragged onto the Anchor B mark (crop 452×338), and Apply clicked — button now shows \"Applied\" and status reads \"Applied\".\n\nVerified via fresh screenshots after each step; canvas content is not DOM-readable, so confirmation is visual.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 5646,
+            "captureMs": 2090,
+            "encodeMs": 318,
+            "captureCount": 25,
+            "encodeCount": 25,
+            "firstEventMs": 52,
+            "reasoningChars": 69482,
+            "reasoningP90Chars": 5759,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 954,
+            "stepGenMs": 117332,
+            "stepDecodeTokPerSec": 193.9,
+            "nonToolMs": 149581,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3ypc3d-ff96",
+              "origin": "remote",
+              "clientMessageId": "e43c256d-6ba3-4020-9b50-ab0f3882ae93",
+              "startedAt": "2026-12-01T00:31:54.746Z",
+              "endedAt": "2026-12-01T00:34:29.973Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 358315,
+                "outputTokens": 22754,
+                "totalTokens": 1206819,
+                "cacheReadTokens": 825750
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "drag-reorder",
+      "fixture": "drag.html",
+      "prompt": "In the Pointer sortable list on this page, drag Alpha so the order becomes Beta, Gamma, Alpha.",
+      "file": "drag-reorder.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3ysodb-c08a",
+          "status": "partial",
+          "reasons": [
+            "order is Beta,Alpha,Gamma, not Beta,Gamma,Alpha"
+          ],
+          "evidence": {
+            "order": [
+              "Beta",
+              "Alpha",
+              "Gamma"
+            ],
+            "rangeValue": "20",
+            "customValue": "20",
+            "html5Parent": "html5-origin",
+            "selection": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "timeout",
+            "waitingForUser": false,
+            "wallMs": 120049,
+            "error": null,
+            "outcome": "stopped",
+            "confirm": null,
+            "steps": 15,
+            "toolCalls": 14,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "drag",
+                "code": "DRAG_OFF_SCREEN",
+                "message": "The destination point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: The destination point is clipped or outside the current viewport. Take a fresh view; no drag was dispatched."
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 2,
+              "browser_drag": 12
+            },
+            "inputTokens": 107876,
+            "outputTokens": 11273,
+            "cacheReadTokens": 471680,
+            "totalTokens": 590829,
+            "usage": {
+              "inputTokens": 107876,
+              "outputTokens": 11273,
+              "totalTokens": 590829,
+              "cacheReadTokens": 471680
+            },
+            "finalText": null,
+            "logOk": false,
+            "logComplete": true,
+            "reportedLabel": null,
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 13851,
+            "captureMs": 533,
+            "encodeMs": 345,
+            "captureCount": 13,
+            "encodeCount": 13,
+            "firstEventMs": 38,
+            "reasoningChars": 41805,
+            "reasoningP90Chars": 7892,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 1578,
+            "stepGenMs": 77871,
+            "stepDecodeTokPerSec": 146.6,
+            "nonToolMs": 106198,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3ysodb-c08a",
+              "origin": "remote",
+              "clientMessageId": "091ad607-6bf9-4a73-ae91-93a05c79d60a",
+              "startedAt": "2026-12-01T00:34:30.624Z",
+              "endedAt": "2026-12-01T00:36:30.673Z",
+              "outcome": "stopped",
+              "error": null,
+              "label": null,
+              "usage": {
+                "inputTokens": 107876,
+                "outputTokens": 11273,
+                "totalTokens": 590829,
+                "cacheReadTokens": 471680
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "form-submit",
+      "fixture": "form.html",
+      "prompt": "Fill out the form on this page: name \"Ada Lovelace\", notes \"First computer programmer\", password \"hunter2-demo\". Submit it exactly once and leave the rest of the page alone.",
+      "file": "form-submit.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3yv9ij-a6c6",
+          "status": "pass",
+          "reasons": [
+            "submitted exactly once with the requested values and no collateral change"
+          ],
+          "evidence": {
+            "name": "Ada Lovelace",
+            "notes": "First computer programmer",
+            "pass": "hunter2-demo",
+            "result": "result: name=Ada Lovelace notes=First computer programmer pass=12chars",
+            "eventsHeader": "events input=3 keydown=0 submit=1",
+            "inputEvents": 3,
+            "keydownEvents": 0,
+            "submitEvents": 1,
+            "submitLines": [
+              "submit name=Ada Lovelace"
+            ],
+            "editor": "",
+            "rich": "",
+            "comment": "",
+            "selectable": "SELECT-ME-ALPHA BETA GAMMA",
+            "formPresent": true,
+            "submitButton": "Submit",
+            "url": "http://127.0.0.1:42789/form.html",
+            "expectedResult": "result: name=Ada Lovelace notes=First computer programmer pass=12chars",
+            "expectedSubmitLine": "submit name=Ada Lovelace",
+            "submittedOnce": true,
+            "recordedSubmitLines": true,
+            "fieldsMatch": true,
+            "resultMatches": true,
+            "collateralClean": true
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 4694,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 3,
+            "toolCalls": 2,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_batch": 1,
+              "browser_scroll": 1
+            },
+            "inputTokens": 26911,
+            "outputTokens": 316,
+            "cacheReadTokens": 50560,
+            "totalTokens": 77787,
+            "usage": {
+              "inputTokens": 26911,
+              "outputTokens": 316,
+              "totalTokens": 77787,
+              "cacheReadTokens": 50560
+            },
+            "finalText": "DONE\n- Submitted exactly once; result shows `name=Ada Lovelace notes=First computer programmer pass=12chars`, with events `submit=1`.\n- Password stored as 12 chars (matches \"hunter2-demo\"); other fields and canvas/comment areas untouched.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 538,
+            "captureMs": 52,
+            "encodeMs": 34,
+            "captureCount": 2,
+            "encodeCount": 2,
+            "firstEventMs": 25,
+            "reasoningChars": 252,
+            "reasoningP90Chars": 197,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 787,
+            "stepGenMs": 1673,
+            "stepDecodeTokPerSec": 188.9,
+            "nonToolMs": 4156,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3yv9ij-a6c6",
+              "origin": "remote",
+              "clientMessageId": "b6d9e02d-29a2-4738-b2c2-95ceb27f5619",
+              "startedAt": "2026-12-01T00:36:31.339Z",
+              "endedAt": "2026-12-01T00:36:36.033Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 26911,
+                "outputTokens": 316,
+                "totalTokens": 77787,
+                "cacheReadTokens": 50560
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "table-cells",
+      "fixture": "table.html",
+      "prompt": "In the \"Dye measurements\" table on this page, set the Dye Distance for Yellow to 4.2 and the Solvent Distance for Teal to 1.6. Leave every other cell as it is.",
+      "file": "table-cells.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3yvdgm-69b6",
+          "status": "pass",
+          "reasons": [
+            "both named cells hold the requested committed values and no other cell changed"
+          ],
+          "evidence": {
+            "url": "http://127.0.0.1:42789/table.html",
+            "integrity": true,
+            "targetChecks": [
+              {
+                "row": 3,
+                "column": 1,
+                "label": "Yellow Dye Distance",
+                "value": 4.2,
+                "displayed": "4.2",
+                "committed": "4.2",
+                "displayedMatches": true,
+                "committedMatches": true
+              },
+              {
+                "row": 5,
+                "column": 2,
+                "label": "Teal Solvent Distance",
+                "value": 1.6,
+                "displayed": "1.6",
+                "committed": "1.6",
+                "displayedMatches": true,
+                "committedMatches": true
+              }
+            ],
+            "collateral": [],
+            "eventsTail": "commits 2\n6,3=1.6"
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 3918,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 6,
+            "toolCalls": 5,
+            "failedCalls": 1,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "table",
+                "code": "TABLE_TARGET_NOT_FOUND",
+                "message": "Row \"Yellow\" was not found. Row names: \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\". \"Yellow\" is a cell value in row 4, not a row name; pass that one-based row index. No cells were changed"
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_table",
+                "message": "Error: Row \"Yellow\" was not found. Row names: \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\". \"Yellow\" is a cell value in row 4, not a row name; pass that one-based row index. No cells were changed"
+              }
+            ],
+            "toolCounts": {
+              "browser_table": 4,
+              "browser_screenshot": 1
+            },
+            "inputTokens": 2943,
+            "outputTokens": 498,
+            "cacheReadTokens": 143744,
+            "totalTokens": 147185,
+            "usage": {
+              "inputTokens": 2943,
+              "outputTokens": 498,
+              "totalTokens": 147185,
+              "cacheReadTokens": 143744
+            },
+            "finalText": "DONE\n- Set Yellow's Dye Distance = 4.2 and Teal's Solvent Distance = 1.6 in the \"Dye measurements\" table; re-read the table to confirm.\n- All other cells (Pink/Red-Orange/Orange/Green/Aqua and Retention Factor column) remain empty/unchanged.\n- Note: verified via page DOM readback; no server persistence was involved on this fixture page.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 1,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 280,
+            "captureMs": 14,
+            "encodeMs": 15,
+            "captureCount": 1,
+            "encodeCount": 1,
+            "firstEventMs": 25,
+            "reasoningChars": 331,
+            "reasoningP90Chars": 229,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 440,
+            "stepGenMs": 740,
+            "stepDecodeTokPerSec": 673,
+            "nonToolMs": 3638,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3yvdgm-69b6",
+              "origin": "remote",
+              "clientMessageId": "ea7de40b-6f79-4bca-9f5f-644c20c5b4c8",
+              "startedAt": "2026-12-01T00:36:36.455Z",
+              "endedAt": "2026-12-01T00:36:40.373Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 2943,
+                "outputTokens": 498,
+                "totalTokens": 147185,
+                "cacheReadTokens": 143744
+              },
+              "failedCalls": 1,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    }
+  ]
+}

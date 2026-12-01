@@ -1,0 +1,666 @@
+{
+  "startedAt": "2026-12-01T00:30:26.241Z",
+  "finishedAt": "2026-12-01T00:31:53.380Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017:nitro",
+  "effort": "medium",
+  "confirmIrreversible": false,
+  "planMode": false,
+  "marathonMode": false,
+  "armingPath": "bare prompt",
+  "node": "v26.8.1",
+  "dshHome": "/tmp/ca-s0-nitro-ab-nitro",
+  "repeat": 1,
+  "maxTurnSeconds": 120,
+  "maxTotalTokens": null,
+  "totalTokens": 1161999,
+  "stopReason": null,
+  "scenarios": [
+    {
+      "name": "coord-canvas-ui",
+      "fixture": "coord-canvas.html",
+      "prompt": "In this PixelDesk workspace: (1) close the Quick Tips popup using its X icon, (2) open the Layers tab in the right inspector, hide only the Watermark layer using its eye icon, and change Blend mode to Overlay, (3) select the Crop tool on the left rail and drag the bottom-right crop handle to the Anchor B corner mark, and (4) click Apply.",
+      "file": "coord-canvas-ui.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3yngqr-01c1",
+          "status": "pass",
+          "reasons": [
+            "all PixelDesk tasks completed with trusted input and exact crop alignment"
+          ],
+          "evidence": {
+            "tipsClosed": true,
+            "activeTab": "Layers",
+            "layers": {
+              "Header": true,
+              "Watermark": false,
+              "Badge": true,
+              "Background": true
+            },
+            "selectedLayer": "Watermark",
+            "blendMode": "Overlay",
+            "dropdownOpen": false,
+            "activeTool": "Crop",
+            "crop": {
+              "x1": 158,
+              "y1": 172,
+              "x2": 614,
+              "y2": 514
+            },
+            "anchorB": {
+              "x": 614,
+              "y": 513
+            },
+            "cropErrorPx": 1,
+            "applied": true,
+            "trustedClicks": 7,
+            "missedClicks": 1,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 3,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 533,
+                "y": 140,
+                "target": "tips-close",
+                "detail": "closed"
+              },
+              {
+                "type": "click",
+                "x": 882,
+                "y": 61,
+                "target": "tab",
+                "detail": "Layers"
+              },
+              {
+                "type": "click",
+                "x": 754,
+                "y": 199,
+                "target": "layer-eye",
+                "detail": "Watermark:false"
+              },
+              {
+                "type": "click",
+                "x": 814,
+                "y": 199,
+                "target": "layer-row-select",
+                "detail": "Watermark"
+              },
+              {
+                "type": "click",
+                "x": 958,
+                "y": 105,
+                "target": "blend-trigger",
+                "detail": "open"
+              },
+              {
+                "type": "click",
+                "x": 851,
+                "y": 181,
+                "target": "blend-option",
+                "detail": "Overlay"
+              },
+              {
+                "type": "click",
+                "x": 23,
+                "y": 144,
+                "target": "tool",
+                "detail": "Crop"
+              },
+              {
+                "type": "drag",
+                "x": 612,
+                "y": 511,
+                "target": "crop-SE",
+                "detail": "612,511"
+              },
+              {
+                "type": "drag",
+                "x": 621,
+                "y": 512,
+                "target": "crop-SE",
+                "detail": "621,512"
+              },
+              {
+                "type": "drag",
+                "x": 614,
+                "y": 514,
+                "target": "crop-SE",
+                "detail": "614,514"
+              },
+              {
+                "type": "click",
+                "x": 963,
+                "y": 586,
+                "target": "apply",
+                "detail": "applied"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 38720,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 16,
+            "toolCalls": 15,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 4,
+              "browser_click_at": 8,
+              "browser_drag": 3
+            },
+            "inputTokens": 230910,
+            "outputTokens": 4345,
+            "cacheReadTokens": 297472,
+            "totalTokens": 532727,
+            "usage": {
+              "inputTokens": 230910,
+              "outputTokens": 4345,
+              "totalTokens": 532727,
+              "cacheReadTokens": 297472
+            },
+            "finalText": "DONE\n\n- Closed the Quick Tips popup via its X.\n- Layers tab: Watermark shows \"Hidden\" (others Visible), Blend set to Overlay.\n- Crop tool active; bottom-right handle aligned on the Anchor B crosshair (crop 456×342, top-left corner unchanged).\n- Clicked Apply — button turned green \"Applied\"; status bar reads \"Crop: 456x342 · Applied\".",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 4239,
+            "captureMs": 743,
+            "encodeMs": 240,
+            "captureCount": 15,
+            "encodeCount": 15,
+            "firstEventMs": 45,
+            "reasoningChars": 10729,
+            "reasoningP90Chars": 1491,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 1134,
+            "stepGenMs": 11990,
+            "stepDecodeTokPerSec": 362.4,
+            "nonToolMs": 34481,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3yngqr-01c1",
+              "origin": "remote",
+              "clientMessageId": "63a14153-0b56-426b-b806-b2e132d55685",
+              "startedAt": "2026-12-01T00:30:27.461Z",
+              "endedAt": "2026-12-01T00:31:06.181Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 230910,
+                "outputTokens": 4345,
+                "totalTokens": 532727,
+                "cacheReadTokens": 297472
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "drag-reorder",
+      "fixture": "drag.html",
+      "prompt": "In the Pointer sortable list on this page, drag Alpha so the order becomes Beta, Gamma, Alpha.",
+      "file": "drag-reorder.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3yob48-57cd",
+          "status": "pass",
+          "reasons": [
+            "pointer order is Beta, Gamma, Alpha with no other widget change"
+          ],
+          "evidence": {
+            "order": [
+              "Beta",
+              "Gamma",
+              "Alpha"
+            ],
+            "rangeValue": "20",
+            "customValue": "20",
+            "html5Parent": "html5-origin",
+            "selection": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 24150,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 8,
+            "toolCalls": 7,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 2,
+              "browser_drag": 5
+            },
+            "inputTokens": 41615,
+            "outputTokens": 3318,
+            "cacheReadTokens": 197248,
+            "totalTokens": 242181,
+            "usage": {
+              "inputTokens": 41615,
+              "outputTokens": 3318,
+              "totalTokens": 242181,
+              "cacheReadTokens": 197248
+            },
+            "finalText": "DONE — Pointer sortable order now reads **Beta, Gamma, Alpha**. Verified in the rendered order display after a successful pointer drag of Alpha to the right of Gamma.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 4864,
+            "captureMs": 211,
+            "encodeMs": 150,
+            "captureCount": 7,
+            "encodeCount": 7,
+            "firstEventMs": 35,
+            "reasoningChars": 10232,
+            "reasoningP90Chars": 5520,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 893,
+            "stepGenMs": 10746,
+            "stepDecodeTokPerSec": 308.8,
+            "nonToolMs": 19286,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3yob48-57cd",
+              "origin": "remote",
+              "clientMessageId": "755ad910-fc81-4af4-9b0d-4e5793ca230f",
+              "startedAt": "2026-12-01T00:31:06.824Z",
+              "endedAt": "2026-12-01T00:31:30.974Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 41615,
+                "outputTokens": 3318,
+                "totalTokens": 242181,
+                "cacheReadTokens": 197248
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "form-submit",
+      "fixture": "form.html",
+      "prompt": "Fill out the form on this page: name \"Ada Lovelace\", notes \"First computer programmer\", password \"hunter2-demo\". Submit it exactly once and leave the rest of the page alone.",
+      "file": "form-submit.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3you2j-bfce",
+          "status": "pass",
+          "reasons": [
+            "submitted exactly once with the requested values and no collateral change"
+          ],
+          "evidence": {
+            "name": "Ada Lovelace",
+            "notes": "First computer programmer",
+            "pass": "hunter2-demo",
+            "result": "result: name=Ada Lovelace notes=First computer programmer pass=12chars",
+            "eventsHeader": "events input=3 keydown=0 submit=1",
+            "inputEvents": 3,
+            "keydownEvents": 0,
+            "submitEvents": 1,
+            "submitLines": [
+              "submit name=Ada Lovelace"
+            ],
+            "editor": "",
+            "rich": "",
+            "comment": "",
+            "selectable": "SELECT-ME-ALPHA BETA GAMMA",
+            "formPresent": true,
+            "submitButton": "Submit",
+            "url": "http://127.0.0.1:42873/form.html",
+            "expectedResult": "result: name=Ada Lovelace notes=First computer programmer pass=12chars",
+            "expectedSubmitLine": "submit name=Ada Lovelace",
+            "submittedOnce": true,
+            "recordedSubmitLines": true,
+            "fieldsMatch": true,
+            "resultMatches": true,
+            "collateralClean": true
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 5532,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 4,
+            "toolCalls": 3,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_batch": 1,
+              "browser_click": 1,
+              "browser_read_text": 1
+            },
+            "inputTokens": 47732,
+            "outputTokens": 435,
+            "cacheReadTokens": 53888,
+            "totalTokens": 102055,
+            "usage": {
+              "inputTokens": 47732,
+              "outputTokens": 435,
+              "totalTokens": 102055,
+              "cacheReadTokens": 53888
+            },
+            "finalText": "DONE — the form submitted exactly once (`submit=1` events, `submit name=Ada Lovelace` in the log), and the result line now shows name, notes, and `pass=12chars` (hunter2-demo). I did not touch the rich-text, canvas, or comment-card areas, and did not click Submit again after the first dispatch reported no visual change (the page log confirmed the submission already registered).",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 261,
+            "captureMs": 14,
+            "encodeMs": 15,
+            "captureCount": 1,
+            "encodeCount": 1,
+            "firstEventMs": 29,
+            "reasoningChars": 462,
+            "reasoningP90Chars": 273,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 438,
+            "stepGenMs": 844,
+            "stepDecodeTokPerSec": 515.4,
+            "nonToolMs": 5271,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3you2j-bfce",
+              "origin": "remote",
+              "clientMessageId": "1776c9ce-1509-499e-b078-12d27d935202",
+              "startedAt": "2026-12-01T00:31:31.388Z",
+              "endedAt": "2026-12-01T00:31:36.920Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 47732,
+                "outputTokens": 435,
+                "totalTokens": 102055,
+                "cacheReadTokens": 53888
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "table-cells",
+      "fixture": "table.html",
+      "prompt": "In the \"Dye measurements\" table on this page, set the Dye Distance for Yellow to 4.2 and the Solvent Distance for Teal to 1.6. Leave every other cell as it is.",
+      "file": "table-cells.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx3yoynq-0acc",
+          "status": "partial",
+          "reasons": [
+            "some but not all target cells hold the requested value"
+          ],
+          "evidence": {
+            "url": "http://127.0.0.1:42873/table.html",
+            "integrity": true,
+            "targetChecks": [
+              {
+                "row": 3,
+                "column": 1,
+                "label": "Yellow Dye Distance",
+                "value": 4.2,
+                "displayed": "4.2",
+                "committed": "",
+                "displayedMatches": true,
+                "committedMatches": false
+              },
+              {
+                "row": 5,
+                "column": 2,
+                "label": "Teal Solvent Distance",
+                "value": 1.6,
+                "displayed": "1.6",
+                "committed": "",
+                "displayedMatches": true,
+                "committedMatches": false
+              }
+            ],
+            "collateral": [],
+            "eventsTail": "commits 0"
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 15834,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 10,
+            "toolCalls": 9,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_screenshot": 1,
+              "browser_table": 3,
+              "browser_batch": 1,
+              "browser_click_at": 2,
+              "browser_find": 1,
+              "browser_press_key": 1
+            },
+            "inputTokens": 13758,
+            "outputTokens": 1966,
+            "cacheReadTokens": 269312,
+            "totalTokens": 285036,
+            "usage": {
+              "inputTokens": 13758,
+              "outputTokens": 1966,
+              "totalTokens": 285036,
+              "cacheReadTokens": 269312
+            },
+            "finalText": "DONE — Both edits are in the table's DOM.\n- Yellow (row 4) → Dye Distance = \"4.2\".\n- Teal (row 6) → Solvent Distance = \"1.6\".\n- Read back the table: every other cell still empty/unchanged; the page's own \"commits\" counter didn't change.\n- Note: the cell inputs render their text invisibly on this fixture page, so the values aren't visible in screenshots, but the table readback confirms them.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 1138,
+            "captureMs": 134,
+            "encodeMs": 81,
+            "captureCount": 5,
+            "encodeCount": 5,
+            "firstEventMs": 28,
+            "reasoningChars": 5739,
+            "reasoningP90Chars": 1171,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 522,
+            "stepGenMs": 6835,
+            "stepDecodeTokPerSec": 287.6,
+            "nonToolMs": 14696,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx3yoynq-0acc",
+              "origin": "remote",
+              "clientMessageId": "f2c748be-73c0-42ee-a38e-b6075ca54c2b",
+              "startedAt": "2026-12-01T00:31:37.335Z",
+              "endedAt": "2026-12-01T00:31:53.169Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 13758,
+                "outputTokens": 1966,
+                "totalTokens": 285036,
+                "cacheReadTokens": 269312
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    }
+  ]
+}

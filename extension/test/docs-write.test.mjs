@@ -1439,4 +1439,35 @@ test('S3c Docs write inserts and export-verifies {horizontal_line:true} via Inse
   assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
   assert.equal(res.docs.verifiedCount, 3)
   assert.equal(res.docs.outline, 'H1: Above the rule\n— horizontal line —\nP: Below the rule')
+
+  // Live Google Docs exports one empty Normal <p></p> after <hr> even when
+  // inserted after a non-empty paragraph; write-verify must tolerate that
+  // single empty paragraph without false DOCS_WRITE_VERIFY_FAILED.
+  const liveStyle = fakeWrite({ blocks: [para('')] })
+  let liveMenuOpen = false
+  const liveOrigRun = liveStyle.io.runInTab
+  const liveOrigClick = liveStyle.io.trustedClick
+  liveStyle.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'insertMenu') return { ok: true, present: true, disabled: false, point: { x: 80, y: 12 } }
+    if (command === 'tableMenuItem' && args?.name === 'Horizontal line') {
+      return { ok: true, present: liveMenuOpen, disabled: false, point: liveMenuOpen ? { x: 85, y: 90 } : undefined }
+    }
+    return liveOrigRun(tabId, func, [command, args])
+  }
+  liveStyle.io.trustedClick = async (tabId, x, y) => {
+    if (x === 80) { liveMenuOpen = true; return }
+    if (x === 85 && liveMenuOpen) {
+      liveMenuOpen = false
+      liveStyle.state.blocks.push({ kind: 'hr' }, para(''), para(''))
+      return
+    }
+    return liveOrigClick(tabId, x, y)
+  }
+  const liveRes = await runWrite(liveStyle, [
+    { text: 'Intro paragraph anchor.' },
+    { horizontal_line: true },
+    { text: 'Conclusion paragraph anchor.' },
+  ])
+  assert.equal(liveRes.docs.status, 'completed', JSON.stringify(liveRes.docs))
+  assert.equal(liveRes.docs.verifiedCount, 3)
 })

@@ -12885,15 +12885,12 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
         ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
       })
     } else if (block.horizontal_line === true) {
-      const onEmptyParagraph = owner === 0
-        || blocks[owner - 1]?.blank === true
-        || blocks[owner - 1]?.page_break === true
-        || blocks[owner - 1]?.horizontal_line === true
-        || Boolean(blocks[owner - 1]?.list)
+      // Live Google Docs emits one empty Normal <p></p> right after <hr> in
+      // Drive HTML exports even when inserted after a non-empty paragraph.
       expected.push({
         kind: 'hr',
         owner,
-        ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
+        ...(owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
       })
     } else if (block.blank === true) {
       expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner })

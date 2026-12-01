@@ -214,9 +214,20 @@ export function parseNamedStyleDefaults(html) {
   return out
 }
 
+const NAMED_STYLE_CLASSES = new Set(['title', 'subtitle'])
+
 function marksOf(attrs, classMarks, includeBackground = true) {
   const merged = {}
-  for (const className of (attr(attrs, 'class') ?? '').split(/\s+/u)) {
+  const classes = (attr(attrs, 'class') ?? '').split(/\s+/u).filter(Boolean)
+  // Google Docs exports `<p class="c23 title">` where `title`/`subtitle` is
+  // the base named style (like `h1{}`…`h6{}`) and `cN` carries per-paragraph
+  // overrides such as `text-align:center`. Apply base style classes first so
+  // paragraph overrides are never clobbered.
+  const ordered = [
+    ...classes.filter(name => NAMED_STYLE_CLASSES.has(name)),
+    ...classes.filter(name => !NAMED_STYLE_CLASSES.has(name)),
+  ]
+  for (const className of ordered) {
     const marks = classMarks.get(className)
     if (marks) Object.assign(merged, marks)
   }

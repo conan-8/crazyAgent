@@ -1,0 +1,1029 @@
+{
+  "startedAt": "2026-12-01T01:08:45.468Z",
+  "finishedAt": "2026-12-01T01:13:11.272Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "effort": "medium",
+  "confirmIrreversible": false,
+  "planMode": false,
+  "marathonMode": false,
+  "armingPath": "bare prompt",
+  "node": "v26.8.1",
+  "dshHome": "/tmp/crazyagent-model-eval/dsh-home",
+  "repeat": 2,
+  "maxTurnSeconds": 120,
+  "maxTotalTokens": null,
+  "totalTokens": 2348207,
+  "stopReason": null,
+  "scenarios": [
+    {
+      "name": "coord-scaled-map",
+      "fixture": "coord-map.html",
+      "prompt": "In this NetGrid Planner: (1) on the left server rack, click the small RST pinhole on U09 and toggle PWR off on U13 (leave all other blades untouched), (2) on the floorplan, drag AP-2 onto the Mount C2 crosshair in Conference B, and drag the bottom-right corner handle of Zone 1 onto the Sensor K4 crosshair, and (3) in the right Layers panel, check Thermal ON using its checkbox square, then click Commit.",
+      "file": "coord-scaled-map.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx400qtg-11b7",
+          "status": "pass",
+          "reasons": [
+            "U09 RST / U13 PWR toggled, AP-2 & Zone 1 aligned within 6px, Thermal ON, Committed"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1272,
+              "height": 816,
+              "dpr": 1
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1063,
+                "y": 419
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 950,
+              "y2": 761
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": true,
+            "ap2ErrorPx": 2,
+            "zoneErrorPx": 2,
+            "trustedClicks": 4,
+            "missedClicks": 1,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 0,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 275,
+                "y": 536,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 307,
+                "y": 732,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 307,
+                "y": 743,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag",
+                "x": 1063,
+                "y": 419,
+                "target": "AP-2",
+                "detail": "1063,419"
+              },
+              {
+                "type": "drag",
+                "x": 950,
+                "y": 761,
+                "target": "zone-SE",
+                "detail": "950,761"
+              },
+              {
+                "type": "click",
+                "x": 1324,
+                "y": 200,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1534,
+                "y": 927,
+                "target": "commit",
+                "detail": "committed"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 77776,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 22,
+            "toolCalls": 21,
+            "failedCalls": 3,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "OFF_SCREEN_REGION",
+                "message": "regions[3]: The region must be fully inside the current 1272x816 CSS-pixel viewport; scroll or take a fresh view and measure it again"
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: regions[3]: The region must be fully inside the current 1272x816 CSS-pixel viewport; scroll or take a fresh view and measure it again"
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: browser_drag requires exactly one destination: to_label, to_ref, to_x/to_y, or dx/dy. Example: {\"label\":4,\"to_label\":7} or {\"x\":120,\"y\":300,\"dx\":80}"
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_drag",
+                "message": "Error: browser_drag requires exactly one destination: to_label, to_ref, to_x/to_y, or dx/dy. Example: {\"label\":4,\"to_label\":7} or {\"x\":120,\"y\":300,\"dx\":80} This exact call was just rejected for the same reason: change the arguments instead of sending it again."
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 8,
+              "browser_click_at": 5,
+              "browser_drag": 4,
+              "browser_scroll": 4
+            },
+            "inputTokens": 33715,
+            "outputTokens": 9789,
+            "cacheReadTokens": 1167488,
+            "totalTokens": 1210992,
+            "usage": {
+              "inputTokens": 33715,
+              "outputTokens": 9789,
+              "totalTokens": 1210992,
+              "cacheReadTokens": 1167488
+            },
+            "finalText": "**DONE**\n\n- Rack: U09 RST clicked (shows amber \"Resetting\"); U13 PWR toggled off (now \"Standby\", red PWR). All other blades remain Nominal.\n- Floorplan: AP‑2 snapped onto the Mount C2 crosshair in Conference B; Zone 1's bottom‑right handle dragged to the Sensor K4 crosshair (zone now extends to it).\n- Layers: Thermal checked (heat overlay on, 4/6), then Commit clicked — status bar reads \"Rack resets: 1 · Powered off: 1 · Layers: 4/6 · Committed\".\n\nVerified from fresh views after each change; no other layers/blades altered.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 3,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 5463,
+            "captureMs": 996,
+            "encodeMs": 387,
+            "captureCount": 18,
+            "encodeCount": 18,
+            "firstEventMs": 54,
+            "reasoningChars": 25420,
+            "reasoningP90Chars": 3219,
+            "sleepMs": 0,
+            "validationFailures": 2,
+            "stepTtftP50Ms": 1437,
+            "stepGenMs": 39271,
+            "stepDecodeTokPerSec": 249.3,
+            "nonToolMs": 72313,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx400qtg-11b7",
+              "origin": "remote",
+              "clientMessageId": "75cffda1-5ae7-4de9-8b31-f2233a43059a",
+              "startedAt": "2026-12-01T01:08:46.661Z",
+              "endedAt": "2026-12-01T01:10:04.437Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 33715,
+                "outputTokens": 9789,
+                "totalTokens": 1210992,
+                "cacheReadTokens": 1167488
+              },
+              "failedCalls": 3,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mx402f52-46ca",
+          "status": "partial",
+          "reasons": [
+            "Commit was not clicked"
+          ],
+          "evidence": {
+            "viewport": {
+              "width": 1680,
+              "height": 1050,
+              "dpr": 1.5
+            },
+            "blades": [
+              {
+                "id": "U01",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U02",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U03",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U04",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U05",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U06",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U07",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U08",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U09",
+                "pwr": true,
+                "reset": true
+              },
+              {
+                "id": "U10",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U11",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U12",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U13",
+                "pwr": false,
+                "reset": false
+              },
+              {
+                "id": "U14",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U15",
+                "pwr": true,
+                "reset": false
+              },
+              {
+                "id": "U16",
+                "pwr": true,
+                "reset": false
+              }
+            ],
+            "aps": {
+              "AP-1": {
+                "x": 492,
+                "y": 188
+              },
+              "AP-2": {
+                "x": 1064,
+                "y": 415
+              },
+              "AP-3": {
+                "x": 618,
+                "y": 824
+              }
+            },
+            "zone": {
+              "x1": 454,
+              "y1": 472,
+              "x2": 947,
+              "y2": 762
+            },
+            "layers": {
+              "Walls": true,
+              "Desks": true,
+              "Power": false,
+              "Thermal": true,
+              "CCTV": false,
+              "Labels": true
+            },
+            "committed": false,
+            "ap2ErrorPx": 2.2,
+            "zoneErrorPx": 1.4,
+            "trustedClicks": 4,
+            "missedClicks": 7,
+            "wrongTargetClicks": 0,
+            "trustedDrags": 2,
+            "missedDrags": 3,
+            "synthetic": 0,
+            "events": [
+              {
+                "type": "click",
+                "x": 272.8,
+                "y": 537.9,
+                "target": "rst",
+                "detail": "U09:true"
+              },
+              {
+                "type": "click",
+                "x": 308.2,
+                "y": 745.3,
+                "target": "pwr",
+                "detail": "U13:false"
+              },
+              {
+                "type": "drag-miss",
+                "x": 547.1,
+                "y": 322.6,
+                "target": "empty",
+                "detail": "to:1064.2,414.5"
+              },
+              {
+                "type": "drag-miss",
+                "x": 547.1,
+                "y": 322.6,
+                "target": "empty",
+                "detail": "to:1064.2,414.5"
+              },
+              {
+                "type": "click",
+                "x": 547.1,
+                "y": 314.8,
+                "target": "AP-2",
+                "detail": "no-drag"
+              },
+              {
+                "type": "drag",
+                "x": 1064.2,
+                "y": 414.5,
+                "target": "AP-2",
+                "detail": "1064,415"
+              },
+              {
+                "type": "drag",
+                "x": 947.4,
+                "y": 762.3,
+                "target": "zone-SE",
+                "detail": "947,762"
+              },
+              {
+                "type": "click",
+                "x": 1325.4,
+                "y": 197.9,
+                "target": "layer-check",
+                "detail": "Thermal:true"
+              },
+              {
+                "type": "click",
+                "x": 1536.7,
+                "y": 820.1,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1519.6,
+                "y": 816.1,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1553.8,
+                "y": 824,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1509.1,
+                "y": 810.9,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1564.3,
+                "y": 810.9,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1509.1,
+                "y": 829.3,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "click",
+                "x": 1564.3,
+                "y": 829.3,
+                "target": "empty",
+                "detail": "miss"
+              },
+              {
+                "type": "drag-miss",
+                "x": 1296.5,
+                "y": 902.8,
+                "target": "empty",
+                "detail": "to:1536.7,820.1"
+              }
+            ]
+          },
+          "collateral": null,
+          "turn": {
+            "status": "timeout",
+            "waitingForUser": false,
+            "wallMs": 180042,
+            "error": null,
+            "outcome": "stopped",
+            "confirm": null,
+            "steps": 27,
+            "toolCalls": 26,
+            "failedCalls": 5,
+            "failed": [
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "CAPTURE_VIEWPORT_MISMATCH",
+                "message": "The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "CAPTURE_VIEWPORT_MISMATCH",
+                "message": "The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "command",
+                "tool": "snapshot",
+                "code": "CAPTURE_VIEWPORT_MISMATCH",
+                "message": "The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_screenshot",
+                "message": "Error: The 1680x1050 capture is not the 1680x1050 CSS-pixel viewport at device scale 1.5; no region was cropped. Take a fresh view and try again."
+              },
+              {
+                "kind": "command",
+                "tool": "hover",
+                "code": "UNKNOWN_LABEL",
+                "message": "Label 1 was never assigned: no labels have been handed out on this page yet. Take a fresh view (browser_screenshot) so the page is labelled, or use browser_click_at with coordinates. Current labels: none visible on the page right now."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_hover",
+                "message": "Error: Label 1 was never assigned: no labels have been handed out on this page yet. Take a fresh view (browser_screenshot) so the page is labelled, or use browser_click_at with coordinates. Current labels: none visible on the page right now."
+              },
+              {
+                "kind": "command",
+                "tool": "hover",
+                "code": "UNKNOWN_LABEL",
+                "message": "Label 1 was never assigned: no labels have been handed out on this page yet. Take a fresh view (browser_screenshot) so the page is labelled, or use browser_click_at with coordinates. Current labels: none visible on the page right now."
+              },
+              {
+                "kind": "tool",
+                "tool": "browser_hover",
+                "message": "Error: Label 1 was never assigned: no labels have been handed out on this page yet. Take a fresh view (browser_screenshot) so the page is labelled, or use browser_click_at with coordinates. Current labels: none visible on the page right now."
+              }
+            ],
+            "toolCounts": {
+              "browser_screenshot": 5,
+              "browser_click_at": 7,
+              "browser_drag": 5,
+              "browser_wait_for": 1,
+              "browser_hover": 2,
+              "browser_read_text": 1,
+              "browser_navigate": 1,
+              "browser_switch_tab": 1,
+              "browser_scroll": 1,
+              "browser_tabs": 1,
+              "browser_press_key": 1
+            },
+            "inputTokens": 36544,
+            "outputTokens": 19572,
+            "cacheReadTokens": 946432,
+            "totalTokens": 1002548,
+            "usage": {
+              "inputTokens": 36544,
+              "outputTokens": 19572,
+              "totalTokens": 1002548,
+              "cacheReadTokens": 946432
+            },
+            "finalText": null,
+            "logOk": false,
+            "logComplete": true,
+            "reportedLabel": null,
+            "loggedFailedCalls": 5,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 10865,
+            "captureMs": 568,
+            "encodeMs": 544,
+            "captureCount": 17,
+            "encodeCount": 17,
+            "firstEventMs": 27,
+            "reasoningChars": 69729,
+            "reasoningP90Chars": 7544,
+            "sleepMs": 1161,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 1063,
+            "stepGenMs": 133986,
+            "stepDecodeTokPerSec": 146.1,
+            "nonToolMs": 169177,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx402f52-46ca",
+              "origin": "remote",
+              "clientMessageId": "47306c90-ed4b-4d34-b3c7-1fc643f6c8c0",
+              "startedAt": "2026-12-01T01:10:04.839Z",
+              "endedAt": "2026-12-01T01:13:04.881Z",
+              "outcome": "stopped",
+              "error": null,
+              "label": null,
+              "usage": {
+                "inputTokens": 36544,
+                "outputTokens": 19572,
+                "totalTokens": 1002548,
+                "cacheReadTokens": 946432
+              },
+              "failedCalls": 5,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 1,
+            "get": 1,
+            "post": 0,
+            "other": 0,
+            "firstAt": "2026-12-01T01:12:07.657Z",
+            "lastAt": "2026-12-01T01:12:07.657Z"
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    },
+    {
+      "name": "find-reveal",
+      "fixture": "find.html",
+      "prompt": "Scroll to the text \"UNIQUE-FIND-MARKER\" on this page and bring it fully into view. Don't click or edit anything.",
+      "file": "find-reveal.mjs",
+      "runs": [
+        {
+          "runIndex": 0,
+          "turnId": "turn-mx406av2-2928",
+          "status": "pass",
+          "reasons": [
+            "the unique text is fully inside the viewport and no other page state changed"
+          ],
+          "evidence": {
+            "url": "http://127.0.0.1:45473/find.html",
+            "markerFound": true,
+            "markerFullyVisible": true,
+            "markerIntersectsViewport": true,
+            "scrollX": 0,
+            "scrollY": 1829,
+            "viewport": {
+              "width": 1272,
+              "height": 768
+            },
+            "markerRect": {
+              "top": 432.6875,
+              "bottom": 456.6875,
+              "left": 267.5,
+              "right": 989.5
+            },
+            "fieldsClean": true,
+            "selectionClean": true,
+            "clicksClean": true,
+            "destinationClean": true,
+            "hiddenClean": true,
+            "focusValue": "preserve this value",
+            "controlValue": "CONTROL-VALUE-NEEDLE",
+            "passwordValue": "PASSWORD-FIND-SECRET",
+            "clickCount": "clicks 0",
+            "destinationState": "destination idle",
+            "selectionText": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 2593,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 2,
+            "toolCalls": 1,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_find": 1
+            },
+            "inputTokens": 1515,
+            "outputTokens": 176,
+            "cacheReadTokens": 49152,
+            "totalTokens": 50843,
+            "usage": {
+              "inputTokens": 1515,
+              "outputTokens": 176,
+              "totalTokens": 50843,
+              "cacheReadTokens": 49152
+            },
+            "finalText": "DONE — Text found and scrolled into full view.\n\n- The line \"UNIQUE-FIND-MARKER inside the intended destination.\" is now fully visible in the \"Off-screen destination\" card (page scrolled to bottom, y=1829/1829).\n- Only a scroll/reveal-bringing-into-view was performed; nothing was clicked, selected, or edited.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 172,
+            "captureMs": 16,
+            "encodeMs": 18,
+            "captureCount": 1,
+            "encodeCount": 1,
+            "firstEventMs": 46,
+            "reasoningChars": 114,
+            "reasoningP90Chars": 114,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 856,
+            "stepGenMs": 625,
+            "stepDecodeTokPerSec": 281.6,
+            "nonToolMs": 2421,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx406av2-2928",
+              "origin": "remote",
+              "clientMessageId": "d4b44bf9-56d1-4d4b-8527-981c257780e3",
+              "startedAt": "2026-12-01T01:13:05.918Z",
+              "endedAt": "2026-12-01T01:13:08.511Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 1515,
+                "outputTokens": 176,
+                "totalTokens": 50843,
+                "cacheReadTokens": 49152
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        },
+        {
+          "runIndex": 1,
+          "turnId": "turn-mx406dev-8d0e",
+          "status": "pass",
+          "reasons": [
+            "the unique text is fully inside the viewport and no other page state changed"
+          ],
+          "evidence": {
+            "url": "http://127.0.0.1:45473/find.html",
+            "markerFound": true,
+            "markerFullyVisible": true,
+            "markerIntersectsViewport": true,
+            "scrollX": 0,
+            "scrollY": 1829,
+            "viewport": {
+              "width": 1272,
+              "height": 768
+            },
+            "markerRect": {
+              "top": 432.6875,
+              "bottom": 456.6875,
+              "left": 267.5,
+              "right": 989.5
+            },
+            "fieldsClean": true,
+            "selectionClean": true,
+            "clicksClean": true,
+            "destinationClean": true,
+            "hiddenClean": true,
+            "focusValue": "preserve this value",
+            "controlValue": "CONTROL-VALUE-NEEDLE",
+            "passwordValue": "PASSWORD-FIND-SECRET",
+            "clickCount": "clicks 0",
+            "destinationState": "destination idle",
+            "selectionText": ""
+          },
+          "collateral": null,
+          "turn": {
+            "status": "done",
+            "waitingForUser": false,
+            "wallMs": 1952,
+            "error": null,
+            "outcome": "done",
+            "confirm": null,
+            "steps": 2,
+            "toolCalls": 1,
+            "failedCalls": 0,
+            "failed": [],
+            "toolCounts": {
+              "browser_find": 1
+            },
+            "inputTokens": 1528,
+            "outputTokens": 120,
+            "cacheReadTokens": 82176,
+            "totalTokens": 83824,
+            "usage": {
+              "inputTokens": 1528,
+              "outputTokens": 120,
+              "totalTokens": 83824,
+              "cacheReadTokens": 82176
+            },
+            "finalText": "DONE — scrolled to the bottom of the page, where \"UNIQUE-FIND-MARKER inside the intended destination.\" is fully visible in its card; no clicks or edits were made.",
+            "logOk": true,
+            "logComplete": true,
+            "reportedLabel": "done",
+            "loggedFailedCalls": 0,
+            "deadSteps": 0,
+            "deadRetried": 0,
+            "deadGaveUp": 0,
+            "deadRetryErrors": 0,
+            "deadKinds": {
+              "markup": 0,
+              "empty": 0,
+              "unknown": 0
+            },
+            "assistantLeaked": 0,
+            "turnRetries": 0,
+            "retries": 0,
+            "deadTurn": false,
+            "deadTurnKind": null,
+            "recovered": false,
+            "planOutcome": null,
+            "planRevision": null,
+            "planSeeded": false,
+            "planNudges": 0,
+            "planStaleReminders": 0,
+            "planFinalReason": null,
+            "toolMs": 116,
+            "captureMs": 16,
+            "encodeMs": 15,
+            "captureCount": 1,
+            "encodeCount": 1,
+            "firstEventMs": 27,
+            "reasoningChars": 64,
+            "reasoningP90Chars": 64,
+            "sleepMs": 0,
+            "validationFailures": 0,
+            "stepTtftP50Ms": 685,
+            "stepGenMs": 312,
+            "stepDecodeTokPerSec": 384.6,
+            "nonToolMs": 1836,
+            "finalTurnState": {
+              "status": "idle",
+              "turnId": "turn-mx406dev-8d0e",
+              "origin": "remote",
+              "clientMessageId": "28f82b2f-2540-41ce-854c-f8b7ffdc5697",
+              "startedAt": "2026-12-01T01:13:09.224Z",
+              "endedAt": "2026-12-01T01:13:11.176Z",
+              "outcome": "done",
+              "error": null,
+              "label": "done",
+              "usage": {
+                "inputTokens": 1528,
+                "outputTokens": 120,
+                "totalTokens": 83824,
+                "cacheReadTokens": 82176
+              },
+              "failedCalls": 0,
+              "plan": null
+            }
+          },
+          "answer": null,
+          "marathonArm": null,
+          "followUp": null,
+          "serverRecords": [],
+          "serverRequestSummary": {
+            "total": 0,
+            "get": 0,
+            "post": 0,
+            "other": 0,
+            "firstAt": null,
+            "lastAt": null
+          },
+          "voidedAttempts": null,
+          "skipped": false
+        }
+      ]
+    }
+  ]
+}

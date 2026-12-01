@@ -241,4 +241,20 @@ test('S3b docs structure parses vertical-align superscript/subscript, sup/sub ta
   assert.equal(blocks[1].runs[2].subscript, undefined)
   assert.equal(blocks[2].align, 'justify')
   assert.equal(blocks[3].align, undefined, 'default left align omits redundant align property')
+
+  // Live Google Docs exports `<p class="c23 title">` where `.c23` carries the
+  // per-paragraph alignment override and `.title`/`.subtitle` carries the base
+  // `text-align:left` named style; per-paragraph classes must win.
+  const titled = parseDocStructure(`<html><head><style>`
+    + '.c23{padding-top:24pt;text-align:center}.c27{padding-top:18pt;text-align:center}'
+    + '.title{color:#000000;font-weight:700;font-size:36pt;text-align:left}'
+    + '.subtitle{color:#666666;font-size:24pt;font-style:italic;text-align:left}'
+    + '</style></head><body>'
+    + '<p class="c23 title"><span>Centered Title</span></p>'
+    + '<p class="c27 subtitle"><span>Centered Subtitle</span></p>'
+    + '</body></html>')
+  assert.equal(titled[0].style, 'TITLE')
+  assert.equal(titled[0].align, 'center')
+  assert.equal(titled[1].style, 'SUBTITLE')
+  assert.equal(titled[1].align, 'center')
 })

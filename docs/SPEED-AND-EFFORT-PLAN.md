@@ -208,8 +208,17 @@ Split into three independently verified commits:
 
 ---
 
-### S5 — Decision Gate: Click Latency & Targeted Compound Flows (Only After S0–S4)
+### S5 — Decision Gate: Click Latency & Targeted Compound Flows (Evaluated 2026-11-30)
 
-Re-measure S0–S4 on both existing benchmarks and a **rotating unseen compound task**:
-1. **Click latency (`click.stageTimings` from S0):** On fast runs tool execution is `33–37%` of wall time (`click` at `0.5–0.85 s`). Optimize only whichever stage (`lateModalWaitMs`, `waitMs`, `snapshotMs`, `runTabMs`) actually dominates in the logged percentiles.
-2. **Docs Image & Comments:** Measure how many of the `28` Image and `16` Comment calls remain after S4b's dialog batching + async-enable wait + `role-click` fixes. Only build compound actions (or revisit the 34-tool ceiling deliberately) if Image or Comments still consumes `>15%` of calls on an **unseen** Docs task.
+**Live verification summary across S0–S4 (2026-11-30):**
+- **S0 provider backfill + 3×3 interleaved base vs `:nitro` A/B (`e2e/baselines/2026-11-30-s0-ab-{base,nitro}-r{1,2,3}.json`, 12 runs/arm at fixed `medium`):**
+  - Backfill across 100 recent turns (`21` providers) confirmed the serving lottery: the fast 32-item Docs records (`304e5ac6` 219 s, `2dc11711` 272 s) landed on **Nebius** (`324–410 tok/s`), while the slow runs landed on **Wafer** (`663 s`) and **Pearl Research** (`1,171 s`), with Cloudflare down at `9.5 tok/s` / `6.3 s` latency.
+  - Interleaved A/B (`form-submit`, `drag-reorder`, `table-cells`, `coord-canvas-ui`): **equal pass rate (`9/12` pass, `3` partial, `0` fail)**; `:nitro` cut **median TTFT `-46%` (`1,202 → 649 ms`)**, boosted **median decode `+63%` (`249.7 → 406.5 tok/s`)**, cut **failed calls `-90%` (`10 → 1`)**, and cut **wall/step `-44%` (`3.75 → 2.11 s/step`)**, routing exclusively to 3 fast backends (`Morph` 5×, `Doubleword` 4×, `Nebius` 3× vs base's 11 providers).
+  - **Cost trade-off:** `:nitro` cost **`$0.00192/step` (`$0.3300` / 172 steps) vs base `$0.00109/step` (`$0.1177` / 108 steps, `1.76×`)**, driven by `Morph` (`$0.00449/step`, `68%` of `:nitro` spend; `Nebius` `$0.00085/step` and `Doubleword` `$0.00093/step` were cheaper than base). **Decision:** keep base as default and keep `:nitro` supported as an opt-in speed variant.
+- **S1 + S3 live signed-in Google Docs acceptance (`e2e/baselines/2026-11-30-unseen-docs-s1-s4{,-r2}.json`):**
+  - Direct-executor S3 check passed **6/6** (`29.4 s`, `0` failed, full reload persistence + trash verified) after fixing live Docs' trailing empty `<p></p>` after `<hr>` in `docsWriteExpectedBlocks`.
+  - Unseen 15-check compound real-model task (`"Q4 Launch Readiness Brief"` at fixed `medium`, post-reload independent export check, disposable doc trashed): run 1 (`Relace`) finished in `39` steps / `173.9 s` (`13/15` scored; exposed live `<p class="c23 title">` CSS cascade bug in `marksOf` where base `.title` `text-align:left` clobbered `.c23` `text-align:center` — fixed + unit-tested); run 2 (`Pearl Research`, `2,120 ms` TTFT) passed **`15/15` (100%) in `15` steps / `76.6 s` with `0` bridge errors** (`1` validation retry). **`docs.final.check` nudged `0/2` times** (`outcome: "satisfied"`, `full-read` called proactively before answering).
+- **S4 real-model check (`e2e/baselines/2026-11-30-s4-real-model-check.json`):** `find-reveal` **2/2 PASS** (`2.6 s` / `2.0 s`, 1 call each, `0` failed); `coord-scaled-map` **1/2 PASS** (`77.8 s`, 21 calls) + `1/2` partial (timeout at 180 s). Live Browser Gauntlet rerun remains unrun.
+- **S5 Decision Gate Verdict: STOP & SHIP S0–S4 (do not add S5 compound tools or click-wait hacks yet).**
+  1. **Docs Comments & click latency:** On the unseen compound Docs run, the live Comment took **5 calls** with **`0` `DISABLED` errors** and `0.37–0.58 s` click latency (`waitMs` `245–347 ms`, `lateModalWaitMs` `0 ms`); Docs wall time is now dominated by Google Drive's `saveSettleMs` (`2.4–5.1 s`) + `verifyExportMs` (`2.5–2.7 s`), not clicks.
+  2. **Remaining optional follow-ups (separate small milestones if needed):** live Browser Gauntlet & docked-panel visual check after reloading the unpacked extension, live 32-item Docs rerun for image-dialog step count, and fixing `browser_click`'s false `NO VISIBLE CHANGE` on text-only submits (surfaced by S2).

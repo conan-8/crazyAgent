@@ -1,0 +1,129 @@
+{
+  "startedAt": "2026-12-01T01:06:59.939Z",
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "effort": "medium",
+  "provider": "Pearl Research",
+  "docId": "1UNq3p6-MsNNBxMxDqpy_DFaoo0I2bq96ba265D7_Q7Y",
+  "wallMs": 76586,
+  "turnStatus": "done",
+  "reportedAnswer": "",
+  "score": "15/15",
+  "checks": {
+    "renamed": true,
+    "margins075in": true,
+    "titleCentered": true,
+    "subtitleCentered": true,
+    "calloutAnchoredAfterExec": true,
+    "strikethroughLegacySla": true,
+    "superscriptOn2": true,
+    "subscriptCo2": true,
+    "linkLaunchPlaybook": true,
+    "replacedTbdOwner": true,
+    "horizontalLinePresent": true,
+    "tableAnchoredBeforeRisksAndStyled": true,
+    "numberedList2": true,
+    "checklist2": true,
+    "commentPersisted": true
+  },
+  "metrics": {
+    "steps": 15,
+    "toolCalls": 15,
+    "failedCalls": 1,
+    "failed": [
+      {
+        "kind": "tool",
+        "tool": "browser_docs_table",
+        "message": "Error: browser_docs_table edits[0] received unknown argument \"rows\". Allowed: row, column, paragraph_style, font_size, bold, italic, underline, font, color, highlight, cell_background\nExample: {\"action\":\"format\",\"table\":1,\"edits\":[{\"row\":1,\"bold\":true,\"cell_background\":\"#d9d9d9\"}]}; rejected before…"
+      }
+    ],
+    "toolCounts": {
+      "browser_docs_rename": 1,
+      "browser_docs_page_setup": 1,
+      "browser_docs_write": 2,
+      "browser_docs_table": 3,
+      "browser_docs_format": 1,
+      "browser_docs_replace": 1,
+      "browser_docs_select_text": 1,
+      "browser_screenshot": 1,
+      "browser_click": 2,
+      "browser_type": 1,
+      "browser_docs_read": 1
+    },
+    "usage": {
+      "inputTokens": 44695,
+      "outputTokens": 3528,
+      "totalTokens": 484447,
+      "cacheReadTokens": 436224
+    },
+    "finalText": "DONE\n- Renamed to \"Q4 Launch Readiness Brief\"; page setup verified as Letter, portrait, 0.75\" margins on all sides.\n- Built title/subtitle (centered), Executive Summary, bold callout line directly beneath the heading, body paragraph, horizontal line, 3×3 table (bold, #d9e2f3 header row) placed before \"Risks and Mitigations\", 2-item numbered list, and checklist with \"Run load test at 2x peak\" checked and \"Publish release notes\" unchecked.\n- Applied strikethrough to \"Legacy SLA\", superscript to O(n²), subscript to CO₂, linked \"Launch Playbook\" to https://example.com/q4-launch, replaced TBD-OWNER with \"Platform Ops\", and posted the comment \"Confirm pager rotation by Friday\" on it.\n- Verified via document export; note I also had to un-bold the table body rows, which initially inherited bold — final render confirms only the header row is bold.",
+    "logOk": true,
+    "logWallMs": 76543,
+    "reportedLabel": "done",
+    "loggedFailedCalls": 1,
+    "deadSteps": 0,
+    "deadRetried": 0,
+    "deadGaveUp": 0,
+    "deadRetryErrors": 0,
+    "deadKinds": {
+      "markup": 0,
+      "empty": 0,
+      "unknown": 0
+    },
+    "assistantLeaked": 0,
+    "turnRetries": 0,
+    "deadTurn": false,
+    "deadTurnKind": null,
+    "planOutcome": null,
+    "planRevision": null,
+    "planSeeded": false,
+    "planNudges": 0,
+    "planStaleReminders": 0,
+    "planFinalReason": null,
+    "toolMs": 26438,
+    "captureMs": 190,
+    "encodeMs": 109,
+    "captureCount": 5,
+    "encodeCount": 5,
+    "firstEventMs": 367,
+    "reasoningChars": 7897,
+    "reasoningP90Chars": 1743,
+    "sleepMs": 0,
+    "validationFailures": 1,
+    "stepTtftP50Ms": 2120,
+    "stepGenMs": 15082,
+    "stepDecodeTokPerSec": 233.9
+  },
+  "docsFinalChecks": [
+    {
+      "sessionId": "session-0d30e32116334e0fa9091a547bf117ae",
+      "turn": 1,
+      "lastMutation": "generic:click",
+      "lastRead": "full-read",
+      "outcome": "satisfied",
+      "reason": "full-read"
+    }
+  ],
+  "toolCounts": {},
+  "toolErrors": [],
+  "clickStages": {
+    "count": 0,
+    "totalMs": [],
+    "waitMs": [],
+    "lateModalWaitMs": []
+  },
+  "persistedOrder": [
+    "TITLE:Q4 Launch Readiness Brief",
+    "SUBTITLE:Release Candidate Readiness & Sign-off",
+    "H1:Executive Summary",
+    "P:Status: Green for staged rollout starting Monday.",
+    "P:All core services pass canary checks. Legacy SLA t",
+    "HR",
+    "TABLE(3x3)",
+    "H1:Risks and Mitigations",
+    "LI:Monitor payment gateway retry spikes",
+    "LI:Verify automated rollback drills",
+    "LI:Run load test at 2x peak",
+    "LI:Publish release notes",
+    "P:[a]Confirm pager rotation by Friday"
+  ]
+}
