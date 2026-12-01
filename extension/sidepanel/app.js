@@ -351,6 +351,7 @@ const els = {
   composerModel: $('composer-model'),
   composerModelName: $('composer-model-name'),
   composerModelEffort: $('composer-model-effort'),
+  composerNitro: $('composer-nitro'),
   composerTps: $('composer-tps'),
   composerModelContext: $('composer-model-context'),
   composerContextProgress: $('composer-context-progress'),
@@ -464,10 +465,28 @@ function setEffortSelection(value) {
   }
 }
 
+function stripNitroSuffix(id) {
+  return typeof id === 'string' && id.endsWith(':nitro') ? id.slice(0, -':nitro'.length) : (typeof id === 'string' ? id : '')
+}
+
+function isNitroModelId(id) {
+  return typeof id === 'string' && id.endsWith(':nitro')
+}
+
+function canToggleNitro(model) {
+  const id = typeof model?.id === 'string' ? model.id.trim() : ''
+  if (!id) return false
+  if (isNitroModelId(id)) return true
+  return !/:(?:free|floor|online)$/iu.test(id)
+}
+
 function shortModelName(model) {
-  const raw = model?.name || model?.id?.split('/').pop() || 'Select model'
+  const baseId = stripNitroSuffix(model?.id)
+  if (baseId === 'deepseek/deepseek-v4.1-flash-1017') return 'DS V4.1 1017'
+  const raw = model?.name || baseId.split('/').pop() || 'Select model'
   const withoutPath = raw.includes('/') ? raw.split('/').pop() : raw
-  return withoutPath.replace(/^[^:]+:\s*/u, '') || withoutPath
+  const cleaned = withoutPath.replace(/^[^:]+:\s*/u, '').replace(/\s*\(nitro\)\s*$/iu, '')
+  return cleaned || withoutPath
 }
 
 function isAgentModel(model) {
@@ -487,9 +506,13 @@ function contextWindowBadge(model) {
 }
 
 function renderComposerModel() {
-  const model = modelsState.models.find(item => item.id === llmState.model?.id) ?? llmState.model
+  const currentId = llmState.model?.id
+  const baseId = stripNitroSuffix(currentId)
+  const model = modelsState.models.find(item => item.id === currentId || (baseId && item.id === baseId)) ?? llmState.model
   const policy = llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
   const context = contextWindowBadge(model)
+  const nitroOn = isNitroModelId(currentId)
+  const nitroSupported = canToggleNitro(llmState.model)
   // `med` / `min` keep the footer compact so more of the model name fits; the
   // tooltip still spells out the full effort label.
   const compactEffort = policy === 'medium' ? 'med' : policy === 'minimal' ? 'min' : policy
@@ -503,8 +526,8 @@ function renderComposerModel() {
   const percentText = percentage > 0 && percentage < 0.1 ? '<0.1' : percentage.toFixed(1)
   const circumference = 2 * Math.PI * 7
   const progressRatio = Math.min(1, Math.max(0, ratio))
-  els.composerModelName.textContent = shortModelName(model)
-  els.composerModelName.title = model?.id || 'Select a model in Settings'
+  els.composerModelName.textContent = shortModelName(llmState.model ?? model)
+  els.composerModelName.title = currentId || 'Select a model in Settings'
   els.composerModelEffort.textContent = model ? `· ${effortText}` : ''
   els.composerModelEffort.hidden = !model
   els.composerModelEffort.title = effortTitle
@@ -516,9 +539,18 @@ function renderComposerModel() {
   els.composerModelContext.hidden = !context.tokens
   els.composerModelContext.setAttribute('aria-label', `${used.toLocaleString('en-US')} of ${context.tokens.toLocaleString('en-US')} tokens used, ${percentText}%`)
   els.composerModel.title = model
-    ? `${model.id} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
+    ? `${currentId || model.id} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
     : 'Choose a model in Settings'
   els.composerModel.disabled = busy
+  if (els.composerNitro) {
+    els.composerNitro.hidden = !nitroSupported
+    els.composerNitro.classList.toggle('active', nitroOn)
+    els.composerNitro.setAttribute('aria-pressed', String(nitroOn))
+    els.composerNitro.disabled = busy
+    els.composerNitro.title = nitroOn
+      ? 'Nitro routing: ON (faster OpenRouter providers · click to turn off)'
+      : 'Nitro routing: OFF (click to enable faster OpenRouter providers)'
+  }
 }
 
 function renderComposerTps() {
@@ -677,7 +709,9 @@ function modelOfferedEfforts(model) {
 function renderModelMenu() {
   const query = els.modelSearch.value.trim().toLowerCase()
   const available = [...modelsState.models]
-  if (llmState.model && !available.some(item => item.id === llmState.model.id)) available.unshift(llmState.model)
+  const activeBaseId = stripNitroSuffix(llmState.model?.id)
+  const activeNitro = isNitroModelId(llmState.model?.id)
+  if (llmState.model && !available.some(item => item.id === llmState.model.id || item.id === activeBaseId)) available.unshift(llmState.model)
   const models = available.filter(model => !query || model.id.toLowerCase().includes(query) || model.name?.toLowerCase().includes(query))
   els.modelMenuList.replaceChildren()
   if (models.length === 0) {
@@ -693,7 +727,7 @@ function renderModelMenu() {
     const compatible = isAgentModel(model)
     const limitations = modelLimitations(model)
     const offeredEfforts = modelOfferedEfforts(model)
-    const selected = model.id === llmState.model?.id
+    const selected = stripNitroSuffix(model.id) === activeBaseId
 
     const row = document.createElement('div')
     row.className = 'model-menu-row'
@@ -758,7 +792,7 @@ function renderModelMenu() {
           if (busy || (selected && effort === currentPolicy)) return
           sendLlmConfigure({
             baseUrl: llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL,
-            model: model.id,
+            model: selected && activeNitro && canToggleNitro(model) ? `${stripNitroSuffix(model.id)}:nitro` : model.id,
             remember: true,
             reasoningEffort: effort,
           })
@@ -1818,7 +1852,8 @@ function setUsageMetric(element, value) {
 }
 
 function activeModelPricing() {
-  const catalogModel = modelsState.models.find(item => item.id === llmState.model?.id)
+  const baseId = stripNitroSuffix(llmState.model?.id)
+  const catalogModel = modelsState.models.find(item => item.id === llmState.model?.id || (baseId && item.id === baseId))
   const catalogPricing = catalogModel?.pricing
   if (catalogPricing && (Number.isFinite(Number(catalogPricing.prompt)) || Number.isFinite(Number(catalogPricing.completion)))) {
     return catalogPricing
@@ -6676,6 +6711,21 @@ els.composerModel.addEventListener('click', () => {
   if (els.modelMenu.classList.contains('hidden')) openModelMenu()
   else closeModelMenu()
 })
+if (els.composerNitro) {
+  els.composerNitro.addEventListener('click', () => {
+    if (busy || !canToggleNitro(llmState.model)) return
+    closeModelMenu()
+    const currentId = llmState.model.id
+    const baseId = stripNitroSuffix(currentId)
+    const nextModel = isNitroModelId(currentId) ? baseId : `${baseId}:nitro`
+    sendLlmConfigure({
+      baseUrl: llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL,
+      model: nextModel,
+      remember: true,
+      reasoningEffort: llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto',
+    })
+  })
+}
 els.modelSearch.addEventListener('input', renderModelMenu)
 els.modelSearch.addEventListener('keydown', event => {
   if (event.key === 'Enter') {

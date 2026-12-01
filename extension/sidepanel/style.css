@@ -1576,8 +1576,66 @@ input::placeholder {
 
 .composer-model-effort,
 .composer-model-context,
-.composer-tps {
+.composer-tps,
+.composer-nitro {
   flex: 0 0 auto;
+}
+
+.composer-nitro {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #5c5c5c;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.composer-nitro[hidden] {
+  display: none;
+}
+
+.composer-nitro:hover:not(:disabled) {
+  color: #a8a8a8;
+}
+
+.composer-nitro:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.composer-nitro:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.composer-nitro .nitro-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.composer-nitro.active {
+  color: var(--accent);
+  filter: drop-shadow(0 0 6px rgba(255, 195, 0, 0.5));
+}
+
+.composer-nitro.active:hover:not(:disabled) {
+  color: #ffd54a;
+}
+
+.composer-nitro.active .nitro-icon {
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-width: 1.2;
 }
 
 .composer-tps {

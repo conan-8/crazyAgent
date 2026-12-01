@@ -417,7 +417,7 @@ async function playTurn(page, options = {}) {
 }
 
 /** Exercise real browser-command rows + tab-list cards through the executor. */
-async function playToolScenario(page) {
+async function playToolScenario(page, shot) {
   const { recv, batch } = makePage(page)
   await batch(HELLO_FRAMES)
   await page.send('Target.createTarget', { url: fixtureUrl })
@@ -438,12 +438,56 @@ async function playToolScenario(page) {
   })()`)
   assert.equal(modelMeta.flexGrow, '1')
   assert.equal(modelMeta.maxWidth, 'none')
-  assert.ok(modelMeta.width > 200, `model selector uses available width (${modelMeta.width}px)`)
-  assert.equal(modelMeta.modelName, 'DeepSeek V4.1 Flash 1017')
+  assert.ok(modelMeta.width > 180, `model selector uses available width (${modelMeta.width}px)`)
+  assert.equal(modelMeta.modelName, 'DS V4.1 1017')
   assert.equal(modelMeta.effortText, '· med')
   assert.equal(modelMeta.effortTitle, 'Reasoning effort: Medium')
   assert.equal(modelMeta.effortColor, 'rgb(255, 195, 0)')
   assert.match(modelMeta.buttonTitle, /deepseek\/deepseek-v4\.1-flash-1017\s/)
+  const nitroOff = await page.evaluate(`(() => {
+    const btn = document.getElementById('composer-nitro')
+    return { hidden: btn.hidden, pressed: btn.getAttribute('aria-pressed'), active: btn.classList.contains('active') }
+  })()`)
+  assert.deepEqual(nitroOff, { hidden: false, pressed: 'false', active: false })
+  await page.evaluate(`document.getElementById('composer-nitro').click()`)
+  await recv({
+    v: 1,
+    type: 'llm.configured',
+    ok: true,
+    dsh: { state: 'ready' },
+    llm: {
+      provider: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: { id: 'deepseek/deepseek-v4.1-flash-1017:nitro', name: 'DeepSeek: DeepSeek V4.1 Flash 1017 (nitro)', reasoning: true, imageInput: true, tools: true, contextWindow: 1000000 },
+      reasoningEffort: 'medium',
+    },
+    credentials: { configured: true, source: 'stored' },
+  })
+  await sleep(200)
+  const nitroOn = await page.evaluate(`(() => {
+    const btn = document.getElementById('composer-nitro')
+    return {
+      pressed: btn.getAttribute('aria-pressed'),
+      active: btn.classList.contains('active'),
+      color: getComputedStyle(btn).color,
+      modelName: document.getElementById('composer-model-name').textContent,
+    }
+  })()`)
+  assert.deepEqual(nitroOn, { pressed: 'true', active: true, color: 'rgb(255, 195, 0)', modelName: 'DS V4.1 1017' })
+  await shot('nitro-on', false)
+  await recv({
+    v: 1,
+    type: 'llm.configured',
+    ok: true,
+    dsh: { state: 'ready' },
+    llm: {
+      provider: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, imageInput: true, tools: true, contextWindow: 1000000 },
+      reasoningEffort: 'medium',
+    },
+    credentials: { configured: true, source: 'stored' },
+  })
   await recv({ v: 1, type: 'chat.activity', kind: 'usage', usage: { totalTokens: 250000, inputTokens: 250000 } })
   const contextMeta = await page.evaluate(`(() => {
     const progress = document.getElementById('composer-context-progress')
@@ -3753,7 +3797,7 @@ async function main() {
       assert.ok(after.dots.every((d, i) => d.box.w === rest.dots[i].box.w), 'dashes narrow again')
     }
   } else if (SCENARIO === 'tools') {
-    await playToolScenario(page)
+    await playToolScenario(page, shot)
     await sleep(400)
     await shot('dark')
   } else if (SCENARIO === 'usage') {
