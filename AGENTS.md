@@ -8,6 +8,7 @@
 - Reload the unpacked extension and reopen its panel after `extension/` changes. Restart the companion after companion, provider, or config changes.
 - Do not re-pair the Android phone to this computer (it stays paired with `conan-evo-x3`).
 - **Keep this file lean (test-enforced 12 KB ceiling):** do not append bug-fix mechanics, internal function names, timings, CSS selectors, or milestone history to `AGENTS.md`. Update the matching file in `docs/invariants/` or `docs/STATUS.md` instead; edit `AGENTS.md` only when a cross-cutting contract changes.
+- **End every response with exact user actions (no fluff):** state clearly and concisely what the user needs to do next—whether to reload the unpacked extension / reopen the side panel, restart the companion, run specific benchmarks (with exact mode/details), run any scripts/commands, or "Nothing needed from you."
 
 ## Change one observable milestone at a time
 
