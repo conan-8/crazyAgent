@@ -1575,8 +1575,33 @@ input::placeholder {
 }
 
 .composer-model-effort,
-.composer-model-context {
+.composer-model-context,
+.composer-tps {
   flex: 0 0 auto;
+}
+
+.composer-tps {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  user-select: none;
+  transition: color 0.15s ease;
+}
+
+.composer-tps.live {
+  color: var(--accent);
+}
+
+.composer-tps[hidden] {
+  display: none;
 }
 
 .composer-model-effort {

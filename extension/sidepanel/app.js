@@ -140,6 +140,20 @@ const diarySuggestPinnedIds = new Set()
 /** @type {{baseUrl: string, models: Array<Record<string, any>>, loading: boolean, error: string}} */
 let modelsState = { baseUrl: '', models: [], loading: false, error: '' }
 let latestContextTokens = 0
+/** Live streaming + last-step token throughput tracker for the compact bottom TPS badge. */
+const tpsState = {
+  streaming: false,
+  startedAt: 0,
+  firstTokenAt: 0,
+  lastChunkAt: 0,
+  chars: 0,
+  charsPerToken: 4.0,
+  lastRenderAt: 0,
+  displayTps: null,
+  displayE2eS: null,
+  live: false,
+  title: '',
+}
 /** @type {Record<string, any> | null} */
 let pendingLlmConfig = null
 let setupPrompted = false
@@ -337,6 +351,7 @@ const els = {
   composerModel: $('composer-model'),
   composerModelName: $('composer-model-name'),
   composerModelEffort: $('composer-model-effort'),
+  composerTps: $('composer-tps'),
   composerModelContext: $('composer-model-context'),
   composerContextProgress: $('composer-context-progress'),
   composerContextUsage: $('composer-context-usage'),
@@ -504,6 +519,125 @@ function renderComposerModel() {
     ? `${model.id} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
     : 'Choose a model in Settings'
   els.composerModel.disabled = busy
+}
+
+function renderComposerTps() {
+  const el = els.composerTps
+  if (!el) return
+  const hasTps = tpsState.displayTps !== null && Number.isFinite(tpsState.displayTps) && tpsState.displayTps > 0
+  const hasE2e = tpsState.displayE2eS !== null && Number.isFinite(tpsState.displayE2eS) && tpsState.displayE2eS >= 0
+  if (!hasTps && !hasE2e) {
+    el.hidden = true
+    el.textContent = ''
+    el.title = ''
+    el.classList.remove('live')
+    return
+  }
+  const parts = []
+  if (hasTps) {
+    const rounded = tpsState.displayTps >= 100
+      ? String(Math.round(tpsState.displayTps))
+      : tpsState.displayTps.toFixed(1)
+    parts.push(`${rounded} t/s`)
+  }
+  if (hasE2e) {
+    parts.push(`${tpsState.displayE2eS.toFixed(1)}s`)
+  }
+  el.textContent = parts.join(' · ')
+  el.title = tpsState.title || el.textContent
+  el.classList.toggle('live', tpsState.live)
+  el.hidden = false
+}
+
+function resetComposerTps() {
+  tpsState.streaming = false
+  tpsState.startedAt = 0
+  tpsState.firstTokenAt = 0
+  tpsState.lastChunkAt = 0
+  tpsState.chars = 0
+  tpsState.lastRenderAt = 0
+  tpsState.displayTps = null
+  tpsState.displayE2eS = null
+  tpsState.live = false
+  tpsState.title = ''
+  renderComposerTps()
+}
+
+function noteTpsModelStart() {
+  tpsState.streaming = true
+  tpsState.startedAt = performance.now()
+  tpsState.firstTokenAt = 0
+  tpsState.lastChunkAt = 0
+  tpsState.chars = 0
+  tpsState.lastRenderAt = 0
+  tpsState.live = false
+  renderComposerTps()
+}
+
+/** @param {unknown} chunkText */
+function noteTpsChunk(chunkText) {
+  if (typeof chunkText !== 'string' || chunkText.length === 0) return
+  const now = performance.now()
+  if (!tpsState.streaming) {
+    tpsState.streaming = true
+    tpsState.startedAt = now
+    tpsState.firstTokenAt = 0
+    tpsState.chars = 0
+  }
+  if (tpsState.firstTokenAt === 0) tpsState.firstTokenAt = now
+  tpsState.lastChunkAt = now
+  tpsState.chars += chunkText.length
+  const elapsedS = (now - tpsState.firstTokenAt) / 1000
+  if (elapsedS < 0.15 || tpsState.chars < 16) return
+  if (now - tpsState.lastRenderAt < 120) return
+  const estTokens = tpsState.chars / tpsState.charsPerToken
+  const tps = estTokens / elapsedS
+  if (!Number.isFinite(tps) || tps <= 0) return
+  const e2eS = tpsState.startedAt > 0 ? Math.max(0, (now - tpsState.startedAt) / 1000) : elapsedS
+  const ttftS = tpsState.startedAt > 0 ? Math.max(0, (tpsState.firstTokenAt - tpsState.startedAt) / 1000) : 0
+  tpsState.lastRenderAt = now
+  tpsState.displayTps = tps
+  tpsState.displayE2eS = e2eS
+  tpsState.live = true
+  tpsState.title = `Live: ~${Math.round(tps)} tok/s · E2E ${e2eS.toFixed(2)}s · TTFT ${ttftS.toFixed(2)}s`
+  renderComposerTps()
+}
+
+/** @param {Record<string, any> | undefined} usage */
+function noteTpsUsage(usage) {
+  const outTokens = Number(usage?.outputTokens ?? usage?.completionTokens ?? 0)
+  if (!Number.isFinite(outTokens) || outTokens <= 0) return
+  const now = performance.now()
+  if (tpsState.firstTokenAt > 0) {
+    const endAt = tpsState.lastChunkAt >= tpsState.firstTokenAt ? tpsState.lastChunkAt : now
+    const genS = Math.max(0.05, (endAt - tpsState.firstTokenAt) / 1000)
+    const e2eS = tpsState.startedAt > 0 ? Math.max(genS, (now - tpsState.startedAt) / 1000) : genS
+    const exactTps = outTokens / genS
+    if (tpsState.chars >= 40 && outTokens >= 10) {
+      const ratio = tpsState.chars / outTokens
+      if (ratio >= 2.2 && ratio <= 6.0) {
+        tpsState.charsPerToken = tpsState.charsPerToken * 0.5 + ratio * 0.5
+      }
+    }
+    if (Number.isFinite(exactTps) && exactTps > 0) {
+      const ttftS = tpsState.startedAt > 0 ? Math.max(0, (tpsState.firstTokenAt - tpsState.startedAt) / 1000) : 0
+      tpsState.displayTps = exactTps
+      tpsState.displayE2eS = e2eS
+      tpsState.live = false
+      tpsState.title = `Last step: ${exactTps >= 100 ? Math.round(exactTps) : exactTps.toFixed(1)} tok/s · E2E ${e2eS.toFixed(2)}s · TTFT ${ttftS.toFixed(2)}s · gen ${genS.toFixed(2)}s (${outTokens} tok)`
+      renderComposerTps()
+    }
+  }
+}
+
+function noteTpsModelEnd() {
+  const now = performance.now()
+  if (tpsState.streaming && tpsState.startedAt > 0) {
+    tpsState.displayE2eS = Math.max(0, (now - tpsState.startedAt) / 1000)
+  }
+  tpsState.streaming = false
+  tpsState.live = false
+  renderComposerTps()
 }
 
 /**
@@ -3365,6 +3499,7 @@ function clearActivity() {
   els.activityLatest.textContent = 'Waiting for a turn'
   els.activityLatest.title = ''
   latestContextTokens = 0
+  resetComposerTps()
   renderComposerModel()
   renderPromptRail()
 }
@@ -3413,6 +3548,7 @@ function handleActivity(frame) {
       return
     case 'model-start':
       finalizeStreamActivity()
+      noteTpsModelStart()
       sawReasoningStream = false
       lastReasoningStreamText = ''
       lastReasoningPolishedText = ''
@@ -3426,10 +3562,12 @@ function handleActivity(frame) {
       return
     case 'reasoning':
       sawReasoningStream = true
+      noteTpsChunk(frame.text)
       setActivityPhase('Thinking…', 'busy')
       streamBatcher.push('reasoning', frame.text)
       return
     case 'text': {
+      noteTpsChunk(frame.text)
       // A dead step can stream its tool call as literal DSML markup. Match on
       // the accumulated reply so split tags are caught too, and never let the
       // markup render: drop the row at once (no fade-out that shows it) and
@@ -3458,6 +3596,7 @@ function handleActivity(frame) {
       return
     }
     case 'tool-call-delta': {
+      noteTpsChunk(frame.argumentsDelta)
       const sameTool = lastStreamEntry !== null && lastStreamEntry.kind === 'tool' && lastStreamEntry.id === frame.id
       if (sameTool && (!frame.name || lastStreamEntry.toolName === frame.name)) return
       const label = toolLabel(frame.name)
@@ -3486,6 +3625,7 @@ function handleActivity(frame) {
     case 'usage': {
       const tokens = Number(frame.usage?.totalTokens ?? frame.usage?.inputTokens ?? 0)
       latestContextTokens = Number.isFinite(tokens) ? Math.max(0, tokens) : 0
+      noteTpsUsage(frame.usage)
       renderComposerModel()
       return
     }
@@ -3499,6 +3639,7 @@ function handleActivity(frame) {
     }
     case 'model-end':
       finalizeStreamActivity()
+      noteTpsModelEnd()
       endModelStep(frame.outcome)
       return
     case 'reasoning-committed':
