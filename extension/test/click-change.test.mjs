@@ -436,12 +436,24 @@ test('S4b clickLabelled checks live DOM disabled state and supports bounded wait
   assert.equal(waited.changed, true, 'click succeeds after async enable within wait_enabled_ms')
 
   // 3) Button that stays disabled past wait_enabled_ms fails closed with DISABLED
+  //    and names the thing that actually helps: live 2026-12-01, three Docs turns
+  //    lost 5–13 calls each on a dialog whose button enables only after Enter.
   setupFullClickHoverEnv(t, { text: 'INSERT IMAGE' })
   const stuck = globalThis.__crazyagent.byId.get(1)
   stuck.disabled = true
   await execute('snapshot', {}, {})
   await assert.rejects(
     () => execute('click', { label: 1, wait_enabled_ms: 80, view: 'none' }, {}),
-    error => error.code === 'DISABLED' && /stayed disabled after waiting/.test(error.message),
+    error => error.code === 'DISABLED' && /stayed disabled after waiting/.test(error.message)
+      && /may need Enter .*browser_type submit:true/.test(error.message),
+  )
+
+  // 4) Without a wait there is no waited-for promise to explain, so no hint.
+  setupFullClickHoverEnv(t, { text: 'INSERT IMAGE' })
+  globalThis.__crazyagent.byId.get(1).disabled = true
+  await execute('snapshot', {}, {})
+  await assert.rejects(
+    () => execute('click', { label: 1, view: 'none' }, {}),
+    error => error.code === 'DISABLED' && /is disabled and cannot be clicked\.$/u.test(error.message),
   )
 })

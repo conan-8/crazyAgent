@@ -1900,6 +1900,39 @@ test('Docs select_text paragraph mode fails closed for ambiguity and unmappable 
   }
 })
 
+test('Docs select_text refuses an ordinal whose copies span the page header and the body before Find opens', async () => {
+  // Live shape 2026-12-01: the page header repeats the document title. Native
+  // Find walks the body before the header while the export lists the header
+  // first, so no ordinal can name the copy the model read in the outline.
+  const exportHtml = '<div><p>needle</p></div><p>needle</p>'
+  const text = fakeSelectDocs({ paragraphs: ['needle', 'needle'], exportHtml })
+  await assert.rejects(runSelectDocs(text, { occurrence: 2 }), error => (
+    error.code === 'DOCS_SELECT_REGION_AMBIGUOUS' && error.stage === 'select-text'
+      && JSON.stringify(error.regions) === '{"header":1,"body":1}' && error.matchCount === 2
+      && error.mutationPossible === false
+  ))
+  assert.equal(text.events.some(event => event.startsWith('key:')), false)
+  assert.equal(text.state.findOpen, false)
+  assert.equal(text.snapshots(), 0)
+
+  const paragraph = fakeSelectDocs({ paragraphs: ['needle', 'needle'], exportHtml })
+  await assert.rejects(runSelectDocs(paragraph, { occurrence: 2, scope: 'paragraph' }), error => (
+    error.code === 'DOCS_PARAGRAPH_REGION_AMBIGUOUS' && error.stage === 'select-paragraph-map' && error.mutationPossible === false
+  ))
+  assert.equal(paragraph.events.some(event => event.startsWith('key:')), false)
+  assert.equal(paragraph.state.findOpen, false)
+
+  // Copies inside one region keep resolving by ordinal, and a select without
+  // an ordinal still never reads the export.
+  const sameRegion = fakeSelectDocs({ paragraphs: ['needle one', 'needle two'], document: 'needle one needle two' })
+  const result = await runSelectDocs(sameRegion, { occurrence: 2 })
+  assert.equal(result.docs.occurrence, 2)
+  assert.equal(sameRegion.events.filter(event => event === 'export:html').length, 1)
+  const plain = fakeSelectDocs()
+  await runSelectDocs(plain)
+  assert.equal(plain.events.includes('export:html'), false)
+})
+
 test('Docs select_text stops on a stale tab before filling the query', async () => {
   const fake = fakeSelectDocs({ staleAfter: 2 })
   await assert.rejects(runSelectDocs(fake), error => error.code === 'DOCS_STALE_TAB' && error.stage === 'find-query')
@@ -2415,6 +2448,41 @@ test('Docs format_many rejects omitted-occurrence duplicates after baseline plan
   assert.equal(fake.exports.length, 1)
   assert.equal(fake.events.some(event => event.startsWith('setFind:') || event.startsWith('mutate:')), false)
   assert.equal(fake.snapshots(), 0)
+})
+
+test('Docs format_many refuses an ordinal that spans the page header and the body after the baseline export and before Find', async () => {
+  // Live failure 2026-12-01: "Feature Test Document" sat in the page header
+  // and in the Title paragraph; occurrence 2 reformatted the header.
+  const fake = fakeFormatManyDocs({ blocks: [formatManyPara('Feature Test Document', 'TITLE'), formatManyPara('alpha')] })
+  const exportHtml = fake.io.fetchExport
+  fake.io.fetchExport = async () => (await exportHtml()).replace(/<body([^>]*)>/u, '<body$1><div><p><span>Feature Test Document</span></p></div>')
+  const before = JSON.stringify(fake.state.blocks)
+  await assert.rejects(runFormatManyDocs(fake, [{ text: 'Feature Test Document', occurrence: 2, font_size: 30 }]), error => (
+    error.code === 'DOCS_FORMAT_OCCURRENCE_REGION_AMBIGUOUS' && error.index === 0
+      && JSON.stringify(error.regions) === '{"header":1,"body":1}' && error.mutationPossible === false
+      && /format_many attempted 0\/1 edit\(s\); no formatting mutation was confirmed/u.test(error.message)
+  ))
+  assert.equal(fake.exports.length, 1)
+  assert.equal(fake.events.some(event => event.startsWith('setFind:') || event.startsWith('mutate:')), false)
+  assert.equal(fake.snapshots(), 0)
+  assert.equal(JSON.stringify(fake.state.blocks), before)
+})
+
+test('Docs format_many reports mutationPossible on failures it throws', async () => {
+  // A failure during the final export, after a real edit was applied, must
+  // still tell the stop hook that the document may have changed.
+  const fake = fakeFormatManyDocs({ blocks: [formatManyPara('alpha'), formatManyPara('sentinel')] })
+  const exportHtml = fake.io.fetchExport
+  let reads = 0
+  fake.io.fetchExport = async () => {
+    reads += 1
+    if (reads > 1) throw Object.assign(new Error('export failed after the edit'), { code: 'DOCS_EXPORT_FAILED' })
+    return exportHtml()
+  }
+  await assert.rejects(runFormatManyDocs(fake, [{ text: 'alpha', bold: true }]), error => (
+    error.mutationPossible === true && error.formatMany?.mutationPossible === true && error.formatMany?.attemptedCount === 1
+  ))
+  assert.equal(fake.events.filter(event => event === 'mutate:bold:true').length, 1)
 })
 
 test('Docs format_many validates every edit and normalizes before any tab access', async () => {
@@ -3622,7 +3690,10 @@ test('S3b docsFormatMany applies strikethrough, superscript, subscript, align, a
           r.underline && r.strike ? 'text-decoration:underline line-through' : r.underline ? 'text-decoration:underline' : r.strike ? 'text-decoration:line-through' : 'text-decoration:none',
           r.superscript ? 'vertical-align:super' : r.subscript ? 'vertical-align:sub' : 'vertical-align:baseline',
         ].filter(Boolean).join(';')
-        const inner = r.href ? `<a href="https://www.google.com/url?q=${encodeURIComponent(r.href)}&sa=D">${r.text}</a>` : r.text
+        // Drive exports an internal link without its `#bookmark=` / `#heading=` prefix (live 2026-12-01).
+        const inner = !r.href ? r.text
+          : r.href.startsWith('#') ? `<a href="${r.href.replace(/^#(?:bookmark|heading)=/u, '#')}">${r.text}</a>`
+            : `<a href="https://www.google.com/url?q=${encodeURIComponent(r.href)}&sa=D">${r.text}</a>`
         return `<span style="${decls}">${inner}</span>`
       }).join('')
       return `<p style="text-align:${b.align}">${spans}</p>`
@@ -3771,4 +3842,15 @@ test('S3b docsFormatMany applies strikethrough, superscript, subscript, align, a
   assert.equal(again.docs.status, 'already_applied', JSON.stringify(again.docs))
   const newKeys = state.keys.slice(keysBefore)
   assert.equal(newKeys.some(k => k === '5:9' || k === 'k:2' || k === 'e:10'), false, 'already_applied edits send no formatting shortcuts')
+
+  // Live 2026-12-01: a `#bookmark=` link applies through Ctrl+K and Drive exports
+  // it as `#id…`; that turn reported 0/3 verified although every edit had landed.
+  const internal = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'visit', link: '#bookmark=id.nbzq3bw2d9yd' }] }, io)
+  assert.equal(internal.docs.status, 'completed', JSON.stringify(internal.docs))
+  assert.equal(internal.docs.verifiedCount, 1)
+  assert.ok(blocks[0].runs.some(r => r.text === 'visit' && r.href === '#bookmark=id.nbzq3bw2d9yd'))
+  const internalKeys = state.keys.length
+  const internalAgain = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'visit', link: '#bookmark=id.nbzq3bw2d9yd' }] }, io)
+  assert.equal(internalAgain.docs.status, 'already_applied', JSON.stringify(internalAgain.docs))
+  assert.equal(state.keys.slice(internalKeys).includes('k:2'), false, 'an exported internal link is recognised as already applied')
 })

@@ -7679,4 +7679,12 @@ test('S4b browser_click and browser_batch forward wait_enabled_ms and descriptio
   assert.match(fake.tools.get('browser_batch').description, /wait_enabled_ms/)
   assert.match(fake.tools.get('browser_drag').description, /Unsupported on Google Docs/)
   assert.match(fake.tools.get('browser_find').description, /Unsupported on Google Docs/)
+  // Live 2026-12-01: the wait alone never enables a button whose dialog acts on
+  // its field only after Enter, so the descriptions must not promise that it
+  // does and must name submit:true instead.
+  const clickDescription = fake.tools.get('browser_click').description
+  assert.doesNotMatch(clickDescription, /enables asynchronously/)
+  assert.match(clickDescription, /If it stays disabled.*after Enter.*browser_type submit:true/)
+  assert.match(fake.tools.get('browser_type').description, /submit:true presses Enter after typing; use it when a dialog acts on the text of a field only after Enter/)
+  assert.match(fake.tools.get('browser_batch').description, /stays DISABLED needs Enter in the field first/)
 })

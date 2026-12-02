@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../prompt.mjs'
+import { AUTO_CAPTURE_NOTE, CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../prompt.mjs'
 import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../../packages/dsh-browser-extension/lib/guidance.js'
 
 function view(overrides = {}) {
@@ -26,14 +26,32 @@ test('formatViewText handles missing snapshots', () => {
   assert.match(formatViewText(null), /unavailable="no snapshot was captured"/)
 })
 
-test('buildPromptBlocks puts metadata and user text before one image', () => {
+test('buildPromptBlocks puts metadata and user text before one labelled image', () => {
+  // The screenshot rides last, where an attachment would sit, so it carries a
+  // note immediately before it (two live Docs runs on 2026-12-01 read it as
+  // "the attached image").
   const blocks = buildPromptBlocks(view(), 'What is this?')
-  assert.equal(blocks.length, 2)
+  assert.equal(blocks.length, 3)
   assert.equal(blocks[0].type, 'text')
   assert.match(blocks[0].text, /What is this\?$/)
-  assert.equal(blocks[1].type, 'image')
-  assert.equal(blocks[1].data, 'AAAA')
-  assert.equal(blocks[1].mimeType, 'image/jpeg')
+  assert.equal(blocks[1].type, 'text')
+  assert.equal(blocks[1].text, AUTO_CAPTURE_NOTE)
+  assert.match(blocks[1].text, /Automatic screenshot of the current tab/u)
+  assert.match(blocks[1].text, /not an attachment or a file to insert, upload, download, or save/u)
+  assert.equal(blocks[2].type, 'image')
+  assert.equal(blocks[2].data, 'AAAA')
+  assert.equal(blocks[2].mimeType, 'image/jpeg')
+})
+
+test('buildPromptBlocks keeps user attachments before the note and the screenshot after it', () => {
+  const attachment = { mimeType: 'image/png', data: 'BBBB', name: 'logo.png' }
+  const blocks = buildPromptBlocks(view(), 'Use this logo', new Date(), [attachment])
+  assert.deepEqual(blocks.map(block => `${block.type}:${block.data ?? 'text'}`), ['text:text', 'image:BBBB', 'text:text', 'image:AAAA'])
+  assert.equal(blocks[2].text, AUTO_CAPTURE_NOTE)
+  // Without a screenshot there is nothing to label.
+  const plain = buildPromptBlocks(view({ image: undefined }), 'Use this logo', new Date(), [attachment])
+  assert.deepEqual(plain.map(block => block.type), ['text', 'image'])
+  assert.equal(promptStats(blocks).images, 2)
 })
 
 test('marathon mode adds checklist instructions only when armed', () => {
@@ -51,8 +69,8 @@ test('marathon mode adds checklist instructions only when armed', () => {
   assert.match(planned, /user_input_needed:true/)
   assert.ok(planned.indexOf('<marathon_mode>') < planned.indexOf('Complete the long task'))
   assert.ok(planned.endsWith('Complete the long task'))
-  assert.equal(plannedBlocks.length, 2)
-  assert.equal(plannedBlocks[1].data, 'AAAA')
+  assert.equal(plannedBlocks.length, 3)
+  assert.equal(plannedBlocks[2].data, 'AAAA')
   // M2 budget: the fixed part stays small; it is per-turn text outside the
   // 17,100-character core+Docs ceiling.
   assert.ok(MARATHON_MODE_GUIDANCE.length <= 1_500, `marathon guidance fixed part must stay under 1500 chars, got ${MARATHON_MODE_GUIDANCE.length}`)
@@ -284,9 +302,10 @@ test('formatViewText marks controls that live in iframes', () => {
 test('buildPromptBlocks places pasted images before the current viewport image', () => {
   const images = normalizeImageAttachments([{ name: 'paste.png', mimeType: 'image/png', data: 'AQID' }])
   const blocks = buildPromptBlocks(view(), 'Compare these images', new Date('2026-10-27T12:30:00.000Z'), images)
-  assert.equal(blocks.length, 3)
+  assert.equal(blocks.length, 4)
   assert.deepEqual(blocks[1], { type: 'image', data: 'AQID', mimeType: 'image/png' })
-  assert.equal(blocks[2].data, 'AAAA')
+  assert.equal(blocks[2].text, AUTO_CAPTURE_NOTE)
+  assert.equal(blocks[3].data, 'AAAA')
   const stats = promptStats(blocks)
   assert.equal(stats.images, 2)
   assert.equal(stats.imageBytes, 6)

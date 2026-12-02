@@ -880,6 +880,13 @@ function createDocsFinalCheck() {
                 : docs.truncated === true ? 'read-truncated' : 'full-read'
       pendingByCall.set(callKey(sessionId, callId), { kind: 'read', full, reason })
     } else if (DOCS_MUTATION_ACTIONS.has(action)) {
+      if (error?.mutationPossible === false) {
+        // The executor reports that this call could not have changed the
+        // document (a refusal before Find opened or anything was selected), so
+        // the turn's evidence stays exactly what the last read or mutation made
+        // it. Any error without that statement still demands the final read.
+        return
+      }
       const fresh = !error && docs.status === 'completed' && docs.verifiedBy === 'export'
       const reason = error ? 'mutation-error'
         : fresh ? 'export-verified'
@@ -2823,7 +2830,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_click',
     rawName: 'browser_click',
-    description: 'Click a numbered interactive element from the current view. Use the yellow badge numbers and the "labels" list; coordinates are not accepted. Returns a confirmation of the click; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full". Pass wait_enabled_ms (up to 3000) when clicking a dialog submit button that enables asynchronously after typing/validation (e.g. INSERT IMAGE). If the result says NO VISIBLE CHANGE, try a different label instead of repeating.',
+    description: 'Click a numbered interactive element from the current view. Use the yellow badge numbers and the "labels" list; coordinates are not accepted. Returns a confirmation of the click; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full". Pass wait_enabled_ms (up to 3000) for a button that enables on its own after typing or validation. If it stays disabled, the dialog may act on its text field only after Enter: re-send that text with browser_type submit:true, then click. If the result says NO VISIBLE CHANGE, try a different label instead of repeating.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3365,7 +3372,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_type',
     rawName: 'browser_type',
-    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one; only confirmed equation input focus with enabled symbol controls uses individual key events so shortcuts such as ^ can take effect) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter. Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
+    description: 'Type text into a labelled form field, or into the focused element when no label is given. Without a label, input inserts at the caret (on Google Docs canvas, insertText does not replace an active selection — press Delete/Backspace first if replacing one; only confirmed equation input focus with enabled symbol controls uses individual key events so shortcuts such as ^ can take effect) and is not a whole-document replace. On normal readable fields, text:"" clears the field and mode:"append" keeps existing text; canvas editors may reject append/empty operations. submit:true presses Enter after typing; use it when a dialog acts on the text of a field only after Enter (its confirm button stays disabled without it). Canvas input is dispatched but UNVERIFIED, so use the returned fresh view for visual confirmation. The view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3374,7 +3381,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         text: { type: 'string', maxLength: 20000, description: 'Text to type. Empty string requests clearing a normal readable field; canvas editors may reject it.' },
         label: { type: 'integer', minimum: 1, description: 'Label id of the input, textarea, or contenteditable element. Omit to type into the focused element.' },
         mode: { type: 'string', enum: ['replace', 'append'], description: 'On normal readable fields, replace (default) selects the existing text first and append keeps it; canvas editors may reject append.' },
-        submit: { type: 'boolean', description: 'Press Enter after typing. Default false.' },
+        submit: { type: 'boolean', description: 'Press Enter after typing; for fields a dialog acts on only after Enter. Default false.' },
         view: { type: 'string', enum: ['auto', 'full', 'compact', 'none'], description: 'View mode. auto (default) confirms compactly and escalates to full when the page changes; full returns a screenshot; compact/none return text only. Ask for full when you need to see.' },
         expect: actionExpectSchemaForOperation('type'),
       },
@@ -4399,7 +4406,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_batch',
     rawName: 'browser_batch',
-    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Examples: open dialog fill+submit [{"op":"type","label":10,"text":"https://..."},{"op":"click","label":11,"wait_enabled_ms":3000}]; non-Docs click+wait [{"op":"click","label":4},{"op":"wait_for","text":"Saved"}]. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors accept mutating batches only when anchored to labelled controls in an open dialog/bubble/comment card (optionally with field-editing keys like ctrl+a/Enter/Tab, unlabelled type into that focused field, and wait_for).',
+    description: 'Run up to 20 browser actions in one call and return one view. Each action is {op, ...args} with standalone args plus optional before/after conditions (text/url/idle/ms/timeout_ms, no view). Supported ops: click, click_at, drag, hover, select, select_option, type, press_key, scroll, wait_for, navigate. Batch only known targets that need no newly revealed state. Examples: open dialog fill+submit [{"op":"type","label":10,"text":"https://..."},{"op":"click","label":11,"wait_enabled_ms":3000}] (a click that stays DISABLED needs Enter in the field first: give the type "submit":true); non-Docs click+wait [{"op":"click","label":4},{"op":"wait_for","text":"Saved"}]. Ordinary failures stop first unless stop_on_error:false for independent non-canvas edits; any guard failure stops regardless. BATCH_PRECONDITION_FAILED means no dispatch; BATCH_POSTCONDITION_FAILED means dispatch occurred and blind retry is unsafe. Known canvas editors accept mutating batches only when anchored to labelled controls in an open dialog/bubble/comment card (optionally with field-editing keys like ctrl+a/Enter/Tab, unlabelled type into that focused field, and wait_for).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

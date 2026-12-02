@@ -2,7 +2,9 @@
  * Build the SDK prompt blocks for one user turn.
  *
  * The current view is captured before the model request so the model starts
- * with the page already in context. The image rides as a user content block;
+ * with the page already in context. The image rides as a user content block
+ * after the user's own text and attachments, preceded by AUTO_CAPTURE_NOTE so
+ * it is not mistaken for an attachment;
  * DSH admits it to durable attachment storage before the prompt is accepted.
  */
 
@@ -185,6 +187,17 @@ function formatTimeContext(now) {
 }
 
 /**
+ * The text block placed immediately before the automatic screenshot.
+ *
+ * The screenshot rides last in the user message, right after the user's
+ * words, which is where an attachment would sit. In two live Docs runs on
+ * 2026-12-01 the model read it as "the attached image" and spent 5–11 calls
+ * trying to reach a file that does not exist, so the image is labelled where
+ * it appears rather than only in the header above it.
+ */
+export const AUTO_CAPTURE_NOTE = '[Automatic screenshot of the current tab, taken at the start of this turn so you can see the page (the tab described in <current_view>). It is not an attachment or a file to insert, upload, download, or save.]'
+
+/**
  * @param {Record<string, any> | null | undefined} view
  * @param {string} text
  * @param {Date} now
@@ -205,6 +218,7 @@ export function buildPromptBlocks(view, text, now = new Date(), images = [], opt
   const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
   for (const image of images) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
   if (typeof view?.image?.data === 'string' && view.image.data.length > 0 && typeof view.image.mimeType === 'string') {
+    blocks.push({ type: 'text', text: AUTO_CAPTURE_NOTE })
     blocks.push({ type: 'image', data: view.image.data, mimeType: view.image.mimeType })
   }
   return blocks

@@ -1,0 +1,53 @@
+{
+  "title": "crazyAgent Docs Region Check 2026-12-01T07:42:03.394Z",
+  "documentUrl": "https://docs.google.com/document/d/10-HJB13trG-hP-tHYQ8rm9WULHHpPVqE2T0RHsGEOFQ/edit?tab=t.0",
+  "evidence": [
+    {
+      "scenario": "horizontal_line after a checklist",
+      "status": "completed",
+      "verifiedCount": 3,
+      "exportShape": [
+        "LI:Draft complete",
+        "LI:Review pending",
+        "P:",
+        "hr",
+        "P:",
+        "H1:Section Two"
+      ]
+    },
+    {
+      "scenario": "ordinal across page header and body",
+      "refusals": {
+        "format_many": "DOCS_FORMAT_OCCURRENCE_REGION_AMBIGUOUS",
+        "select_text_paragraph": "DOCS_PARAGRAPH_REGION_AMBIGUOUS",
+        "select_text_text": "DOCS_SELECT_REGION_AMBIGUOUS",
+        "anchored_write": "DOCS_PARAGRAPH_REGION_AMBIGUOUS"
+      },
+      "regions": {
+        "header": 1,
+        "body": 2
+      },
+      "unchangedAfterRefusals": true,
+      "sameRegionControl": {
+        "status": "completed",
+        "italicVerifiedByExport": true
+      }
+    }
+  ],
+  "independentExportVerified": true,
+  "refusalsBeforeMutationVerified": true,
+  "ruleAfterListVerified": true,
+  "durationMs": 59001,
+  "metrics": {
+    "executorCalls": 11,
+    "refused": 4,
+    "failedCalls": 0,
+    "exportRequests": 10
+  },
+  "cleanup": {
+    "attempted": true,
+    "docId": "10-HJB13trG-hP-tHYQ8rm9WULHHpPVqE2T0RHsGEOFQ",
+    "trashed": true,
+    "verifiedBy": "File moved to trash toast"
+  }
+}

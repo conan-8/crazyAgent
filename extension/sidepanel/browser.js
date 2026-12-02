@@ -32,8 +32,8 @@ import {
   shouldDrawViewportGrid,
 } from './coord-overlay.js'
 import { docsDocumentId, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from './docs-export.js'
-import { docsFormatBaselineState, docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
-import { formatOutline, normalizeDocsHref, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
+import { comparableParagraphs, docsCountMatchRegions, docsDescribeRegions, docsFormatBaselineState, docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
+import { canonicalDocsLink, formatOutline, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
 import {
   docsTableAnchor,
   docsTableAnchorCandidates,
@@ -2652,7 +2652,13 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
   }
   if (isDisabledNow()) {
     const waitedNote = waitedEnabledMs > 0 ? ` (stayed disabled after waiting ${waitedEnabledMs}ms)` : ''
-    return { ok: false, code: 'DISABLED', message: `Label ${label} (${tag} ${JSON.stringify(text)}) is disabled and cannot be clicked${waitedNote}.`, clicked: { label, tag, role, text } }
+    // Live 2026-12-01: three Docs turns lost 5–13 calls each on a dialog whose
+    // button enables only after Enter in its text field; the wait alone never
+    // helped, so the failure itself names the two things that do.
+    const enterHint = waitedEnabledMs > 0
+      ? ' If it depends on a text field in the same dialog, that field may need Enter (press Enter in it, or re-send its text with browser_type submit:true) before this button enables.'
+      : ''
+    return { ok: false, code: 'DISABLED', message: `Label ${label} (${tag} ${JSON.stringify(text)}) is disabled and cannot be clicked${waitedNote}.${enterHint}`, clicked: { label, tag, role, text } }
   }
   if ((tag === 'input' && el.type === 'file') || (tag === 'label' && el.control?.type === 'file')) {
     return { ok: false, code: 'FILE_INPUT', message: `Label ${label} selects a file input. Use browser_upload instead of opening a native file picker.`, clicked: { label, tag, role, text } }
@@ -11335,6 +11341,47 @@ function docsResolveOccurrence(occurrence, total, stage = 'find-match') {
 }
 
 
+// Native Find walks the document body before the page header and footer, while
+// the export (and the outline the model reads) lists the header first. An
+// explicit ordinal therefore cannot be mapped to the right copy when the text
+// repeats across regions: refuse before Find opens or anything is selected.
+// `regionBlocks` is the { regions: true } parse of the same export; callers
+// that hold no export pass nothing and keep the previous behaviour.
+function docsRefuseRegionAmbiguousOccurrence(stage, code, text, occurrence, regionBlocks, untouched) {
+  if (occurrence === undefined || !regionBlocks) return
+  const paragraphs = comparableParagraphs(regionBlocks)
+  const matches = []
+  for (const [paragraphIndex, block] of paragraphs.entries()) {
+    for (const _position of docsLiteralPositions(block.text, text)) matches.push({ paragraphIndex })
+  }
+  const regions = docsCountMatchRegions(matches, match => paragraphs[match.paragraphIndex]?.region)
+  if (Object.keys(regions).length > 1) {
+    const error = docsFailure(
+      stage,
+      code,
+      `${JSON.stringify(text)} occurs in more than one document region (${docsDescribeRegions(regions)}); native Find orders matches differently from the export, so occurrence ${JSON.stringify(occurrence)} cannot be mapped to the right copy. ${untouched} Use text that exists in only one region, or select the copy manually.`,
+    )
+    error.occurrence = occurrence
+    error.matchCount = matches.length
+    error.regions = regions
+    // Nothing was dispatched: the final-check stop hook must not demand a
+    // read for a document that is exactly as the last read or mutation left it.
+    error.mutationPossible = false
+    throw error
+  }
+}
+
+// Region-tagged twins of parsed baselines, keyed by the baseline array.
+// Verification compares baseline blocks with the final export block for
+// block, so those stay untagged; only anchor selection reads the twin.
+const DOCS_REGION_BASELINES = new WeakMap()
+
+function parseDocsBaseline(html) {
+  const baseline = parseDocStructure(html)
+  DOCS_REGION_BASELINES.set(baseline, parseDocStructure(html, { regions: true }))
+  return baseline
+}
+
 function docsParagraphPlan(blocks, text, occurrence, nativeCount) {
   for (const block of blocks) {
     if (block.kind !== 'table') continue
@@ -11511,8 +11558,21 @@ async function docsSelectUnique(context, text) {
   return docsSelectOccurrence(context, text, undefined)
 }
 
-async function docsSelectParagraph(context, text, occurrence, baselineBlocks = undefined) {
-  const blocks = baselineBlocks ?? parseDocStructure(await docsExport(context, 'select-paragraph-export', 'html', { allowCache: 'any', cacheSource: 'read' }))
+async function docsSelectParagraph(context, text, occurrence, baselineBlocks = undefined, regionBlocks = undefined) {
+  let blocks = baselineBlocks
+  if (!blocks) {
+    const html = await docsExport(context, 'select-paragraph-export', 'html', { allowCache: 'any', cacheSource: 'read' })
+    blocks = parseDocStructure(html)
+    regionBlocks = parseDocStructure(html, { regions: true })
+  }
+  docsRefuseRegionAmbiguousOccurrence(
+    'select-paragraph-map',
+    'DOCS_PARAGRAPH_REGION_AMBIGUOUS',
+    text,
+    occurrence,
+    regionBlocks,
+    'Nothing was selected or changed.',
+  )
   const anchor = await docsOpenFind(context, text)
   const plan = docsParagraphPlan(blocks, text, occurrence, anchor.match.total)
   const found = await docsFindQuery(context, 'select-paragraph-query', plan.text)
@@ -11525,6 +11585,19 @@ async function docsSelectParagraph(context, text, occurrence, baselineBlocks = u
 
 async function docsSelectTextFlow(context, args) {
   const scope = args.scope ?? 'text'
+  if (scope !== 'paragraph' && args.occurrence !== undefined) {
+    // Text scope resolves the ordinal in native Find order; a cached export
+    // read proves the copies share one region before Find moves anything.
+    const html = await docsExport(context, 'select-text-export', 'html', { allowCache: 'any', cacheSource: 'read' })
+    docsRefuseRegionAmbiguousOccurrence(
+      'select-text',
+      'DOCS_SELECT_REGION_AMBIGUOUS',
+      args.text,
+      args.occurrence,
+      parseDocStructure(html, { regions: true }),
+      'Nothing was selected or changed.',
+    )
+  }
   const selected = scope === 'paragraph'
     ? await docsSelectParagraph(context, args.text, args.occurrence)
     : await docsSelectOccurrence(context, args.text, args.occurrence)
@@ -11984,7 +12057,10 @@ const DOCS_ALIGN_KEYS = {
 }
 
 async function docsApplyLink(context, url, baselineLink) {
-  const normalizedUrl = normalizeDocsHref(url)
+  // Baseline and request meet in the comparable form (internal links export
+  // without their `#bookmark=` / `#heading=` prefix), so an already-applied
+  // internal link is recognised instead of reopened.
+  const normalizedUrl = canonicalDocsLink(url)
   if (baselineLink?.uniform === true && baselineLink.value === normalizedUrl) {
     return docsFormatResult('link', url, 'already_applied', 'baseline-export')
   }
@@ -12111,7 +12187,10 @@ async function docsFormatManyFlow(context, edits, options = {}) {
     const baselineHtml = options.baselineHtml ?? await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'format-many-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
     const baseline = parseDocStructure(baselineHtml)
     const baselineInherited = parseInheritedTextMarks(baselineHtml)
-    plans = planDocsFormatEdits(baseline, edits, { maxEdits: options.maxEdits })
+    // Verification compares `baseline` block for block with the final export,
+    // so it stays untagged; the planner gets a second, region-tagged parse of
+    // the same HTML to refuse ordinals that span the page header/footer and body.
+    plans = planDocsFormatEdits(baseline, edits, { maxEdits: options.maxEdits, regionBlocks: parseDocStructure(baselineHtml, { regions: true }) })
     for (const [index, plan] of plans.entries()) results[index].occurrence = plan.occurrence
 
     await timeDocsStage(context, 'mutateMs', async () => {
@@ -12366,6 +12445,10 @@ async function docsFormatManyFlow(context, edits, options = {}) {
         ? 'formatting may have changed an earlier prefix and final export verification is incomplete; use browser_docs_read before any retry'
         : context.action === 'table' ? 'no document mutation was sent' : 'no formatting mutation was confirmed before this failure'}`
     }
+    // Travel with the same evidence the message states: a planner refusal or
+    // any other failure before a dispatch reports `mutationPossible:false`, so
+    // the final-check stop hook does not demand a read of an unchanged document.
+    if (error instanceof Error) error.mutationPossible = mutationPossible
     throw error
   }
 }
@@ -12884,6 +12967,12 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
         owner,
         ...(onEmptyParagraph && owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
       })
+      // A blank is never typed: it is the empty paragraph the caret already
+      // sits on, and Ctrl+Enter for a directly following page break runs on
+      // that paragraph. Live Google Docs (2026-12-01) puts the break before it
+      // and continues in a new paragraph, so the blank is expected after the
+      // break; an entry before it demanded a second blank.
+      if (blocks[owner - 1]?.blank === true) expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner: owner - 1 })
     } else if (block.horizontal_line === true) {
       // Live Google Docs emits one empty Normal <p></p> right after <hr> in
       // Drive HTML exports even when inserted after a non-empty paragraph.
@@ -12893,7 +12982,9 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
         ...(owner < blocks.length - 1 ? { allowTrailingEmptyPara: true } : {}),
       })
     } else if (block.blank === true) {
-      expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner })
+      // A blank directly before a page break is expected after that break
+      // (see the page_break branch above).
+      if (blocks[owner + 1]?.page_break !== true) expected.push({ kind: 'para', style: 'P', text: '', runs: [], owner })
     } else if (block.list) {
       for (const [index, item] of block.items.entries()) {
         const text = block.list === 'checklist' ? item.text : item
@@ -13106,6 +13197,18 @@ function docsWriteVerify(prefix, expected, actual, blockCount, flattenedChecklis
   let aIdx = 0
   for (let eIdx = 0; eIdx < expected.length; eIdx += 1) {
     const block = expected[eIdx]
+    // After a list block the writer exits the list onto a new empty Normal
+    // paragraph, and live Google Docs then inserts a horizontal line after
+    // that paragraph instead of into it, so the rule arrives as
+    // [empty P, <hr>, empty P]. Consume at most one such leading empty P, and
+    // only when the appended blocks outnumber the expected ones.
+    if (block.kind === 'hr' && block.allowTrailingEmptyPara === true
+      && expected[eIdx - 1]?.style === 'LI'
+      && appended.length - aIdx > expected.length - eIdx
+      && appended[aIdx]?.kind === 'para' && appended[aIdx].style === 'P'
+      && appended[aIdx].text === '' && (appended[aIdx].runs?.length ?? 0) === 0) {
+      aIdx += 1
+    }
     const actualBlock = appended[aIdx]
     const difference = docsWriteBlockDifference(
       actualBlock,
@@ -13332,7 +13435,7 @@ async function docsWriteAnchoredStart(context, baseline, args) {
   context.requireSelectionProof = true
   let selected
   try {
-    selected = await docsSelectParagraph(context, anchorText, args.occurrence, baseline)
+    selected = await docsSelectParagraph(context, anchorText, args.occurrence, baseline, DOCS_REGION_BASELINES.get(baseline))
   } catch (error) {
     try { await docsCloseFind(context, 'write-anchor-close-find') } catch {}
     throw error
@@ -13406,7 +13509,7 @@ async function docsWriteFlow(context, args) {
   const isAnchored = args.after_text !== undefined || args.before_text !== undefined
   try {
     const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
-    const baseline = parseDocStructure(baselineHtml)
+    const baseline = parseDocsBaseline(baselineHtml)
     const styles = parseNamedStyleDefaults(baselineHtml)
     // Applying a named style recolors the caret to that style's text color (a
     // Subtitle typed in its gray while this cache still said black), so after
@@ -13922,7 +14025,7 @@ async function docsTableCreateFlow(context, args) {
     }
   }
   const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'table-create-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
-  const baseline = parseDocStructure(baselineHtml)
+  const baseline = parseDocsBaseline(baselineHtml)
   const baselineInherited = parseInheritedTextMarks(baselineHtml)
   let native = false
   let directPaste = false

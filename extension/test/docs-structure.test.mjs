@@ -258,3 +258,30 @@ test('S3b docs structure parses vertical-align superscript/subscript, sup/sub ta
   assert.equal(titled[1].style, 'SUBTITLE')
   assert.equal(titled[1].align, 'center')
 })
+
+test('Docs structure tags page header and footer paragraphs only with { regions: true }', () => {
+  // Live export shape (2026-12-01): the page header is a bare top-level <div>
+  // first in <body>, the footer a bare <div> after the body, and comment
+  // footnotes are classed <div>s that are not regions.
+  const html = doc(
+    '<div><p class="c21"><span>Feature Test Document</span></p></div>'
+      + '<p class="c4 title"><span>Feature Test Document</span></p>'
+      + '<div><p class="c2"><span></span></p></div>'
+      + '<div class="c16"><p><a href="#cmnt_ref1" id="cmnt1">[a]</a><span>a comment</span></p></div>',
+  )
+  const plain = parseDocStructure(html)
+  assert.equal(plain.some(block => 'region' in block), false)
+  const regions = parseDocStructure(html, { regions: true })
+  assert.deepEqual(regions.map(block => [block.text, block.region]), [
+    ['Feature Test Document', 'header'],
+    ['Feature Test Document', undefined],
+    ['', 'footer'],
+    ['[a]a comment', undefined],
+  ])
+  assert.deepEqual(regions.map(({ region: _region, ...block }) => block), plain)
+  // A document with no header labels its only bare wrapper as the footer.
+  assert.deepEqual(
+    parseDocStructure(doc('<p>A</p><div><p><span></span></p></div>'), { regions: true }).map(block => block.region),
+    [undefined, 'footer'],
+  )
+})

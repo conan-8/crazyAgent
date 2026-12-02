@@ -110,6 +110,16 @@ export function normalizeDocsHref(value) {
   return trimmed
 }
 
+/**
+ * Comparable form of a link. Drive's export drops the type prefix of an
+ * internal link: one applied as `#bookmark=id.x` or `#heading=h.x` is
+ * exported as `#id.x` / `#h.x` (live 2026-12-01), so the requested and the
+ * exported spelling must compare equal. External links are unchanged.
+ */
+export function canonicalDocsLink(value) {
+  return normalizeDocsHref(value).replace(/^#(?:bookmark|heading)=/iu, '#')
+}
+
 function applyStyle(marks, body) {
   const weight = /font-weight\s*:\s*([^;}]+)/iu.exec(body)?.[1]
   if (weight) marks.bold = /^(?:700|bold)$/iu.test(weight.trim())
@@ -272,7 +282,7 @@ function sameRunMarks(left, right) {
     && left.color === right.color && left.highlight === right.highlight && left.href === right.href
 }
 
-export function parseDocStructure(html) {
+export function parseDocStructure(html, options = {}) {
   const classMarks = parseClassMarks(html)
   // A heading span that keeps its style's weight carries no font-weight and
   // inherits it from h1{}…h6{} (a live Section Three span was only
@@ -292,6 +302,13 @@ export function parseDocStructure(html) {
   let href
   let tableCount = 0
   let bodyMarks = {}
+  // Drive's HTML export wraps the page header and the page footer in bare
+  // top-level <div>s (header first, footer after the body). With
+  // options.regions, paragraphs inside them carry `region`, so a caller that
+  // maps export ordinals onto native Find can tell the copies apart.
+  const markRegions = options.regions === true
+  let divDepth = 0
+  let regionDiv
 
   const currentMarks = (rendered = true) => {
     const levels = [bodyMarks, rendered ? para?.emphasis : undefined, para?.marks, ...spanMarks]
@@ -322,7 +339,7 @@ export function parseDocStructure(html) {
       cell.paragraphs.push({ kind: 'para', ...block })
       return
     }
-    blocks.push({ kind: 'para', ...block })
+    blocks.push({ kind: 'para', ...block, ...(regionDiv ? { region: regionDiv } : {}) })
   }
   const expression = /<(\/?)([a-zA-Z0-9]+)([^>]*)>|([^<]+)/gu
   for (const match of body.matchAll(expression)) {
@@ -425,6 +442,19 @@ export function parseDocStructure(html) {
         break
       case 'br':
         if (!closing) append('\n')
+        break
+      case 'div':
+        if (closing) {
+          divDepth = Math.max(0, divDepth - 1)
+          if (divDepth === 0) regionDiv = undefined
+        } else {
+          divDepth += 1
+          if (markRegions && divDepth === 1 && attrs.trim() === '') {
+            // The wrapper before any body content is the header; any later
+            // one (even in a document that has no body paragraphs) is the footer.
+            regionDiv = blocks.length === 0 && !para ? 'header' : 'footer'
+          }
+        }
         break
       case 'input':
         if (!closing && para?.style === 'LI' && /\btype\s*=\s*["']checkbox["']/iu.test(attrs)) {

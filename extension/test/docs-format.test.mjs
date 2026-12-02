@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
+import { docsFormatBaselineState, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from '../sidepanel/docs-format.js'
 import { parseDocStructure, parseInheritedTextMarks } from '../sidepanel/docs-structure.js'
 
 const NORMAL = {
@@ -427,6 +427,28 @@ test('Docs format verification detects unrelated link removal and destination ch
   }
 })
 
+test('Docs format verification equates internal link spellings with the form Drive exports', () => {
+  // Live 2026-12-01: a link applied as "#bookmark=id.x" is exported as "#id.x"
+  // (a heading link as "#h.x"), which came back as 0/3 verified.
+  for (const [requested, exported] of [['#bookmark=id.nbzq3bw2d9yd', '#id.nbzq3bw2d9yd'], ['#heading=h.bbm9g85bkuog', '#h.bbm9g85bkuog']]) {
+    const baseline = [para('jump to the section'), para('sentinel')]
+    const final = [composed([run('jump to the section', { href: exported })]), para('sentinel')]
+    const result = verify(baseline, final, [{ text: 'jump to the section', link: requested }])
+    assert.equal(result.ok, true, JSON.stringify(result))
+    // Re-running the same edit against that export is already applied.
+    const [plan] = planDocsFormatEdits(final, [{ text: 'jump to the section', link: requested }])
+    assert.equal(docsFormatBaselineState(final, plan).link.uniform, true)
+    assert.equal(docsFormatBaselineState(final, plan).link.value, exported)
+  }
+  // A different internal target is still a failure that names both spellings.
+  const wrong = verify([para('jump')], [composed([run('jump', { href: '#id.other' })])], [{ text: 'jump', link: '#bookmark=id.nbzq3bw2d9yd' }])
+  assert.equal(wrong.ok, false)
+  assert.equal(wrong.failure.code, 'DOCS_FORMAT_VERIFY_FAILED')
+  assert.equal(wrong.failure.attribute, 'link')
+  assert.equal(wrong.failure.expected, '#id.nbzq3bw2d9yd')
+  assert.equal(wrong.failure.actual, '#id.other')
+})
+
 // Element rules copied from a live Docs export (2026-11-19).
 const ELEMENT_RULES = 'p{margin:0;color:#000000;font-size:11pt;font-family:"Arial"}'
   + 'li{color:#000000;font-size:11pt;font-family:"Arial"}'
@@ -569,4 +591,33 @@ test('S3b Docs format validates and verifies strikethrough, superscript, subscri
   assert.equal(wrongLink.ok, false)
   assert.equal(wrongLink.failure.code, 'DOCS_FORMAT_VERIFY_FAILED')
   assert.equal(wrongLink.failure.attribute, 'link')
+})
+
+test('Docs format planning refuses an ordinal whose matches span the page header or footer and the body', () => {
+  // Live failure 2026-12-01: the document title sat in the page header and in
+  // the Title paragraph. The outline lists the header copy first while native
+  // Find walks the body first, so occurrence 2 reformatted the header.
+  const blocks = [para('Feature Test Document'), para('Feature Test Document', 'TITLE'), para('alpha alpha')]
+  const regionBlocks = [{ ...para('Feature Test Document'), region: 'header' }, para('Feature Test Document', 'TITLE'), para('alpha alpha')]
+  for (const [occurrence, resolved] of [[1, 1], [2, 2], ['first', 1], ['last', 2]]) {
+    assert.throws(
+      () => planDocsFormatEdits(blocks, [{ text: 'Feature Test Document', occurrence, bold: true }], { regionBlocks }),
+      error => error.code === 'DOCS_FORMAT_OCCURRENCE_REGION_AMBIGUOUS' && error.index === 0
+        && error.occurrence === resolved && error.matchCount === 2 && JSON.stringify(error.regions) === '{"header":1,"body":1}'
+        && /page header ×1, document body ×1/u.test(error.message) && /No formatting was applied/u.test(error.message),
+    )
+  }
+  // One region keeps its ordinals; a unique copy in the header needs none.
+  const [second] = planDocsFormatEdits(blocks, [{ text: 'alpha', occurrence: 2, bold: true }], { regionBlocks })
+  assert.equal(second.paragraphIndex, 2)
+  const [headerOnly] = planDocsFormatEdits([para('Running head')], [{ text: 'Running head', italic: true }], { regionBlocks: [{ ...para('Running head'), region: 'header' }] })
+  assert.equal(headerOnly.paragraphIndex, 0)
+  // An impossible ordinal still reports the range, and a caller that passes
+  // no region view keeps the previous planning.
+  assert.throws(
+    () => planDocsFormatEdits(blocks, [{ text: 'Feature Test Document', occurrence: 3, bold: true }], { regionBlocks }),
+    error => error.code === 'DOCS_FORMAT_OCCURRENCE_OUT_OF_RANGE',
+  )
+  const [legacy] = planDocsFormatEdits(blocks, [{ text: 'Feature Test Document', occurrence: 2, bold: true }])
+  assert.equal(legacy.paragraphIndex, 1)
 })

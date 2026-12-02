@@ -1,0 +1,112 @@
+{
+  "title": "crazyAgent Docs Region Check 2026-12-01T22:17:25.572Z",
+  "documentUrl": "https://docs.google.com/document/d/1Mex7qXrYd_5fJUs0714qEtp10iiuLY-viJaI1aTJYS0/edit?tab=t.0",
+  "evidence": [
+    {
+      "scenario": "horizontal_line after a checklist",
+      "status": "completed",
+      "verifiedCount": 3,
+      "exportShape": [
+        "LI:Draft complete",
+        "LI:Review pending",
+        "P:",
+        "hr",
+        "P:",
+        "H1:Section Two"
+      ]
+    },
+    {
+      "scenario": "ordinal across page header and body",
+      "refusals": {
+        "format_many": "DOCS_FORMAT_OCCURRENCE_REGION_AMBIGUOUS",
+        "select_text_paragraph": "DOCS_PARAGRAPH_REGION_AMBIGUOUS",
+        "select_text_text": "DOCS_SELECT_REGION_AMBIGUOUS",
+        "anchored_write": "DOCS_PARAGRAPH_REGION_AMBIGUOUS"
+      },
+      "regions": {
+        "header": 1,
+        "body": 2
+      },
+      "unchangedAfterRefusals": true,
+      "headerStayedPlain": true,
+      "sameRegionControl": {
+        "status": "completed",
+        "italicVerifiedByExport": true
+      }
+    },
+    {
+      "scenario": "blank before a page break",
+      "status": "completed",
+      "verifiedCount": 5,
+      "exportShape": [
+        "P:Break intro paragraph",
+        "pagebreak",
+        "P:",
+        "H1:Linked Section"
+      ]
+    },
+    {
+      "scenario": "internal links through format_many",
+      "bookmarkIds": [
+        "id.6qqjd0e4w9g9"
+      ],
+      "headingIds": [
+        "h.nkr1t012q9tx",
+        "h.nj6mx72juxev"
+      ],
+      "exportAroundHeading": "itle once</span><span class=\"c2\">.</span></p><p class=\"c0\"><span class=\"c2\">Break intro paragraph</span></p><hr style=\"page-break-before:always;display:none;\"><p class=\"c0 c1\"><span class=\"c2\"></span></p><a id=\"id.6qqjd0e4w9g9\"></a><h1 class=\"c5\" id=\"h.nj6mx72juxev\"><span class=\"c3\">Linked Section</span></h1><p class=\"c0\"><span class=\"c2\">Bookmark link phrase and heading link phrase sit here.</span></p></body></html>",
+      "calls": [
+        {
+          "requested": "#bookmark=id.6qqjd0e4w9g9",
+          "status": "partial",
+          "failure": {
+            "index": 0,
+            "code": "DOCS_FORMAT_VERIFY_FAILED",
+            "attribute": "link",
+            "expected": "#id.6qqjd0e4w9g9",
+            "actual": null,
+            "paragraphIndex": 11,
+            "start": 0,
+            "end": 1,
+            "message": "Edit 0 attribute link diverged at paragraph 11, offset 0"
+          },
+          "exportedLinks": []
+        },
+        {
+          "requested": "#heading=h.nj6mx72juxev",
+          "status": "partial",
+          "failure": {
+            "index": 0,
+            "code": "DOCS_FORMAT_VERIFY_FAILED",
+            "attribute": "link",
+            "expected": "#h.nj6mx72juxev",
+            "actual": null,
+            "paragraphIndex": 11,
+            "start": 25,
+            "end": 26,
+            "message": "Edit 0 attribute link diverged at paragraph 11, offset 25"
+          },
+          "exportedLinks": []
+        }
+      ],
+      "note": "Typed internal links are not reliably applied by the Docs link box (suggestion dropdown); export comparison of an applied link is unit-tested against the 2026-12-01 live shape."
+    }
+  ],
+  "independentExportVerified": true,
+  "refusalsBeforeMutationVerified": true,
+  "ruleAfterListVerified": true,
+  "blankBeforeBreakVerified": true,
+  "durationMs": 155021,
+  "metrics": {
+    "executorCalls": 16,
+    "refused": 4,
+    "failedCalls": 0,
+    "exportRequests": 23
+  },
+  "cleanup": {
+    "attempted": true,
+    "docId": "1Mex7qXrYd_5fJUs0714qEtp10iiuLY-viJaI1aTJYS0",
+    "trashed": true,
+    "verifiedBy": "File moved to trash toast"
+  }
+}

@@ -1,4 +1,4 @@
-import { normalizeDocsColor, normalizeDocsHref } from './docs-structure.js'
+import { canonicalDocsLink, normalizeDocsColor } from './docs-structure.js'
 
 const PARAGRAPH_STYLES = new Map([
   ['Normal text', 'P'],
@@ -127,7 +127,7 @@ function supportedTable(block) {
   }))
 }
 
-function comparableParagraphs(blocks) {
+export function comparableParagraphs(blocks) {
   const paragraphs = []
   for (const block of blocks) {
     if (supportedParagraph(block)) paragraphs.push(block)
@@ -164,10 +164,35 @@ function literalMatches(text, wanted) {
   return [...text.matchAll(expression)].map(match => ({ start: match.index, end: match.index + match[0].length }))
 }
 
+const DOCS_REGION_LABELS = { header: 'page header', footer: 'page footer', body: 'document body' }
+
+/** Count matches per document region (`region` of the region-tagged block, default body). */
+export function docsCountMatchRegions(matches, regionOf) {
+  const counts = {}
+  for (const match of matches) {
+    const region = regionOf(match) ?? 'body'
+    counts[region] = (counts[region] ?? 0) + 1
+  }
+  return counts
+}
+
+/** `page header ×1, document body ×2` in export order: header, body, footer. */
+export function docsDescribeRegions(counts) {
+  return ['header', 'body', 'footer']
+    .filter(region => counts[region] > 0)
+    .map(region => `${DOCS_REGION_LABELS[region]} ×${counts[region]}`)
+    .join(', ')
+}
+
 export function planDocsFormatEdits(blocks, edits, options = {}) {
   const normalizedEdits = validateDocsFormatEdits(edits, options.maxEdits ?? 50)
   validateComparableBlocks(blocks)
   const paragraphs = comparableParagraphs(blocks)
+  // Native Find walks the document body before the page header and footer,
+  // while the export (and the outline the model reads) lists the header
+  // first. An ordinal can be mapped to the right copy only when every match
+  // sits in a single region; otherwise refuse before any mutation.
+  const regionsOf = options.regionBlocks ? comparableParagraphs(options.regionBlocks) : undefined
   const plans = normalizedEdits.map((edit, index) => {
     const matches = []
     for (const [paragraphIndex, block] of paragraphs.entries()) {
@@ -187,6 +212,17 @@ export function planDocsFormatEdits(blocks, edits, options = {}) {
       }
     }
     const match = matches[occurrence - 1]
+    if (edit.occurrence !== undefined && regionsOf) {
+      const regions = docsCountMatchRegions(matches, candidate => regionsOf[candidate.paragraphIndex]?.region)
+      if (Object.keys(regions).length > 1) {
+        throw editError(
+          'DOCS_FORMAT_OCCURRENCE_REGION_AMBIGUOUS',
+          index,
+          `${JSON.stringify(edit.text)} occurs in more than one document region (${docsDescribeRegions(regions)}); native Find orders matches differently from the export, so occurrence ${occurrence} cannot be mapped to the right copy. No formatting was applied. Use text that exists in only one region, or select the copy manually before formatting.`,
+          { occurrence, matchCount, regions },
+        )
+      }
+    }
     if (paragraphs[match.paragraphIndex].style === 'LI' && edit.paragraph_style !== undefined) {
       throw editError('DOCS_FORMAT_UNSUPPORTED_STRUCTURE', index, 'paragraph_style cannot be applied to a list item target', { paragraphIndex: match.paragraphIndex, attribute: 'paragraph_style' })
     }
@@ -247,7 +283,7 @@ export function docsFormatBaselineState(blocks, plan) {
     strikethrough: summarize('strike'),
     superscript: summarize('superscript'),
     subscript: summarize('subscript'),
-    link: summarize('href', v => (v ? normalizeDocsHref(v) : null)),
+    link: summarize('href', v => (v ? canonicalDocsLink(v) : null)),
   }
 }
 
@@ -336,7 +372,7 @@ function characterMarks(block, paragraphIndex, side, inheritedMarks) {
 
 function expectedMark(edit, attribute) {
   if (attribute === 'color' || attribute === 'highlight') return normalizeDocsColor(edit[attribute])
-  if (attribute === 'link') return normalizeDocsHref(edit.link)
+  if (attribute === 'link') return canonicalDocsLink(edit.link)
   return edit[attribute]
 }
 
@@ -524,7 +560,7 @@ export function verifyDocsFormatEdits(baselineBlocks, finalBlocks, plans, edits,
       for (let offset = plan.start; offset < plan.end; offset += 1) {
         const actual = finalMarks[plan.paragraphIndex][offset][mark]
         const matches = attribute === 'link'
-          ? (typeof actual === 'string' && normalizeDocsHref(actual) === expected)
+          ? (typeof actual === 'string' && canonicalDocsLink(actual) === expected)
           : actual === expected
         if (!matches && !targetFailure) {
           targetFailure = verificationFailure(edits, attemptedCount, {

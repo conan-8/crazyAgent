@@ -139,6 +139,8 @@ async function setup(t, respond = () => undefined, options = {}) {
             error: {
               message: response.failure.message,
               ...response.failure.code === undefined ? {} : { code: response.failure.code },
+              // The real extension forwards the executor's statement the same way.
+              ...typeof response.failure.mutationPossible === 'boolean' ? { mutationPossible: response.failure.mutationPossible } : {},
             },
           }
         : { v: 1, type: 'browser.result', id: message.id, ok: true, result: response }
@@ -433,6 +435,58 @@ test('a failed final read allows stopping after the single nudge', async t => {
   const ended = await finish(fixture)
   assert.equal(ended.docsVerification, 'unverified')
   assert.equal(ended.docsVerificationReason, 'read-error')
+})
+
+// Live 2026-12-01: an ordinal that spans the page header and the body is
+// refused before anything is selected, yet the errored `format_many` still
+// made the stop hook demand another full read and a second final answer.
+test('a refused Docs mutation that the executor says could not have changed the document does not demand a read', async t => {
+  const refusal = { code: 'DOCS_PARAGRAPH_REGION_AMBIGUOUS', message: 'occurrence 2 cannot be mapped to the right copy. Nothing was selected or changed.' }
+  const clean = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'write') {
+      return { failure: { ...refusal, mutationPossible: false } }
+    }
+  })
+  await runTool(clean, { tool: 'browser_docs_read', args: { offset: 0 }, callId: 'read-full' })
+  const refused = await runTool(clean, {
+    tool: 'browser_docs_write',
+    args: { after_text: 'Title', occurrence: 2, blocks: [{ text: 'Never typed' }] },
+    callId: 'write-refused',
+  })
+  assert.match(refused.error.message, /cannot be mapped to the right copy/u)
+  await stop(clean)
+  // No mutation ever happened, so the turn is not gated at all.
+  assert.equal(clean.steered.length, 0)
+  assert.equal(finalLogs(clean).length, 0)
+
+  // Without that statement the same failure stays conservative: read again.
+  const unproven = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'write') return { failure: refusal }
+  })
+  await runTool(unproven, { tool: 'browser_docs_read', args: { offset: 0 }, callId: 'read-full' })
+  await runTool(unproven, { tool: 'browser_docs_write', args: { blocks: [{ text: 'X' }] }, callId: 'write-failed' })
+  await stop(unproven)
+  assert.equal(unproven.steered.length, 1)
+  await waitFor(() => finalLogs(unproven).length === 1)
+  assert.equal(finalLogs(unproven)[0].data.outcome, 'nudged')
+  assert.equal(finalLogs(unproven)[0].data.reason, 'mutation-error')
+
+  // A refusal never clears an earlier mutation that still needs its read.
+  const dirty = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'replace_text') {
+      return docsResult('replace_text', 'removed_text', 'find-counter')
+    }
+    if (command.op === 'docs' && command.args?.action === 'write') {
+      return { failure: { ...refusal, mutationPossible: false } }
+    }
+  })
+  await dirtyReplace(dirty)
+  await runTool(dirty, { tool: 'browser_docs_write', args: { blocks: [{ text: 'X' }] }, callId: 'write-refused-dirty' })
+  await stop(dirty)
+  assert.equal(dirty.steered.length, 1)
+  await waitFor(() => finalLogs(dirty).length === 1)
+  assert.equal(finalLogs(dirty)[0].data.outcome, 'nudged')
+  assert.equal(finalLogs(dirty)[0].data.lastMutation, 'replace_text')
 })
 
 test('non-Docs, selection, and read-only turns are not gated', async t => {

@@ -1,3 +1,57 @@
+# crazyAgent v2.7.1
+
+Changes since **v2.7.0**. This patch adds the S0–S4 speed and step-count work, richer compound Google Docs operations, opt-in Nitro routing and live composer telemetry, multi-region capture, and the latest real-sidebar Docs safeguards.
+
+The extension and companion use version `2.7.1`. Android source is unchanged and remains `0.8.0 (7)`; the release carries the same signed APK as v2.7.0, SHA-256 `3c6b02bb216328cdb65fcb8a793c13099fb1a44842d3061b3fd0f665b7998828`.
+
+## Measurement, routing, and Auto effort
+
+- Evaluation and log analyzers now separate serving-owned TTFT, decode throughput, provider identity, and generation time from agent-owned steps, output tokens, tool time, and sanitized click stages. Read-only OpenRouter generation backfill and offline-testable effort/routing probes are included.
+- `:nitro`, `:floor`, and `:online` suffixes resolve through the existing model catalog without forking DSH. Base routing remains the default; Nitro is an explicit speed-versus-cost choice.
+- Auto keeps distinct `minimal`/`low`/`medium` tiers and never silently resolves to `off`. A turn's effort is fixed when claimed; the never-used in-turn escalation path is removed. Leading halt commands, quoted document/spec text, paper-size requests, and leading "check again" prompts classify correctly.
+- The controlled `off` versus `low` evaluation rejected `off` for Auto: it produced duplicate submissions and wrong drag outcomes in the measured cases. Explicit operator-selected effort levels remain available.
+
+## Compound Docs and final evidence
+
+- `browser_docs_write` and `browser_docs_table(action:"create")` accept `after_text` or `before_text` with an optional ordinal, preserving and export-verifying both sides of the insertion. `browser_docs_write` also supports `{horizontal_line:true}` blocks.
+- `browser_docs_format` adds `strikethrough`, `link`, `superscript`, `subscript`, and paragraph `align`, using guarded native commands and export verification. Table structural operations retain count support and list available table indexes/previews on targeting errors.
+- The pre-answer guidance now distinguishes verified semantic-tool exports from generic Docs UI edits, which require one full HTML read. The fail-closed final-check backstop remains, and a failed mutation carrying `mutationPossible:false` no longer triggers a redundant read of an unchanged document.
+- Live refinements fix named-style alignment precedence, horizontal rules after lists, blank-before-page-break verification, and canonical comparison of internal `#bookmark=`/`#heading=` links with Drive's exported form.
+- **Remaining link limitation:** typed links in Docs' suggestion dropdown are not reliably applied, including external suggestions. Select the named suggestion manually when Docs presents one; typed-link application needs further live work.
+
+## Browser step reduction and capture
+
+- `browser_screenshot(regions:[...])` captures one unclipped viewport and crops 1–6 ruler loupes from the same bitmap, preserving viewport-drift refusals and clean image baselines.
+- Virtualized-feed Find recenters and re-scans live recycled nodes instead of failing reveal. Live disabled-state checks and bounded `wait_enabled_ms` apply only to controls that enable themselves; the By-URL image dialog now correctly tells the model to use Enter or `submit:true` instead of waiting in vain.
+- Role clicks support exact visual picker options within open menus and `data-tooltip` labels. Dialog batching and tool descriptions better reflect actual enabling behavior.
+
+## Composer telemetry and Nitro control
+
+- The composer shows live estimated or exact last-step tokens per second and end-to-end latency in a compact badge, including narrow layouts. The model label is shortened and a lightning-bolt control toggles the pinned model's `:nitro` suffix.
+- Nitro's interleaved A/B at fixed Medium matched base at **9/12 pass + 3 partial per arm**, cut median TTFT **46%** (1,202 → 649 ms), raised median decode **63%** (249.7 → 406.5 tok/s), and reduced failed calls **90%** (10 → 1). It cost **1.76× per step**, so it remains opt-in rather than the default.
+- The docked-panel visual verdict for the TPS badge and Nitro control was **correct** (2026-12-01).
+
+## Latest Docs safeguards and recorded acceptance
+
+- Explicit occurrence ordinals whose text repeats across page headers/footers and the body now refuse before selection or mutation instead of formatting the wrong region. The real-sidebar regression left the page header plain and export at **31/31**.
+- The automatic turn-start screenshot is explicitly labelled as an automatic capture, not an attachment to insert/upload/download. Real-sidebar runs no longer hunted for a nonexistent file.
+- An unseen compound Docs task passed **15/15 checks in 15 steps / 76.6 seconds with zero bridge errors**, using anchored writes/tables, rich formatting, horizontal rules, and comments. `docs.final.check` nudged **0/2** runs.
+- Real-sidebar Gauntlet records included Easy **95–100%**, fresh Medium **95% in 3:35** (previous 7:40), and same-seed Medium **100% in 1:03–1:18**. The later 32-item Docs runs reached **31/31** export checks, but their step/time samples do not prove a universal speedup.
+- The Enter-specific image-dialog wording reduced that flow to **3 calls** in the real sidebar, versus **8–13** before. The final-check refusal follow-up, blank-before-break sidebar path, typed-link dropdown, focus-aware canvas verdicts, and broader acceptance remain explicitly open.
+
+## Verification
+
+- Clean `npm ci` and `npm run setup` pass; **1704/1704 Node tests** and model-harness self-test **27/27 scenarios** pass at the release head.
+- Real-extension gate runner: **14/14 suites passed, 0 failed, 7 excluded**, including find **8/8**, work **31/31**, native dialogs **6/6**, files **14/14**, canvas **12/12**, background **13/13**, cursor **11/11**, and the complete drag and region fixtures.
+- Dependency updates `cross-spawn@7.1.2` and `ws@8.23.1` address the Windows batch-command-injection and automatic-pong memory-exhaustion advisories within existing ranges; fresh `npm audit` reports **0 vulnerabilities**.
+- Mock-bridge `turn`, `live`, and `empty` previews pass with inspected screenshots: live TPS/latency and the Nitro control fit narrow layouts, and the badge is hidden while idle.
+- Prompt composition is **17,048 / 17,100 guidance characters** (core **11,325** + conditional Docs **5,721**).
+- Signed-in `scripts/edge-docs-regions-e2e.mjs` scenarios 1–3 pass with disposable-document cleanup, covering region refusals, list rules, and blank-before-page-break. The recorded real-sidebar and real-model evidence above remains distinct from unit and fixture checks.
+- Android source is unchanged; the release carries the previously signature-verified APK noted above. No new live-model acceptance was run during final packaging. Typed-link dropdown behavior, the final-check refusal path in the sidebar, remaining focus/reporting issues, and on-device acceptance remain open.
+- Activation remains: reload the unpacked extension and reopen its panel, then restart the companion.
+
+---
+
 # crazyAgent v2.7.0
 
 <table>

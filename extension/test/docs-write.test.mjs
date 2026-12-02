@@ -1471,3 +1471,130 @@ test('S3c Docs write inserts and export-verifies {horizontal_line:true} via Inse
   assert.equal(liveRes.docs.status, 'completed', JSON.stringify(liveRes.docs))
   assert.equal(liveRes.docs.verifiedCount, 3)
 })
+
+test('S3a Docs anchored write refuses an anchor that repeats across the page header and the body even with an occurrence', async () => {
+  // Live shape 2026-12-01: the page header holds the document title. Native
+  // Find walks the body before the header, so an ordinal cannot name the copy.
+  const fake = fakeAnchoredWrite([para('Sentinel'), para('Feature Test Document'), para('Closing')])
+  const exportBody = fake.io.fetchExport
+  fake.io.fetchExport = async () => {
+    const result = await exportBody()
+    return { body: result.body.replace(/<body([^>]*)>/u, '<body$1><div><p><span style="color:#000000">Feature Test Document</span></p></div>') }
+  }
+  await assert.rejects(
+    () => docsWrite({}, { action: 'write', after_text: 'Feature Test Document', occurrence: 2, blocks: [{ text: 'Never typed' }] }, fake.io),
+    error => error.code === 'DOCS_PARAGRAPH_REGION_AMBIGUOUS' && error.stage === 'select-paragraph-map'
+      && JSON.stringify(error.regions) === '{"header":1,"body":1}' && error.mutationPossible === false
+      && /Nothing was selected or changed/u.test(error.message),
+  )
+  assert.equal(fake.events.some(event => event.startsWith('insert:')), false)
+  assert.equal(fake.state.findOpen, false)
+  assert.deepEqual(fake.state.blocks.map(block => block.text), ['Sentinel', 'Feature Test Document', 'Closing'])
+})
+
+// A write whose {horizontal_line:true} block follows a list block. The fake's
+// list exit lands on a new empty Normal paragraph and the rule insertion then
+// appends [<hr>, empty P] after it, which is what live Google Docs exported in
+// both 32-item runs on 2026-12-01. `extraLeading` adds a second empty
+// paragraph before the rule, which must stay a verification failure.
+async function writeRuleAfterList({ afterList = true, extraLeading = false } = {}) {
+  const fake = fakeWrite({ blocks: [para('')] })
+  let insertMenuOpen = false
+  const origRun = fake.io.runInTab
+  const origClick = fake.io.trustedClick
+  fake.io.runInTab = async (tabId, func, [command, args]) => {
+    if (command === 'insertMenu') return { ok: true, present: true, disabled: false, point: { x: 80, y: 12 } }
+    if (command === 'tableMenuItem' && args?.name === 'Horizontal line') {
+      return { ok: true, present: insertMenuOpen, disabled: false, point: insertMenuOpen ? { x: 85, y: 90 } : undefined }
+    }
+    return origRun(tabId, func, [command, args])
+  }
+  fake.io.trustedClick = async (tabId, x, y) => {
+    if (x === 80) { insertMenuOpen = true; return }
+    if (x === 85 && insertMenuOpen) {
+      insertMenuOpen = false
+      if (extraLeading) fake.state.blocks.push(para(''))
+      fake.state.blocks.push({ kind: 'hr' }, para(''))
+      return
+    }
+    return origClick(tabId, x, y)
+  }
+  const blocks = [
+    afterList
+      ? { list: 'checklist', items: [{ text: 'Draft complete', checked: true }, { text: 'Review pending' }] }
+      : { text: 'Intro paragraph' },
+    { horizontal_line: true },
+    { text: 'Section Two', paragraph_style: 'Heading 1' },
+  ]
+  return { fake, res: await runWrite(fake, blocks) }
+}
+
+test('S3c Docs write verifies a horizontal line that follows a list despite the empty paragraph Docs leaves before it', async () => {
+  const { fake, res } = await writeRuleAfterList()
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 3)
+  assert.deepEqual(fake.state.blocks.map(block => block.kind === 'para' ? `${block.style}:${block.text}` : block.kind), [
+    'LI:Draft complete', 'LI:Review pending', 'P:', 'hr', 'H1:Section Two',
+  ])
+})
+
+test('S3c Docs write still fails closed on a second empty paragraph before a rule, or one after a plain paragraph', async () => {
+  // At most one leading empty paragraph is tolerated, and only after a list.
+  const doubled = await writeRuleAfterList({ extraLeading: true })
+  assert.equal(doubled.res.docs.status, 'partial')
+  assert.equal(doubled.res.docs.failure.code, 'DOCS_WRITE_VERIFY_FAILED')
+  assert.equal(doubled.res.docs.failure.index, 1)
+  assert.match(doubled.res.docs.failure.message, /expected "hr", found "para"/u)
+
+  const afterParagraph = await writeRuleAfterList({ afterList: false, extraLeading: true })
+  assert.equal(afterParagraph.res.docs.status, 'partial')
+  assert.equal(afterParagraph.res.docs.failure.code, 'DOCS_WRITE_VERIFY_FAILED')
+  assert.equal(afterParagraph.res.docs.failure.index, 1)
+})
+
+test('Docs write verifies a blank directly before a page break in the order live Docs produces', async () => {
+  // Live shape 2026-12-01 (run 117ba2, 3/18 verified): a blank is the empty
+  // paragraph the caret sits on, Ctrl+Enter for the page break runs on it, and
+  // Docs puts the break BEFORE that paragraph while continuing in a new one.
+  // The export reads [previous, pagebreak, empty P, next], never [empty P, pagebreak].
+  const livePageBreak = fake => {
+    const origKey = fake.io.dispatchTrustedKey
+    fake.io.dispatchTrustedKey = async (tabId, spec, mask) => {
+      if (spec.key === 'Enter' && mask === 2) {
+        const last = fake.state.blocks.at(-1)
+        if (last?.style === 'P' && !last.text) {
+          fake.events.push(`key:${spec.key}:${mask}`)
+          fake.state.blocks.splice(fake.state.blocks.length - 1, 0, { kind: 'pagebreak' })
+          fake.state.blocks.push(para('', 'P'))
+          return
+        }
+      }
+      return origKey(tabId, spec, mask)
+    }
+    return fake
+  }
+  const shape = fake => fake.state.blocks.map(block => block.kind === 'para' ? `${block.style}:${block.text}` : block.kind)
+
+  const middle = livePageBreak(fakeWrite({ blocks: [para('')] }))
+  const res = await runWrite(middle, [
+    { text: 'Intro paragraph' },
+    { blank: true },
+    { page_break: true },
+    { text: 'Section One', paragraph_style: 'Heading 1' },
+  ])
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(res.docs.verifiedCount, 4)
+  assert.deepEqual(shape(middle), ['P:Intro paragraph', 'pagebreak', 'P:', 'H1:Section One'])
+
+  // As the final block the break keeps both its own trailing paragraph and the blank.
+  const last = livePageBreak(fakeWrite({ blocks: [para('')] }))
+  const lastRes = await runWrite(last, [{ text: 'Intro paragraph' }, { blank: true }, { page_break: true }])
+  assert.equal(lastRes.docs.status, 'completed', JSON.stringify(lastRes.docs))
+  assert.deepEqual(shape(last), ['P:Intro paragraph', 'pagebreak', 'P:', 'P:'])
+
+  // A blank that is not followed by a page break still demands its own paragraph.
+  const plain = fakeWrite({ blocks: [para('')] })
+  const plainRes = await runWrite(plain, [{ text: 'Alpha' }, { blank: true }, { text: 'Beta' }])
+  assert.equal(plainRes.docs.status, 'completed', JSON.stringify(plainRes.docs))
+  assert.deepEqual(shape(plain), ['P:Alpha', 'P:', 'P:Beta'])
+})
