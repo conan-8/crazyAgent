@@ -25,6 +25,7 @@ import { LifetimeUsageStore } from './lifetime-usage.mjs'
 import { SessionController, uiRejectionFrame } from './session-controller.mjs'
 import { marathonFrameBody } from './marathon.mjs'
 import { createAdaptiveWatchJudge } from './watch-judge.mjs'
+import { createConfirmGate } from './confirm-gate.mjs'
 import { DECISION_WATCH_JUDGE_LIMITS, WATCH_JUDGE_LIMITS } from './watcher.mjs'
 import { RemoteHub } from './remote-hub.mjs'
 import { DEFAULT_REMOTE_PORT, RemoteServer } from './remote-server.mjs'
@@ -1027,12 +1028,20 @@ async function handleControl(message) {
   }
 }
 
+const confirmGate = createConfirmGate({
+  getApiKey: () => apiKey,
+  getBaseUrl: () => llmConfig?.baseUrl ?? baseUrlOption,
+  getDecisionModelPolicy: decisionModelPolicy,
+  log: (type, data, severity) => logStore.record('companion', type, data, { severity: severity ?? 'info' }),
+})
+
 /** @type {Bridge} */
 const bridge = new Bridge({
   host,
   port,
   token,
   log,
+  confirmGate,
   onChat: handleChat,
   onNewChat: handleNewChat,
   onResumeChat: handleResumeChat,

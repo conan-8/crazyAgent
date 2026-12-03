@@ -85,6 +85,11 @@ export class Bridge {
     this.onActivity = options.onActivity
     /** Observer for images the side panel captured (remote hub mirror; read-only copy). */
     this.onImage = options.onImage
+    /** Optional opt-in pre-input decision gate for confirmIrreversible turns (DM2). */
+    this.confirmGate = options.confirmGate ?? null
+    /** Latest observed page URL/title from browser.result frames (diagnostic context for confirmGate). */
+    this.lastPageUrl = ''
+    this.lastPageTitle = ''
     /** Reconnect grace window before browser commands fail with SIDE_PANEL_CLOSED. */
     this.uiGraceMs = resolveUiGraceMs(options.uiGraceMs)
     /** Coalesce window for streamed reasoning/text activity deltas. */
@@ -769,6 +774,29 @@ export class Bridge {
         return
       }
     }
+    if (this.currentConfirmGuard === true && this.confirmGate !== null) {
+      const verdict = await this.confirmGate.evaluate({
+        turnId: enriched.turnId,
+        userPrompt: this.currentTurnPrompt,
+        pageUrl: this.lastPageUrl,
+        pageTitle: this.lastPageTitle,
+        command: message.command,
+      })
+      if (this.cancelledCommandIds.delete(message.id) || this.tools !== ws) return
+      if (verdict?.action === 'block') {
+        this.#send(ws, role, {
+          v: PROTOCOL_VERSION,
+          type: 'browser.result',
+          id: message.id,
+          ok: false,
+          error: {
+            code: verdict.code ?? 'CONFIRMATION_REQUIRED',
+            message: verdict.message ?? 'This action needs user confirmation before dispatching.',
+          },
+        })
+        return
+      }
+    }
     this.upstream.set(message.id, {
       ws,
       turnId: enriched.turnId,
@@ -801,6 +829,11 @@ export class Bridge {
     // People see `displayImage`, the capture without the model's numbered boxes.
     // It stops here: the model, the logs, and later clients get the normal frame.
     const { displayImage, ...message } = frame
+    const tab = message?.result?.view?.tab ?? message?.result?.tab
+    if (isRecord(tab)) {
+      if (typeof tab.url === 'string') this.lastPageUrl = tab.url
+      if (typeof tab.title === 'string') this.lastPageTitle = tab.title
+    }
     const id = typeof message.id === 'string' ? message.id : undefined
     if (id === undefined) return
     const request = this.uiRequests.get(id)
