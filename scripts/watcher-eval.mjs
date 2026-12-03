@@ -29,7 +29,8 @@ import { gunzipSync } from 'node:zlib'
 import { createHash } from 'node:crypto'
 import { WatchLedger } from '../companion/watch-ledger.mjs'
 import { Watcher, WATCH_JUDGE_LIMITS } from '../companion/watcher.mjs'
-import { createWatchJudge, JUDGE_MAX_TOKENS, JUDGE_REASONING_EFFORT } from '../companion/watch-judge.mjs'
+import { createWatchJudge, createDecisionWatchJudge, JUDGE_MAX_TOKENS, JUDGE_REASONING_EFFORT } from '../companion/watch-judge.mjs'
+import { DEFAULT_DECISION_MODEL_ID } from '../companion/decision-client.mjs'
 import { DEFAULT_BASE_URL, RECOMMENDED_MODEL_ID } from '../companion/openrouter.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -46,7 +47,7 @@ const ALERT_KINDS = new Set(['SILENT_STALL', 'TOOL_HANG', 'EXECUTOR_DOWN', 'stuc
 /* ------------------------------------------------------------------ */
 
 function parseArgs(argv) {
-  const args = { dryRun: false, only: null, out: null, split: null, manifest: null, tickMs: TICK_MS, repeat: 3 }
+  const args = { dryRun: false, only: null, out: null, split: null, manifest: null, tickMs: TICK_MS, repeat: 3, judgeBackend: 'chat', decisionModel: DEFAULT_DECISION_MODEL_ID }
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]
     if (a === '--dry-run') args.dryRun = true
@@ -56,6 +57,12 @@ function parseArgs(argv) {
     else if (a === '--manifest') args.manifest = argv[++i]
     else if (a === '--tick-ms') args.tickMs = Number(argv[++i])
     else if (a === '--repeat') args.repeat = Number(argv[++i])
+    else if (a === '--judge-backend') args.judgeBackend = argv[++i]
+    else if (a === '--decision-model') args.decisionModel = argv[++i]
+  }
+  if (args.judgeBackend !== 'chat' && args.judgeBackend !== 'decision') {
+    console.error(`--judge-backend must be chat or decision (got ${args.judgeBackend})`)
+    process.exit(1)
   }
   if (args.split !== null && args.split !== 'tune' && args.split !== 'holdout') {
     console.error(`--split must be tune or holdout (got ${args.split})`)
@@ -439,9 +446,12 @@ async function main() {
     console.error('No API key found (CRAZYAGENT_API_KEY or .dsh-home/browser-agent/api-key). Use --dry-run for a no-spend plumbing check.')
     process.exit(1)
   }
+  const activeModelId = args.judgeBackend === 'decision' ? args.decisionModel : config.model.id
   const judge = args.dryRun
     ? { check: async () => ({ status: 'ok', verdict: { state: 'progressing', confidence: 0.9, blocker: null, reason: 'dry-run', evidence: [] }, usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheReadTokens: 0, totalTokens: 0 }, durationMs: 0, httpStatus: 200, finishReason: 'stop' }), abort: () => {}, get inFlight() { return false } }
-    : createWatchJudge({ getApiKey: () => key, getBaseUrl: () => config.baseUrl, getModel: () => config.model })
+    : (args.judgeBackend === 'decision'
+      ? createDecisionWatchJudge({ getApiKey: () => key, getBaseUrl: () => config.baseUrl, getDecisionModel: () => args.decisionModel })
+      : createWatchJudge({ getApiKey: () => key, getBaseUrl: () => config.baseUrl, getModel: () => config.model }))
 
   const manifestPath = args.manifest ?? join(CORPUS, 'manifest.json')
   const corpusDir = dirname(manifestPath)
@@ -518,8 +528,9 @@ async function main() {
   const gatePass = groups.gatedAll.fineZeroAlertsWorstPass && groups.gatedAll.stuckCaughtMeanPass
   const summary = {
     dryRun: args.dryRun, split: args.split ?? 'all', repeat: args.repeat,
+    judgeBackend: args.judgeBackend,
     manifestCreatedAt: manifest.createdAt, manifestWindows: manifest.windows.length,
-    model: config.model.id, effort: JUDGE_REASONING_EFFORT, maxTokensPerCall: JUDGE_MAX_TOKENS,
+    model: activeModelId, effort: args.judgeBackend === 'decision' ? 'none' : JUDGE_REASONING_EFFORT, maxTokensPerCall: args.judgeBackend === 'decision' ? 0 : JUDGE_MAX_TOKENS,
     groups, gatePass,
     cost: { totals, perWatchedHour, watchedSeconds, note: 'judge cost only; separate from agent usage' },
     generatedAt: new Date().toISOString(),
@@ -528,7 +539,7 @@ async function main() {
 
   // Console summary.
   console.log(`\n=== V0 manifest-driven replay gate ===`)
-  console.log(`mode: ${args.dryRun ? 'DRY-RUN (fake judge)' : 'REAL judge'} · model ${config.model.id} @ low · split ${summary.split} · k=${args.repeat} · ${windows.length} windows`)
+  console.log(`mode: ${args.dryRun ? 'DRY-RUN (fake judge)' : `REAL judge (${args.judgeBackend})`} · model ${activeModelId} @ ${summary.effort} · split ${summary.split} · k=${args.repeat} · ${windows.length} windows`)
   for (const [name, g] of Object.entries(groups)) {
     console.log(`\n[${name}] windows ${g.windows} (fine ${g.fine}, stuck ${g.stuck})`)
     console.log(`  fine false-alert mean ${(g.fineFalseAlertMeanRate * 100).toFixed(0)}% / worst ${(g.fineFalseAlertWorstRate * 100).toFixed(0)}% · zero-alerts mean ${g.fineZeroAlertsMeanPass ? 'PASS' : 'FAIL'} / worst ${g.fineZeroAlertsWorstPass ? 'PASS' : 'FAIL'}`)
