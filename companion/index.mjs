@@ -1082,6 +1082,7 @@ const diarySuggester = createDiarySuggester({
   getApiKey: () => apiKey,
   getBaseUrl: () => llmConfig?.baseUrl ?? baseUrlOption,
   getModel: () => llmConfig?.model ?? null,
+  getDecisionModelPolicy: decisionModelPolicy,
   log: (type, data, severity) => logStore.record('companion', type, data, { severity: severity ?? 'info' }),
 })
 

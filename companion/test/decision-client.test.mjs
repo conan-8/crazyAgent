@@ -14,6 +14,7 @@ import {
   createDecisionWatchJudge,
   createAdaptiveWatchJudge,
 } from '../watch-judge.mjs'
+import { createDiarySuggester } from '../diary-suggester.mjs'
 
 test('resolveDecisionsEndpoint allows only openrouter.ai hosts', () => {
   assert.equal(resolveDecisionsEndpoint('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/alpha/decisions')
@@ -267,4 +268,58 @@ test('createAdaptiveWatchJudge uses decision model on OpenRouter, respects off/n
   assert.equal(r4.status, 'ok')
   assert.equal(r4.verdict.reason, 'chat ok')
   assert.ok(logs.some(entry => entry.type === 'watch.judge.fallback'))
+})
+
+test('DM3: createDiarySuggester skips generative extraction when decision gate probability is low and passes through when high or failing', async () => {
+  const seenUrls = []
+  let gateProb = 0.08
+  let gateFail = false
+  const logs = []
+  const suggester = createDiarySuggester({
+    getApiKey: () => 'sk-test',
+    getBaseUrl: () => 'https://openrouter.ai/api/v1',
+    getModel: () => ({ id: 'deepseek/deepseek-v4.1-flash-1017', reasoning: true }),
+    getDecisionModelPolicy: () => 'auto',
+    log: (type, data) => logs.push({ type, data }),
+    fetchImpl: async url => {
+      seenUrls.push(url)
+      if (url.endsWith('/api/alpha/decisions')) {
+        if (gateFail) return new Response('err', { status: 500 })
+        return new Response(JSON.stringify({
+          model: 'liquid/d1.3-ultra-20261130',
+          provider: 'Liquid',
+          answers: { has_durable_preference: { type: 'noul', noul: gateProb } },
+          usage: { input_tokens: 150, output_tokens: 0, cost: 0.0000063 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({
+        choices: [{
+          finish_reason: 'stop',
+          message: { content: JSON.stringify({ suggestions: [] }) },
+        }],
+        usage: { prompt_tokens: 200, completion_tokens: 10, total_tokens: 210 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+
+  // 1. Low probability → skips chat completions entirely
+  const rSkip = await suggester.suggest({ turnDigest: { turnId: 'd1', prompt: 'scroll down' } })
+  assert.equal(rSkip.status, 'ok')
+  assert.equal(rSkip.finishReason, 'decision-gate-skip')
+  assert.deepEqual(rSkip.suggestions, [])
+  assert.equal(seenUrls.length, 1)
+  assert.equal(seenUrls[0], 'https://openrouter.ai/api/alpha/decisions')
+  assert.ok(logs.some(l => l.type === 'diary.suggest.skipped_by_gate'))
+
+  // 2. High probability → runs generative extractor
+  gateProb = 0.82
+  const rPass = await suggester.suggest({ turnDigest: { turnId: 'd2', prompt: 'Always use my work email on kimi.ai' } })
+  assert.equal(rPass.status, 'ok')
+  assert.equal(seenUrls.at(-1), 'https://openrouter.ai/api/v1/chat/completions')
+
+  // 3. Gate error → fail-safe pass-through to generative extractor
+  gateFail = true
+  const rErr = await suggester.suggest({ turnDigest: { turnId: 'd3', prompt: 'Always use dark mode' } })
+  assert.equal(rErr.status, 'ok')
+  assert.equal(seenUrls.at(-1), 'https://openrouter.ai/api/v1/chat/completions')
 })
