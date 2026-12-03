@@ -30,6 +30,7 @@
 import {
   DEFAULT_DECISION_MODEL_ID,
   DECISION_TIMEOUT_MS,
+  resolveDecisionsEndpoint,
   requestDecisions,
 } from './decision-client.mjs'
 
@@ -675,5 +676,77 @@ export function createDecisionWatchJudge(options) {
     abort,
     get inFlight() { return inFlight !== null },
     get inFlightTurnId() { return inFlight?.turnId ?? null },
+  }
+}
+
+/**
+ * Adaptive watcher judge (DM1): prefers OpenRouter's Decisions API
+ * (`liquid/d1.3-ultra` by default) when `decisionModelPolicy !== 'off'` and
+ * `baseUrl` targets `openrouter.ai`, and automatically falls back to the
+ * Chat Completions judge (`createWatchJudge`) when disabled, non-OpenRouter,
+ * or if the Decisions endpoint returns `unsupported` (e.g. 404/501).
+ *
+ * @param {Parameters<typeof createWatchJudge>[0] & {
+ *   getDecisionModelPolicy?: () => string | undefined | null,
+ *   decisionTimeoutMs?: number,
+ * }} options
+ */
+export function createAdaptiveWatchJudge(options) {
+  const getDecisionModelPolicy = options.getDecisionModelPolicy ?? (() => 'auto')
+  const log = options.log ?? (() => {})
+  const resolveModel = () => {
+    const raw = getDecisionModelPolicy()
+    if (typeof raw !== 'string') return DEFAULT_DECISION_MODEL_ID
+    const trimmed = raw.trim()
+    if (trimmed.length === 0 || trimmed.toLowerCase() === 'auto') return DEFAULT_DECISION_MODEL_ID
+    return trimmed
+  }
+  const decisionJudge = createDecisionWatchJudge({
+    getApiKey: options.getApiKey,
+    getBaseUrl: options.getBaseUrl,
+    getDecisionModel: resolveModel,
+    fetchImpl: options.fetchImpl,
+    log,
+    now: options.now,
+    timeoutMs: options.decisionTimeoutMs ?? DECISION_TIMEOUT_MS,
+    setTimer: options.setTimer,
+    clearTimer: options.clearTimer,
+  })
+  const chatJudge = createWatchJudge(options)
+
+  function shouldUseDecision() {
+    const raw = getDecisionModelPolicy()
+    if (typeof raw === 'string' && raw.trim().toLowerCase() === 'off') return false
+    return resolveDecisionsEndpoint(options.getBaseUrl()) !== null
+  }
+
+  async function check(input) {
+    if (!shouldUseDecision()) {
+      return chatJudge.check(input)
+    }
+    const res = await decisionJudge.check(input)
+    if (res.status === 'unsupported') {
+      log('watch.judge.fallback', {
+        turnId: input.turnId ?? null,
+        from: 'decision',
+        to: 'chat',
+        reason: 'unsupported',
+        httpStatus: res.httpStatus,
+      }, 'warn')
+      return chatJudge.check(input)
+    }
+    return res
+  }
+
+  function abort(turnId) {
+    decisionJudge.abort(turnId)
+    chatJudge.abort(turnId)
+  }
+
+  return {
+    check,
+    abort,
+    get inFlight() { return decisionJudge.inFlight || chatJudge.inFlight },
+    get inFlightTurnId() { return decisionJudge.inFlightTurnId ?? chatJudge.inFlightTurnId },
   }
 }

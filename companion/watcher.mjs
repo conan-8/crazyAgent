@@ -63,6 +63,13 @@ export const WATCH_JUDGE_LIMITS = Object.freeze({
   previousVerdictsKept: 6,
 })
 
+/** Higher per-turn call/input ceilings when backed by zero-output decision models (DM1). */
+export const DECISION_WATCH_JUDGE_LIMITS = Object.freeze({
+  ...WATCH_JUDGE_LIMITS,
+  maxCallsPerTurn: 120,
+  maxInputTokensPerTurn: 600_000,
+})
+
 /** Bounded advisory in-turn steering limits (W3). Injected/overridable for tests. */
 export const WATCH_STEER_LIMITS = Object.freeze({
   maxSteersPerTurn: 2,

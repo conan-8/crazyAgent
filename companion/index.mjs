@@ -24,14 +24,15 @@ import { LogStore } from './log-store.mjs'
 import { LifetimeUsageStore } from './lifetime-usage.mjs'
 import { SessionController, uiRejectionFrame } from './session-controller.mjs'
 import { marathonFrameBody } from './marathon.mjs'
-import { createWatchJudge } from './watch-judge.mjs'
+import { createAdaptiveWatchJudge } from './watch-judge.mjs'
+import { DECISION_WATCH_JUDGE_LIMITS, WATCH_JUDGE_LIMITS } from './watcher.mjs'
 import { RemoteHub } from './remote-hub.mjs'
 import { DEFAULT_REMOTE_PORT, RemoteServer } from './remote-server.mjs'
 import { createRemoteTokenSource, resolveRemoteToken } from './remote-token.mjs'
 import { PushRegistry, PushService, createFcmProvider, pushTypeForTurn } from './remote-push.mjs'
 import { PROTOCOL_VERSION, errorMessage } from './protocol.mjs'
 import { clearKeyFile, resolveApiKey, writeKeyFile } from './credentials.mjs'
-import { readSettings, writeSettings } from './settings.mjs'
+import { normalizeDecisionModelPolicy, readSettings, writeSettings } from './settings.mjs'
 import { DiaryStore } from './diary.mjs'
 import { createDiarySuggester } from './diary-suggester.mjs'
 import { Updater } from './updater.mjs'
@@ -290,6 +291,12 @@ const diaryAutoSuggestDisableOverride = process.env.CRAZYAGENT_DIARY_AUTO_SUGGES
 function diaryAutoSuggestPolicy() {
   return !diaryAutoSuggestDisableOverride && settings.diaryAutoSuggest !== false
 }
+const decisionModelEnvOverride = typeof process.env.CRAZYAGENT_DECISION_MODEL === 'string' && process.env.CRAZYAGENT_DECISION_MODEL.trim().length > 0
+  ? normalizeDecisionModelPolicy(process.env.CRAZYAGENT_DECISION_MODEL)
+  : null
+function decisionModelPolicy() {
+  return decisionModelEnvOverride ?? normalizeDecisionModelPolicy(settings.decisionModel)
+}
 
 const runId = `run-${new Date().toISOString().replace(/[:.]/gu, '-')}-${randomBytes(3).toString('hex')}`
 logStore = new LogStore({
@@ -397,6 +404,7 @@ function sendCompanionHello(_ui) {
       confirmIrreversible: confirmIrreversiblePolicy(),
       watchAutoSteer: watchAutoSteerPolicy(),
       diaryAutoSuggest: diaryAutoSuggestPolicy(),
+      decisionModel: decisionModelPolicy(),
     },
     marathon: { ...marathonFrameBody(controller.marathonState()), watcher: controller.watcherPanelState() },
     watch: controller.watchState(),
@@ -730,15 +738,21 @@ async function handleControl(message) {
         bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'settings.updated', ok: false, error: 'diaryAutoSuggest must be a boolean.' })
         return
       }
+      if (message.decisionModel !== undefined && typeof message.decisionModel !== 'string') {
+        bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'settings.updated', ok: false, error: 'decisionModel must be a string.' })
+        return
+      }
       settings = writeSettings(settingsPath, {
         confirmIrreversible: message.confirmIrreversible === undefined ? settings.confirmIrreversible : message.confirmIrreversible,
         watchAutoSteer: message.watchAutoSteer === undefined ? settings.watchAutoSteer : message.watchAutoSteer,
         diaryAutoSuggest: message.diaryAutoSuggest === undefined ? settings.diaryAutoSuggest : message.diaryAutoSuggest,
+        decisionModel: message.decisionModel === undefined ? settings.decisionModel : message.decisionModel,
       })
       logStore.record('extension', 'settings.updated', {
         confirmIrreversible: settings.confirmIrreversible,
         watchAutoSteer: settings.watchAutoSteer,
         diaryAutoSuggest: settings.diaryAutoSuggest,
+        decisionModel: settings.decisionModel,
       }, { severity: 'info' })
       remoteHub?.updateHealth()
       bridge.sendToUi({
@@ -749,6 +763,7 @@ async function handleControl(message) {
           confirmIrreversible: confirmIrreversiblePolicy(),
           watchAutoSteer: watchAutoSteerPolicy(),
           diaryAutoSuggest: diaryAutoSuggestPolicy(),
+          decisionModel: decisionModelPolicy(),
         },
       })
       return
@@ -1044,13 +1059,13 @@ const bridge = new Bridge({
   },
 })
 
-// M4: the model watcher judge reuses the companion's existing key/baseUrl/model
-// through injected getters (never duplicated, never logged). Plain HTTP only —
-// not a second DSH runner. Absent config -> checks skip (deterministic-only).
-const watchJudge = createWatchJudge({
+// M4 + DM1: adaptive watcher judge prefers OpenRouter Decisions (`liquid/d1.3-ultra`)
+// with automatic fallback to Chat Completions when disabled or on non-OpenRouter hosts.
+const watchJudge = createAdaptiveWatchJudge({
   getApiKey: () => apiKey,
   getBaseUrl: () => llmConfig?.baseUrl ?? baseUrlOption,
   getModel: () => llmConfig?.model ?? null,
+  getDecisionModelPolicy: decisionModelPolicy,
   log: (type, data, severity) => logStore.record('companion', type, data, { severity: severity ?? 'info' }),
 })
 
@@ -1076,7 +1091,10 @@ const controller = new SessionController({
   diaryStore,
   diarySuggester,
   publish,
-  watch: { judge: watchJudge },
+  watch: {
+    judge: watchJudge,
+    judgeLimits: decisionModelPolicy() === 'off' ? WATCH_JUDGE_LIMITS : DECISION_WATCH_JUDGE_LIMITS,
+  },
 })
 controller.syncDiaryToTools()
 

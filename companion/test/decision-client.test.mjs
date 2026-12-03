@@ -12,6 +12,7 @@ import {
   WALL_STEER_FALLBACK,
   decisionAnswersToVerdict,
   createDecisionWatchJudge,
+  createAdaptiveWatchJudge,
 } from '../watch-judge.mjs'
 
 test('resolveDecisionsEndpoint allows only openrouter.ai hosts', () => {
@@ -198,4 +199,72 @@ test('createDecisionWatchJudge sends Authorization header, uses liquid/d1.3-ultr
   assert.equal(res.usage.inputTokens, 450)
   assert.equal(res.usage.outputTokens, 0)
   assert.equal(JSON.stringify(logs).includes(secretKey), false)
+})
+
+test('createAdaptiveWatchJudge uses decision model on OpenRouter, respects off/non-OpenRouter, and falls back on 404', async () => {
+  const seenUrls = []
+  const chatResponse = () => new Response(JSON.stringify({
+    choices: [{
+      finish_reason: 'stop',
+      message: { content: JSON.stringify({ state: 'progressing', confidence: 0.9, blocker: null, reason: 'chat ok', evidence: [], steer: null }) },
+    }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } })
+
+  const decisionResponse = () => new Response(JSON.stringify({
+    model: 'liquid/d1.3-ultra-20261130',
+    provider: 'Liquid',
+    answers: {
+      state: { type: 'choice', choice: 'progressing', confidence: 0.96, probabilities: { progressing: 0.96, slow: 0.02, stuck: 0.01, blocked: 0.0, unknown: 0.01 } },
+      blocker: { type: 'choice', choice: 'none', confidence: 0.98 },
+    },
+    usage: { input_tokens: 200, output_tokens: 0, cost: 0.0000084 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } })
+
+  let policy = 'auto'
+  let baseUrl = 'https://openrouter.ai/api/v1'
+  let return404ForDecisions = false
+  const logs = []
+  const judge = createAdaptiveWatchJudge({
+    getApiKey: () => 'sk-test',
+    getBaseUrl: () => baseUrl,
+    getModel: () => ({ id: 'deepseek/deepseek-v4.1-flash-1017', reasoning: true }),
+    getDecisionModelPolicy: () => policy,
+    log: (type, data) => logs.push({ type, data }),
+    fetchImpl: async url => {
+      seenUrls.push(url)
+      if (url.endsWith('/api/alpha/decisions')) {
+        return return404ForDecisions ? new Response('not found', { status: 404 }) : decisionResponse()
+      }
+      return chatResponse()
+    },
+  })
+
+  // 1. Default auto on OpenRouter → Decisions API
+  const r1 = await judge.check({ turnId: 't1', digest: { task: 'x' } })
+  assert.equal(r1.status, 'ok')
+  assert.equal(r1.finishReason, 'decisions')
+  assert.equal(seenUrls.at(-1), 'https://openrouter.ai/api/alpha/decisions')
+
+  // 2. Policy off → Chat Completions directly
+  policy = 'off'
+  const r2 = await judge.check({ turnId: 't2', digest: { task: 'x' } })
+  assert.equal(r2.status, 'ok')
+  assert.equal(r2.verdict.reason, 'chat ok')
+  assert.equal(seenUrls.at(-1), 'https://openrouter.ai/api/v1/chat/completions')
+
+  // 3. Non-OpenRouter baseUrl → Chat Completions directly
+  policy = 'auto'
+  baseUrl = 'https://api.openai.com/v1'
+  const r3 = await judge.check({ turnId: 't3', digest: { task: 'x' } })
+  assert.equal(r3.status, 'ok')
+  assert.equal(seenUrls.at(-1), 'https://api.openai.com/v1/chat/completions')
+
+  // 4. OpenRouter Decisions returns 404 → automatic fallback to Chat Completions
+  baseUrl = 'https://openrouter.ai/api/v1'
+  return404ForDecisions = true
+  const r4 = await judge.check({ turnId: 't4', digest: { task: 'x' } })
+  assert.equal(r4.status, 'ok')
+  assert.equal(r4.verdict.reason, 'chat ok')
+  assert.ok(logs.some(entry => entry.type === 'watch.judge.fallback'))
 })
