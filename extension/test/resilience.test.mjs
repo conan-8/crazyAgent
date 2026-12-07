@@ -2,7 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   captureVisibleTab,
+  classifyNavigateSnapshotError,
   clickLabelled,
+  execute,
   formatLabelsHint,
   formatTabCandidates,
   isAmbiguousTabMatch,
@@ -14,6 +16,7 @@ import {
   parsePressKeyArgs,
   parseWaitForArgs,
   resolveLabelSignature,
+  runInAllFrames,
   sameLabelRegistryUrl,
   scrollPage,
   staleScrollInfo,
@@ -208,6 +211,21 @@ test('parsePressKeyArgs maps all ten US-layout shifted digits accurately', () =>
     assert.equal(plainDigit.spec.keyCode, keyCode, `${digit} keyCode`)
     assert.equal(plainDigit.mask, 0, `${digit} mask`)
   }
+})
+
+test('parsePressKeyArgs resolves F1-F12 with their key codes and no text', () => {
+  for (let index = 1; index <= 12; index += 1) {
+    const parsed = parsePressKeyArgs({ key: `F${index}` })
+    assert.equal(parsed.spec.key, `F${index}`)
+    assert.equal(parsed.spec.code, `F${index}`)
+    assert.equal(parsed.spec.keyCode, 111 + index)
+    assert.equal(parsed.spec.text, undefined, `F${index} must not type text`)
+    assert.equal(parsed.mask, 0, `F${index} implies no modifier`)
+  }
+  // Function-key names are matched case-insensitively, like every other named key.
+  const lower = parsePressKeyArgs({ key: 'f2' })
+  assert.equal(lower.spec.key, 'F2')
+  assert.equal(lower.spec.keyCode, 113)
 })
 
 test('parsePressKeyArgs rejects malformed composite strings with BAD_KEY', () => {
@@ -546,6 +564,10 @@ test('parseWaitForArgs validates URL, idle, and exact safe-integer delays', () =
   })
   assert.throws(() => parseWaitForArgs({ idle: false }), error => error.code === 'BAD_WAIT')
   assert.throws(() => parseWaitForArgs({ url: '' }), error => error.code === 'BAD_WAIT')
+  assert.throws(() => parseWaitForArgs({ text: '' }), error => error.code === 'BAD_WAIT')
+  assert.deepEqual(parseWaitForArgs({ text: '', url: '/ready' }).conditions, { url: '/ready' })
+  assert.deepEqual(parseWaitForArgs({ text: '', ms: 0 }).conditions, { ms: 0 })
+  assert.deepEqual(parseWaitForArgs({ text: '', idle: true }).conditions, { idle: true })
   assert.throws(() => parseWaitForArgs({ idle: 'false' }), error => error.code === 'BAD_WAIT')
   for (const ms of [1.2, '100', Number.NaN, Number.MAX_SAFE_INTEGER + 1, -1, 30_001]) {
     assert.throws(() => parseWaitForArgs({ ms }), error => error.code === 'BAD_WAIT', `ms=${String(ms)}`)
@@ -683,6 +705,138 @@ test('waitForConditionsPage matches bare domains on origin+pathname while query/
   assert.equal((await waitForConditionsPage({ text: null, url: '#section', idle: false }, 0)).found, true)
 })
 
+/**
+ * Minimal page globals for idle waits: a MutationObserver whose callbacks the
+ * test drives, a document that reports a loaded state, and an XMLHttpRequest
+ * whose instances stay "in flight" until the test finishes them.
+ */
+function setupIdleDom(t, { readyState = 'complete' } = {}) {
+  const prev = {
+    MutationObserver: globalThis.MutationObserver,
+    XMLHttpRequest: globalThis.XMLHttpRequest,
+    document: globalThis.document,
+    location: globalThis.location,
+    window: globalThis.window,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete globalThis[k]
+      else globalThis[k] = v
+    }
+  })
+  const observers = []
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.observing = false
+      observers.push(this)
+    }
+    observe() { this.observing = true }
+    disconnect() { this.observing = false }
+  }
+  class FakeXhr {
+    constructor() {
+      this.readyState = 1
+      this.listeners = new Map()
+    }
+    addEventListener(type, listener) {
+      const list = this.listeners.get(type) ?? []
+      list.push(listener)
+      this.listeners.set(type, list)
+    }
+    send() { this.sent = true }
+    finish() {
+      this.readyState = 4
+      for (const listener of this.listeners.get('loadend') ?? []) listener()
+    }
+  }
+  globalThis.MutationObserver = FakeMutationObserver
+  globalThis.XMLHttpRequest = FakeXhr
+  globalThis.window = undefined
+  globalThis.location = { href: 'https://example.test/stream' }
+  globalThis.document = { readyState, body: { innerText: 'partial answer' }, documentElement: {} }
+  return {
+    mutate: () => { for (const observer of observers) if (observer.observing) observer.callback() },
+    newXhr: () => new FakeXhr(),
+  }
+}
+
+test('waitForConditionsPage idle holds for the whole quiet window and never settles a mutating page', async t => {
+  const dom = setupIdleDom(t)
+
+  // The default quiet window is no longer 300ms: a still DOM only counts after ~1s.
+  const settled = await waitForConditionsPage({ text: null, url: null, idle: true }, 1_500)
+  assert.equal(settled.found, true)
+  assert.ok(settled.elapsedMs >= 1_000, `idle resolved after ${settled.elapsedMs}ms, inside the quiet window`)
+
+  // A budget too short for the default window is capped instead of never resolving.
+  const capped = await waitForConditionsPage({ text: null, url: null, idle: true }, 700)
+  assert.equal(capped.found, true)
+  assert.ok(capped.elapsedMs >= 500 && capped.elapsedMs < 700, `capped idle resolved after ${capped.elapsedMs}ms`)
+
+  // A page that keeps mutating is never idle, whatever the window.
+  const timer = setInterval(() => dom.mutate(), 100)
+  const busy = await waitForConditionsPage({ text: null, url: null, idle: true, idleMs: 300 }, 600)
+  clearInterval(timer)
+  assert.equal(busy.found, false, 'a page that keeps mutating must not be reported idle')
+})
+
+test('waitForConditionsPage idle stays false while a request started during the wait is in flight', async t => {
+  const dom = setupIdleDom(t)
+
+  // The wrappers are installed synchronously, so a request opened right after
+  // the call is tracked for the whole wait.
+  const open = waitForConditionsPage({ text: null, url: null, idle: true, idleMs: 300 }, 600)
+  dom.newXhr().send()
+  const busy = await open
+  assert.equal(busy.found, false, 'an in-flight XHR keeps a quiet DOM non-idle')
+
+  const closing = waitForConditionsPage({ text: null, url: null, idle: true, idleMs: 300 }, 900)
+  const xhr = dom.newXhr()
+  xhr.send()
+  setTimeout(() => xhr.finish(), 120)
+  const settled = await closing
+  assert.equal(settled.found, true, 'idle resolves once the request ends and the window elapses')
+  assert.ok(settled.elapsedMs >= 400, `idle resolved after ${settled.elapsedMs}ms, before the window restarted`)
+
+  // A document that has not finished loading is not idle either.
+  setupIdleDom(t, { readyState: 'interactive' })
+  const loading = await waitForConditionsPage({ text: null, url: null, idle: true, idleMs: 300 }, 600)
+  assert.equal(loading.found, false, 'a document still loading is not idle')
+})
+
+test('waitForTabConditions sizes one slice for the whole idle quiet window and keeps text polls at 500ms', async t => {
+  const prev = globalThis.chrome
+  t.after(() => { globalThis.chrome = prev })
+  const calls = []
+  const evt = () => ({ addListener() {}, removeListener() {} })
+  globalThis.chrome = {
+    windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: {
+      onUpdated: evt(),
+      onRemoved: evt(),
+      get: async id => ({ id, windowId: 1, url: 'https://example.test/ready', status: 'complete' }),
+    },
+    scripting: {
+      executeScript: async request => {
+        calls.push(request.args)
+        return [{ result: { found: true, elapsedMs: 5 } }]
+      },
+    },
+  }
+  const tab = { id: 7, windowId: 1, url: 'https://example.test/ready', status: 'complete' }
+
+  const idle = await waitForTabConditions(tab, { conditions: { idle: true, ms: 0 }, timeoutMs: 10_000 })
+  assert.equal(idle.found, true)
+  assert.deepEqual(calls.at(-1)[0], { text: null, url: null, idle: true, idleMs: 1_000 })
+  assert.equal(calls.at(-1)[1], 1_250, 'one observation must cover the whole quiet window')
+
+  const text = await waitForTabConditions(tab, { conditions: { text: 'Ready', ms: 0 }, timeoutMs: 10_000 })
+  assert.equal(text.found, true)
+  assert.deepEqual(calls.at(-1)[0], { text: 'Ready', url: null, idle: false })
+  assert.equal(calls.at(-1)[1], 500)
+})
+
 test('waitForTabConditions recovers across multiple redirect hops within timeout', async t => {
   const prev = globalThis.chrome
   t.after(() => { globalThis.chrome = prev })
@@ -715,6 +869,85 @@ test('waitForTabConditions recovers across multiple redirect hops within timeout
   assert.equal(res.found, true)
   assert.equal(res.timedOut, false)
   assert.deepEqual(res.navigatedDuringWait, { from: 'https://start.test/', to: 'https://final.test/done' })
+})
+
+test('a pure ms wait succeeds on a non-capturable tab, while page conditions still fail closed', async t => {
+  const prev = globalThis.chrome
+  t.after(() => { globalThis.chrome = prev })
+  const evt = () => ({ addListener() {}, removeListener() {} })
+  globalThis.chrome = {
+    windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: {
+      onUpdated: evt(),
+      onRemoved: evt(),
+      get: async id => ({ id, windowId: 1, url: 'https://after.test/landing', status: 'complete' }),
+    },
+    scripting: {
+      executeScript: async () => { throw new Error('no page script on about:blank') },
+    },
+  }
+  const blank = { id: 4, windowId: 1, url: 'about:blank', status: 'complete' }
+
+  // A fixed sleep needs no capture and no page script (2026-12-02: a pure
+  // ms wait on a transient download tab failed with PROTECTED_PAGE).
+  const slept = await waitForTabConditions(blank, { conditions: { ms: 5 }, timeoutMs: 1_000 })
+  assert.equal(slept.found, true)
+  assert.equal(slept.timedOut, false)
+  assert.deepEqual(slept.navigatedDuringWait, { from: 'about:blank', to: 'https://after.test/landing' })
+
+  // A page condition still requires a capturable tab, and a missing tab still fails.
+  await assert.rejects(
+    () => waitForTabConditions(blank, { conditions: { text: 'Ready', ms: 0 }, timeoutMs: 200 }),
+    error => error.code === 'PROTECTED_PAGE',
+  )
+  await assert.rejects(
+    () => waitForTabConditions({ url: 'about:blank' }, { conditions: { ms: 5 }, timeoutMs: 200 }),
+    error => error.code === 'NO_TAB',
+  )
+})
+
+test('tabs.activate returns tab facts for a non-capturable tab and settles a stolen activation', async t => {
+  const prev = globalThis.chrome
+  t.after(() => { globalThis.chrome = prev })
+  const evt = () => ({ addListener() {}, removeListener() {} })
+  const updates = []
+  let activeId = 9
+  globalThis.chrome = {
+    windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: {
+      onActivated: evt(),
+      onRemoved: evt(),
+      onUpdated: evt(),
+      get: async id => ({ id, windowId: 1, title: 'Download', url: 'about:blank', status: 'complete' }),
+      update: async (id, props) => { updates.push([id, props]); activeId = id },
+      query: async () => [{ id: activeId, windowId: 1, active: true, title: 'Download', url: 'about:blank', status: 'complete' }],
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async () => ({}),
+      onDetach: evt(),
+      onEvent: evt(),
+    },
+  }
+
+  // A transient download tab steals the activation for the first reads.
+  const originalQuery = globalThis.chrome.tabs.query
+  let reads = 0
+  globalThis.chrome.tabs.query = async (...args) => {
+    reads += 1
+    if (reads <= 2) return [{ id: 9, windowId: 1, active: true, title: 'Other download', url: 'about:blank', status: 'complete' }]
+    return originalQuery(...args)
+  }
+
+  const result = await execute('tabs.activate', { tab_id: 5 }, {})
+  assert.equal(result.op, 'tabs.activate')
+  assert.equal(result.requestedTabId, 5)
+  assert.equal(result.protectedPage, true, 'about:blank cannot be captured but must not fail the switch')
+  assert.equal(result.view, 'none')
+  assert.match(result.note, /blocks screenshots and scripts/)
+  assert.equal(result.tab.url, 'about:blank')
+  assert.ok(updates.length >= 2, 'the activation is retried instead of failing with ACTIVATE_FAILED')
 })
 
 test('waitForPaint popup branch and scrollPage resolve promptly when requestAnimationFrame stalls on an unfocused/occluded window', async t => {
@@ -979,4 +1212,52 @@ test('clickLabelled OBSCURED gives a loading-iframe hint instead of advising Esc
   assert.equal(divRes.ok, false)
   assert.equal(divRes.code, 'OBSCURED')
   assert.match(divRes.message, /Dismiss the overlay \(Escape or its close control\)/iu)
+})
+
+test('runInAllFrames falls back to frame 0 when allFrames times out on a hung subframe, and still throws if frame 0 hangs', async t => {
+  const prev = globalThis.chrome
+  t.after(() => { globalThis.chrome = prev })
+  const calls = []
+  globalThis.chrome = {
+    scripting: {
+      executeScript: async req => {
+        calls.push(req.target)
+        if (req.target.allFrames) {
+          // Simulate a hung third-party iframe that never resolves within timeoutMs.
+          return new Promise(() => {})
+        }
+        return [{ result: { found: true, matches: 1 } }]
+      },
+    },
+  }
+  const res = await runInAllFrames(42, () => {}, [], 40)
+  assert.deepEqual(res, [{ frameId: 0, result: { found: true, matches: 1 } }])
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].allFrames, true)
+  assert.equal(calls[1].allFrames, undefined)
+
+  // If frame 0 also hangs, SCRIPT_TIMEOUT is still raised cleanly.
+  globalThis.chrome.scripting.executeScript = async () => new Promise(() => {})
+  await assert.rejects(() => runInAllFrames(42, () => {}, [], 30), error => error.code === 'SCRIPT_TIMEOUT')
+})
+
+test('classifyNavigateSnapshotError reports NAVIGATION_FAILED for Chrome error pages instead of LABEL_FAILED', () => {
+  const labelErr = Object.assign(
+    new Error('Could not label the page: Chrome could not run in this frame: Frame with ID 0 is showing error page'),
+    { code: 'LABEL_FAILED' },
+  )
+  const navErr = classifyNavigateSnapshotError(labelErr, { requestedUrl: 'https://theperceptile.com', toUrl: 'https://theperceptile.com/' })
+  assert.equal(navErr.code, 'NAVIGATION_FAILED')
+  assert.match(navErr.message, /failed to load/iu)
+  assert.match(navErr.message, /theperceptile\.com/u)
+
+  const chromeErrUrl = classifyNavigateSnapshotError(
+    Object.assign(new Error('Could not label the page: refused'), { code: 'LABEL_FAILED' }),
+    { requestedUrl: 'https://bad.invalid', toUrl: 'chrome-error://chromewebdata/' },
+  )
+  assert.equal(chromeErrUrl.code, 'NAVIGATION_FAILED')
+
+  // Unrelated label failures stay untouched.
+  const ordinary = Object.assign(new Error('Could not label the page: transient script error'), { code: 'LABEL_FAILED' })
+  assert.equal(classifyNavigateSnapshotError(ordinary, { requestedUrl: 'https://example.com', toUrl: 'https://example.com' }), ordinary)
 })

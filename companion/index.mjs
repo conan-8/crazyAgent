@@ -20,7 +20,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Bridge } from './bridge.mjs'
 import { DshRunner } from './dsh.mjs'
-import { LogStore } from './log-store.mjs'
+import { LogStore, formatTerminalMessage } from './log-store.mjs'
+import { captureSourceIdentity } from './source-identity.mjs'
 import { LifetimeUsageStore } from './lifetime-usage.mjs'
 import { SessionController, uiRejectionFrame } from './session-controller.mjs'
 import { marathonFrameBody } from './marathon.mjs'
@@ -135,7 +136,7 @@ let logStore = null
 
 /** @param {string} message */
 function log(message) {
-  process.stderr.write(`[crazyagent] ${message}\n`)
+  process.stderr.write(formatTerminalMessage(message))
   try {
     logStore?.record('companion', 'terminal', { message }, { severity: 'info', noSignal: true })
   } catch {
@@ -219,8 +220,8 @@ if (!Number.isInteger(remotePort) || remotePort < 0 || remotePort > 65535 || (re
 if (cli['pair-remote'] === true || cli['new-remote-token'] === true) {
   const rotate = cli['new-remote-token'] === true
   const { token: remoteToken, created, rotated } = resolveRemoteToken(remoteTokenFile, { rotate })
-  if (rotated) process.stderr.write('[crazyagent] remote token rotated; previously paired phones are revoked (a running companion picks this up within a few seconds)\n')
-  else if (created) process.stderr.write('[crazyagent] remote token created\n')
+  if (rotated) process.stderr.write(formatTerminalMessage('remote token rotated; previously paired phones are revoked (a running companion picks this up within a few seconds)'))
+  else if (created) process.stderr.write(formatTerminalMessage('remote token created'))
   if (cli['pair-remote'] === true) {
     const base = remotePublicHost ? `https://${remotePublicHost}/remote/v1` : `https://<your-host>.<tailnet>.ts.net/remote/v1`
     process.stdout.write(`crazyAgent remote pairing
@@ -234,7 +235,7 @@ browser agent: do not share, screenshot, or commit it. Rotate it with
 127.0.0.1:${remotePort} through tailnet-only Tailscale Serve (never Funnel).
 `)
   } else {
-    process.stderr.write('[crazyagent] run --pair-remote to show the new token\n')
+    process.stderr.write(formatTerminalMessage('run --pair-remote to show the new token'))
   }
   process.exit(0)
 }
@@ -306,6 +307,7 @@ logStore = new LogStore({
   secret: token,
   meta: {
     companionVersion: VERSION,
+    sourceIdentity: captureSourceIdentity(ROOT),
     dshVersion,
     provider: PROVIDER,
     model: llmConfig?.model.id ?? 'unconfigured',
@@ -482,8 +484,8 @@ function makeRunner() {
   })
 }
 
-/** @param {string | undefined} resumeSessionId */
-async function warmRunner(resumeSessionId) {
+/** @param {string | undefined} resumeSessionId @param {boolean} [resumable] */
+async function warmRunner(resumeSessionId, resumable = true) {
   if (!llmConfig) throw new Error('No OpenRouter model is configured')
   if (!apiKey) throw new Error('No OpenRouter API key is configured')
   setDshStatus({ state: 'starting' })
@@ -497,7 +499,9 @@ async function warmRunner(resumeSessionId) {
   try {
     await next.ensureStarted()
     let resumed = false
-    if (resumeSessionId) {
+    if (resumeSessionId && !resumable) {
+      logStore.record('dsh', 'session.resume.skipped', { sessionId: resumeSessionId, reason: 'no-turns-in-session' }, { severity: 'info' })
+    } else if (resumeSessionId) {
       try {
         await next.resume(resumeSessionId)
         resumed = true
@@ -520,7 +524,6 @@ async function warmRunner(resumeSessionId) {
       sessionId: runner.sessionId,
       resumed,
     }, { severity: 'info' })
-    log(`dsh: ready (provider ${PROVIDER}, model ${llmConfig.model.id}, session ${runner.sessionId})`)
     return { resumed }
   } catch (error) {
     await next.close().catch(() => {})
@@ -548,6 +551,10 @@ async function configureLlm(input) {
   }
 
   const previousSessionId = runner?.sessionId ?? logStore.sessionId
+  // A chat with no turns was never persisted, so resuming it only logs
+  // `dsh.session.resume.error` (2026-12-02: two warnings from one Nitro toggle
+  // in a fresh chat). A resumed chat keeps its history and still resumes.
+  const resumable = runner === undefined || controller.sessionHasTurns()
   if (runner) {
     await runner.close().catch(() => {})
     runner = undefined
@@ -582,7 +589,7 @@ async function configureLlm(input) {
   }, { severity: 'info' })
 
   try {
-    const { resumed } = await warmRunner(previousSessionId)
+    const { resumed } = await warmRunner(previousSessionId, resumable)
     sendCompanionHello(bridge.ui)
     sendStatus('ready')
     bridge.sendToUi({

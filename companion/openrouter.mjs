@@ -203,12 +203,18 @@ export function buildLlmConfig(baseUrl, model, reasoningEffort = 'auto') {
   }
 }
 
+const MODEL_MAX_TOKENS_CAP = new Map([
+  ['minimax/minimax-m4', 262_144],
+])
+
 /**
  * @param {Record<string, any>} model
  * @param {number | undefined} [requested]
  */
 export function resolveRequestMaxTokens(model, requested) {
-  const modelMaximum = Number(model.maxTokens) > 0 ? Math.round(Number(model.maxTokens)) : 8_192
+  const rawMaximum = Number(model.maxTokens) > 0 ? Math.round(Number(model.maxTokens)) : 8_192
+  const cap = typeof model.id === 'string' ? MODEL_MAX_TOKENS_CAP.get(model.id) : undefined
+  const modelMaximum = cap === undefined ? rawMaximum : Math.min(rawMaximum, cap)
   return requested === undefined ? modelMaximum : Math.min(requested, modelMaximum)
 }
 

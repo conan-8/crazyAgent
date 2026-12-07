@@ -63,18 +63,19 @@ import {
   normalizeWaitConditions,
   rejectUnknownArguments,
   selectPoint,
+  unknownArgumentMessage,
   validateDocsWriteBlocks,
 } from './validate.js'
 export { unknownArgumentMessage } from './validate.js'
-import { NAVIGATION_KEYS, createCallGuard } from './repeat-guards.js'
-// V2 (§3.3): re-export the shared no-progress predicate; the watch ledger imports
-// the same function from repeat-guards so both agree by construction.
+import { NAVIGATION_KEYS, browserResultEvidence, createCallGuard, normalizeBrowserEvidence } from './repeat-guards.js'
+// The ledger still consumes legacy prose until DSH durably exposes the canonical
+// MCP value; do not signal evidence through model-visible bridge activities.
 export { noProgressResultText } from './repeat-guards.js'
 import { formatViewLabels } from './view-labels.js'
 export { formatViewLabels, selectListedLabels } from './view-labels.js'
 export { ViewDeltaTracker, expandIdRanges, formatIdRanges, parsePromptCurrentView } from './view-delta.js'
 
-/** @type {AsyncLocalStorage<{sessionId: unknown, viewDelta: ViewDeltaTracker}>} */
+/** @type {AsyncLocalStorage<{sessionId: unknown, viewDelta: ViewDeltaTracker, browserEvidence?: Record<string, any>}>} */
 const viewFormatContext = new AsyncLocalStorage()
 
 export const name = 'browser-use-extension'
@@ -174,9 +175,9 @@ function docsTableSchema() {
   }
 }
 const WAIT_CONDITION_PROPERTIES = {
-  text: { type: 'string', minLength: 1, description: 'Wait until this text appears in the rendered page.' },
+  text: { type: 'string', description: 'Wait until this text appears in the rendered page. An empty string is ignored, so supply another condition.' },
   url: { type: 'string', minLength: 1, description: 'Wait until the tab URL contains this string.' },
-  idle: { type: 'boolean', description: 'Wait until the page is quiet (no recent DOM mutations or network activity).' },
+  idle: { type: 'boolean', description: 'Wait until the page has been quiet for about 1s: no DOM mutations, no fetch/XHR started during the wait still in flight, and the document loaded. It is a settle check, not proof that a streamed answer finished — for that, wait for its text with text:.' },
   ms: { type: 'integer', minimum: 0, maximum: 30000, description: 'Wait a fixed number of milliseconds. Values above 5000 require reason.' },
   reason: { type: 'string', minLength: 1, maxLength: 200, description: 'Required when ms exceeds 5000: why a fixed delay is genuinely needed (e.g. countdown timer, animation, rate-limit).' },
   timeout_ms: { type: 'integer', minimum: 1000, maximum: 30000, description: 'Overall timeout for the wait. Default 10000; an explicit value must be at least ms.' },
@@ -334,6 +335,8 @@ class BridgeClient {
    */
   request(command, callId, signal, timeoutMs, sessionId) {
     const waitMs = Number.isFinite(timeoutMs) && Number(timeoutMs) > 0 ? Number(timeoutMs) : this.timeoutFor(command)
+    // Capture the invocation here, not in the shared WebSocket callback's context.
+    const resultContext = viewFormatContext.getStore()
     return new Promise((resolve, reject) => {
       if (this.#closed) {
         reject(new Error('browser bridge is closed'))
@@ -405,6 +408,7 @@ class BridgeClient {
             durationMs: Math.round(performance.now() - started),
             result: summarizeResult(value),
           }, 'info', { callId })
+          if (resultContext) resultContext.browserEvidence = browserResultEvidence(value)
           resolve(value)
         }
       }
@@ -456,6 +460,12 @@ class BridgeClient {
       case 'snapshot': {
         const delay = number(args.delay_ms) ?? 0
         return Math.max(base, Math.min(30_000, delay + 20_000))
+      }
+      case 'press_key': {
+        // A hold occupies the executor for its whole window before the view.
+        const hold = number(args.hold_ms) ?? 0
+        const repeats = number(args.repeat) ?? 0
+        return Math.max(base, hold + repeats * KEY_REPEAT_INTERVAL_MS + 20_000)
       }
       default:
         return base
@@ -527,8 +537,13 @@ class BridgeClient {
       return
     }
     if (message.type === 'turn.context' && ws === this.#ws) {
+      const carry = isRecord(message.effortCarry)
+        && typeof message.effortCarry.effort === 'string'
+        && typeof message.effortCarry.reason === 'string'
+        ? { effort: message.effortCarry.effort, reason: message.effortCarry.reason }
+        : undefined
       this.turnContext = typeof message.turnId === 'string' && typeof message.prompt === 'string'
-        ? { turnId: message.turnId, prompt: message.prompt }
+        ? { turnId: message.turnId, prompt: message.prompt, ...(carry ? { effortCarry: carry } : {}) }
         : undefined
       try {
         this.onTurnContext?.(message)
@@ -807,7 +822,13 @@ function hasGenericOperationMutation(op, args, result) {
   if (!isRecord(result) || result.ok === false) return false
   if (op === 'type') return result.changed !== false && typeof args.text === 'string'
   if (op === 'press_key') return hasGenericEditingKey(args, result)
-  if (op === 'click' || op === 'click_at' || op === 'click_role' || op === 'drag') return hasGenericChange(result)
+  if (op === 'click') {
+    // Clicking a Docs left-sidebar document tab (`role="treeitem"`) only switches
+    // document tabs and does not edit document contents.
+    if (isGoogleDocsDocumentUrl(result.tab?.url ?? result.url) && result.clicked?.role === 'treeitem') return false
+    return hasGenericChange(result)
+  }
+  if (op === 'click_at' || op === 'click_role' || op === 'drag') return hasGenericChange(result)
   if (op === 'clipboard') {
     return args.action === 'paste' && (hasGenericChange(result) || (result.changed !== false
       && (isRecord(result.pasted) || isRecord(result.pressed) || isRecord(result.typed))))
@@ -854,8 +875,17 @@ function createDocsFinalCheck() {
     if (oldest !== undefined) map.delete(oldest)
   }
 
+  /**
+   * Whether the most recent `tabs.list` still showed a Google Docs document
+   * tab. `null` means no tab list was observed, which keeps the nudge.
+   */
+  let lastTabListHasDocsDocument = null
+
   const observeBridge = (command, callId, error, result, sessionId) => {
     if (typeof callId !== 'string' || callId.length === 0) return
+    if (command?.op === 'tabs.list' && !error && isRecord(result) && Array.isArray(result.tabs)) {
+      lastTabListHasDocsDocument = result.tabs.some(tab => isRecord(tab) && isGoogleDocsDocumentUrl(tab.url))
+    }
     if (command?.op !== 'docs') {
       if (error) return
       const generic = genericDocsMutation(command, result)
@@ -887,12 +917,17 @@ function createDocsFinalCheck() {
         // it. Any error without that statement still demands the final read.
         return
       }
-      const fresh = !error && docs.status === 'completed' && docs.verifiedBy === 'export'
+      const exportVerified = !error && docs.status === 'completed' && docs.verifiedBy === 'export'
+      const titleVerified = !error && action === 'rename' && docs.status === 'renamed' && docs.verifiedBy === 'document-title'
+      const setupVerified = !error && action === 'page_setup' && docs.status === 'completed' && docs.verifiedBy === 'page-setup-dialog'
+      const fresh = exportVerified || titleVerified || setupVerified
       const reason = error ? 'mutation-error'
-        : fresh ? 'export-verified'
-          : docs.status === 'partial' ? 'mutation-partial'
-            : docs.status === 'failed' ? 'mutation-failed'
-              : docs.status === 'completed' ? 'mutation-unverified' : 'mutation-not-completed'
+        : exportVerified ? 'export-verified'
+          : titleVerified ? 'document-title'
+            : setupVerified ? 'page-setup-dialog'
+              : docs.status === 'partial' ? 'mutation-partial'
+                : docs.status === 'failed' ? 'mutation-failed'
+                  : docs.status === 'completed' ? 'mutation-unverified' : 'mutation-not-completed'
       pendingByCall.set(callKey(sessionId, callId), { kind: 'mutation', action, fresh, reason })
     } else {
       return
@@ -920,7 +955,9 @@ function createDocsFinalCheck() {
     }
     if (outcome.kind === 'mutation') {
       state.needsRead = !outcome.fresh
-      state.evidence = outcome.fresh ? 'mutation-export' : 'none'
+      state.evidence = outcome.fresh
+        ? (outcome.reason === 'document-title' || outcome.reason === 'page-setup-dialog' ? outcome.reason : 'mutation-export')
+        : 'none'
       state.lastMutation = outcome.action
       state.lastReason = outcome.reason
       state.lastRead = undefined
@@ -937,12 +974,17 @@ function createDocsFinalCheck() {
     observeBridge,
     observeToolResult,
     forTurn: (sessionId, turn) => stateByTurn.get(turnKey(sessionId, turn)),
+    docsDocumentTabOpen: () => lastTabListHasDocsDocument,
     endTurn: (sessionId, turn, data) => {
       const key = turnKey(sessionId, turn)
       const state = stateByTurn.get(key)
       if (state !== undefined && isRecord(data)) {
         data.docsVerification = state.needsRead ? 'unverified' : 'verified'
-        data.docsVerificationReason = state.needsRead ? state.lastRead ?? state.lastReason ?? 'one-nudge-only' : state.evidence
+        data.docsVerificationReason = state.needsRead
+          ? (state.lastReason === 'no-docs-tab' || state.lastReason === 'awaiting-user'
+            ? state.lastReason
+            : state.lastRead ?? state.lastReason ?? 'one-nudge-only')
+          : state.evidence
       }
       return stateByTurn.delete(key)
     },
@@ -982,6 +1024,13 @@ function collectImageEntries(session) {
   return entries
 }
 
+/** Describe the executor's coordGrid.zoom, not gutter-inclusive image dimensions. */
+function formatRegionLoupe(zoom) {
+  if (!Number.isFinite(zoom) || zoom <= 0) return 'region loupe (scale unavailable)'
+  if (zoom > 1) return `zoomed region loupe (${zoom}x)`
+  return `${zoom < 1 ? 'downscaled ' : ''}region loupe (${zoom}x; not magnified); request a tighter region for magnification`
+}
+
 /**
  * Compact model-facing envelope for a snapshot/scroll/switch result.
  * @param {Record<string, any>} result
@@ -1003,10 +1052,20 @@ function formatView(result, options = {}) {
       labelLines: labels.length > 0 ? formatViewLabels(labels) : [],
     }
   const lines = [...headerLines]
+  if (regionGrid) {
+    // Region captures always have a full header; leave the shared delta state and
+    // coordinate metadata untouched, but do not call a downscaled crop zoomed.
+    const regions = Array.isArray(result?.regions) ? result.regions : []
+    const count = regions.length || result?.capture?.regionCount || 1
+    const allMagnified = regions.length === count && regions.every(entry => Number.isFinite(entry?.coordGrid?.zoom) && entry.coordGrid.zoom > 1)
+    const loupe = count > 1 ? `${count} ${allMagnified ? 'zoomed ' : ''}region loupes` : formatRegionLoupe(regionGrid.zoom)
+    const viewport = result?.viewport ?? {}
+    lines[1] = `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; ${loupe}${viewId === undefined ? '' : `; view #${viewId}`}`
+  }
   if (result?.moved !== undefined) {
     lines.push(`moved dx=${Math.round(Number(result.moved.dx) || 0)} dy=${Math.round(Number(result.moved.dy) || 0)}`)
   }
-  if (result?.wheel === true) lines.push('scroll handled by a trusted wheel event (canvas app)')
+  if (result?.wheel === true) lines.push('scroll handled by a trusted wheel fallback event')
   if (typeof result?.capture?.scope === 'string') {
     const capture = result.capture
     const multiCount = Array.isArray(result?.regions) && result.regions.length > 0 ? result.regions.length : undefined
@@ -1088,7 +1147,7 @@ function viewContent(result, prefix, options = {}) {
       const meta = [
         `region ${entry.index ?? idx + 1}/${total}`,
         entry.region ? JSON.stringify(entry.region) : undefined,
-        grid?.zoom ? `${grid.zoom}x` : undefined,
+        grid ? formatRegionLoupe(grid.zoom) : undefined,
         step || undefined,
       ].filter(Boolean).join(' · ')
       content.push({ type: 'text', text: meta })
@@ -1152,8 +1211,8 @@ function labelsDeltaLines(result) {
   const summary = [`labels +${addedCount}/-${removedCount}`]
   if (unchanged !== undefined) summary.push(`${unchanged} unchanged`)
   const lines = [summary.join(', ')]
-  for (const label of added.slice(0, 10)) lines.push(addedLabelLine(label))
-  if (added.length > 10) lines.push(`... ${added.length - 10} more added labels`)
+  for (const label of added.slice(0, 20)) lines.push(addedLabelLine(label))
+  if (added.length > 20) lines.push(`... ${added.length - 20} more added labels`)
   return lines
 }
 
@@ -1301,6 +1360,9 @@ function dragHitDiagnosticLine(drag) {
   return `hit: source ${describeDragHit(drag.source)} → destination ${describeDragHit(drag.destination)} (diagnostic only; check if you grabbed a container gap instead of the draggable item)`
 }
 
+/** Canonical browser_drag argument keys, shared by the standalone and batch paths. */
+const DRAG_TOOL_ARGS = ['label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy', 'to_position', 'space', 'view_id', 'hold_ms', 'settle_ms', 'view']
+
 /**
  * Validate and normalize standalone or batched drag arguments (`from`/`to` point
  * aliases, `ref`/`to_ref` -> `label`/`to_label`, range checks).
@@ -1309,7 +1371,7 @@ function dragHitDiagnosticLine(drag) {
  * @returns {{forward: Record<string, any>, aliasNote?: string}}
  */
 function normalizeDragToolArgs(rawArgs, prefix = 'browser_drag') {
-  const allowed = ['label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy', 'to_position', 'space', 'view_id', 'hold_ms', 'settle_ms', 'view']
+  const allowed = DRAG_TOOL_ARGS
   if (!isRecord(rawArgs)) throw new Error(`${prefix} arguments must be an object. Example: {"x":120,"y":300,"to_x":420,"to_y":300}`)
   let args = rawArgs
   let aliasNote
@@ -1622,8 +1684,13 @@ function clickContent(result) {
   if (result?.changed === true) {
     const signals = Array.isArray(result?.signals) && result.signals.length > 0 ? result.signals.join(', ') : 'page changed'
     lines.push(`result: changed (${signals})${result?.navigated ? ' · navigated' : ''}`)
+  } else if (result?.navigationPending === true) {
+    const pendingTarget = typeof result?.pendingUrl === 'string' && result.pendingUrl.length > 0 ? ` to ${result.pendingUrl}` : ''
+    lines.push(`result: NAVIGATION IN PROGRESS — the tab is still loading${pendingTarget}. Wait for navigation to finish (browser_wait_for) instead of repeating the click or guessing a URL.`)
+  } else if (result?.changed === null) {
+    lines.push('result: UNVERIFIED — input was dispatched, but canvas changes were not measured. Inspect the resulting view; do not infer failure or repeat blindly.')
   } else {
-    lines.push('result: NO VISIBLE CHANGE — the click was dispatched but the page did not change. Do not repeat the same click; try another label or read the page.')
+    lines.push('result: NO VISIBLE CHANGE — no change was observed during the click observation window. Input was dispatched; asynchronous effects may still be pending. Check the expected state before retrying; do not repeat blindly.')
   }
   // A click that had to scroll the page moved every screenshot coordinate; the
   // model needs a fresh view before aiming a coordinate burst.
@@ -1759,7 +1826,17 @@ function pressKeyContent(result) {
   const modifiers = Array.isArray(pressed.modifiers) ? pressed.modifiers.map(String) : []
   const keys = [...modifiers, pressed.key ?? '?'].join('+')
   const method = pressed.trusted === true ? 'trusted' : 'synthetic'
-  return actionContent(result, [`pressed ${keys} · ${method}`])
+  const lines = [`pressed ${keys} · ${method}`]
+  if (pressed.action === 'down') {
+    lines.push(`holding ${keys} on this tab for this turn: release it with browser_press_key {"key":"${pressed.key}","action":"up"}. Turn end or interruption triggers automatic release; do not assume it stays held in a new turn.`)
+  } else if (pressed.action === 'up') {
+    lines.push(`released ${keys}`)
+  } else if (Number.isFinite(pressed.heldMs) && (Number(pressed.holdMs) > 0 || Number(pressed.repeat) > 0)) {
+    lines.push(`held ${Math.round(pressed.heldMs)}ms · ${Number(pressed.repeats) || 0} auto-repeat keydown(s) · released`)
+  }
+  const held = Array.isArray(pressed.heldKeys) ? pressed.heldKeys.map(String) : []
+  if (held.length > 0) lines.push(`still held on this tab: ${held.join(', ')}`)
+  return actionContent(result, lines)
 }
 
 /**
@@ -1835,13 +1912,13 @@ function declaredWaitBudget(args) {
  * @param {unknown} conditions
  * @returns {string}
  */
-function waitConditionsText(conditions) {
+function waitConditionsText(conditions, { excludeMs = false } = {}) {
   if (isRecord(conditions)) {
     const listed = []
     if (typeof conditions.text === 'string' && conditions.text.length > 0) listed.push(`text ${JSON.stringify(conditions.text)}`)
     if (typeof conditions.url === 'string' && conditions.url.length > 0) listed.push(`url ${JSON.stringify(conditions.url)}`)
     if (conditions.idle === true) listed.push('idle')
-    if (Number.isFinite(Number(conditions.ms))) listed.push(`ms ${Number(conditions.ms)}`)
+    if (!excludeMs && Number.isFinite(Number(conditions.ms))) listed.push(`ms ${Number(conditions.ms)}`)
     if (listed.length > 0) return listed.join(' and ')
   }
   if (Array.isArray(conditions)) {
@@ -1860,10 +1937,13 @@ function waitConditionsText(conditions) {
 function waitForContent(result) {
   const waited = result?.waited ?? {}
   const description = waitConditionsText(waited.conditions)
+  // An elapsed fixed sleep cannot be "not found": listing it among the pending
+  // conditions made a timeout read as if ms 1500 had failed.
+  const pending = waitConditionsText(waited.conditions, { excludeMs: true })
   const elapsedMs = Number(waited.elapsedMs)
   const elapsed = Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : undefined
   const header = waited.timedOut === true
-    ? `timed out after ${elapsed ?? '?'}ms (${description} not found)`
+    ? `timed out after ${elapsed ?? '?'}ms (${pending} not found)`
     : `waited for ${description} · found after ${elapsed ?? '?'}ms`
   const lines = [header]
   if (isRecord(waited.navigatedDuringWait)) {
@@ -2054,6 +2134,85 @@ function docsReadContent(result) {
 
 const BATCH_OPS = ['click', 'click_at', 'drag', 'hover', 'select', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate']
 const BATCH_FORBIDDEN_OPS = ['batch', 'tabs', 'screenshot', 'snapshot']
+/** Keys that may stay held across calls (browser_press_key action:"down"/"up"). */
+const HELD_MODIFIER_KEYS = new Set(['shift', 'ctrl', 'control', 'alt', 'meta', 'cmd', 'command'])
+const PRESS_KEY_TOOL_ARGS = ['key', 'modifiers', 'action', 'hold_ms', 'repeat', 'view', 'expect']
+const PRESS_KEY_BATCH_ARGS = [...PRESS_KEY_TOOL_ARGS, 'before', 'after']
+/** Guard phases and the expectation are accepted on every batch action. */
+const BATCH_GUARD_TOOL_ARGS = ['before', 'after', 'expect']
+/**
+ * Per-op keys browser_batch forwards, so an unlisted key is refused before the
+ * bridge request instead of being dropped on the way to the executor.
+ * press_key, drag, and wait_for reuse the lists their own normalizers enforce,
+ * and `expect` stays listed everywhere because `checkedActionExpect` already
+ * refuses it pre-dispatch for the ops that cannot measure it.
+ */
+const BATCH_OP_TOOL_ARGS = Object.freeze({
+  click: ['label', 'wait_enabled_ms', 'view'],
+  click_at: ['x', 'y', 'points', 'space', 'view_id', 'settle_ms', 'view'],
+  drag: [...DRAG_TOOL_ARGS, 'from', 'to'],
+  hover: ['label', 'view'],
+  select: ['from', 'to', 'space', 'view_id', 'view'],
+  select_option: ['label', 'option', 'view'],
+  type: ['text', 'label', 'mode', 'submit', 'view'],
+  press_key: PRESS_KEY_BATCH_ARGS,
+  scroll: ['direction', 'pages', 'amount_px', 'at_x', 'at_y', 'view'],
+  wait_for: Object.keys(WAIT_CONDITION_PROPERTIES),
+  navigate: ['url', 'history', 'new_tab'],
+})
+
+/**
+ * Allowed argument keys for one batch op, guards included.
+ * @param {string} op
+ * @returns {string[]}
+ */
+function batchOpToolArgs(op) {
+  return [...new Set([...(BATCH_OP_TOOL_ARGS[op] ?? []), ...BATCH_GUARD_TOOL_ARGS])]
+}
+const KEY_HOLD_MAX_MS = 3_000
+const KEY_REPEAT_MAX = 50
+const KEY_REPEAT_INTERVAL_MS = 50
+
+/**
+ * Validate one press_key request (standalone or a batch step) into the args
+ * the executor receives. Chord normalization and the tab/window-closer
+ * refusals stay in normalizeKeyChord, so a held key never bypasses them.
+ * @param {Record<string, any>} args
+ * @param {string} [context] error prefix
+ * @returns {Record<string, unknown>}
+ */
+function normalizePressKeyToolArgs(args, context = 'browser_press_key ') {
+  const normalized = normalizeKeyChord(args.key, args.modifiers, context)
+  /** @type {Record<string, unknown>} */
+  const forward = { key: normalized.key }
+  if (normalized.modifiers !== undefined) forward.modifiers = normalized.modifiers
+  if (args.action !== undefined) {
+    if (args.action !== 'press' && args.action !== 'down' && args.action !== 'up') {
+      throw new Error(`${context}action must be "press", "down", or "up"`)
+    }
+    if (args.action === 'down') {
+      if (!HELD_MODIFIER_KEYS.has(normalized.key.toLowerCase())) {
+        throw new Error(`${context}action "down" holds one modifier key: use key "shift", "ctrl", "alt", or "meta". To hold any other key, use hold_ms inside a single call.`)
+      }
+      if (normalized.modifiers !== undefined && normalized.modifiers.length > 0) {
+        throw new Error(`${context}action "down" takes one bare modifier key without extra modifiers`)
+      }
+    }
+    if (args.action !== 'press' && (args.hold_ms !== undefined || args.repeat !== undefined)) {
+      throw new Error(`${context}hold_ms and repeat are not valid with action "${args.action}"; a held key stays down until you release it with action:"up"`)
+    }
+    forward.action = args.action
+  }
+  for (const [name, maximum] of [['hold_ms', KEY_HOLD_MAX_MS], ['repeat', KEY_REPEAT_MAX]]) {
+    const value = args[name]
+    if (value === undefined) continue
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+      throw new Error(`${context}${name} must be an integer from 0 to ${maximum}`)
+    }
+    forward[name] = value
+  }
+  return forward
+}
 
 /**
  * Change fragment shared by batch action lines.
@@ -2063,6 +2222,7 @@ const BATCH_FORBIDDEN_OPS = ['batch', 'tabs', 'screenshot', 'snapshot']
 function batchChangeWord(entry) {
   if (entry?.changed === true) return 'changed'
   if (entry?.changed === false) return 'no visible change'
+  if (entry?.changed === null) return 'unverified'
   return 'ok'
 }
 
@@ -2168,6 +2328,20 @@ function batchActionLine(entry, args, position) {
 }
 
 /**
+ * Whether the batch-level semantic delta reports any change at all. Only the
+ * executor's own counts are read: the delta stays diagnostic, so this decides
+ * whether a contradiction is worth naming and never what an action did.
+ * @param {unknown} delta
+ * @returns {boolean}
+ */
+function semanticDeltaReportsChange(delta) {
+  if (!isRecord(delta)) return false
+  const counts = isRecord(delta.counts) ? delta.counts : {}
+  const positive = value => Number.isFinite(Number(value)) && Number(value) > 0
+  return positive(counts.newOnScreen) || positive(counts.changed) || positive(delta.removedCount)
+}
+
+/**
  * Model-facing batch result: one header, one line per executed action, and
  * exactly one final view. Compact and none batches stay text only.
  * @param {Record<string, any>} result
@@ -2191,13 +2365,32 @@ function batchContent(result, requestedActions) {
     ? Number(batch.failedIndex)
     : Number.isFinite(Number(failedEntry?.index)) ? Number(failedEntry.index) : executed
   const stoppedEarly = batch.stoppedEarly === true && failedEntry !== undefined
-  const unverified = entries.filter(entry => entry?.changed === null
+  const failed = batch.ok === false || failedEntry !== undefined
+  // Each action measures `changed` inside its own short settle window, while the
+  // batch semantic delta compares the pre-batch baseline with the final view, so
+  // the two can disagree (2026-12-07: a click reported "no visible change" in the
+  // same response whose delta reported a changed control). Name the disagreement
+  // instead of letting the per-action label read as proof that nothing happened.
+  const contradicted = []
+  if (semanticDeltaReportsChange(result?.semanticDelta)) {
+    for (const [position, entry] of entries.entries()) {
+      if (entry?.changed !== false) continue
+      contradicted.push({ position, index: Number.isFinite(Number(entry?.index)) ? Number(entry.index) : position + 1 })
+    }
+  }
+  const unverified = entries.filter((entry, position) => entry?.changed === null
     || entry?.typed?.verified === false
     || entry?.selected?.verified === false
-    || (entry?.ok === false && entry?.mutationPossible === true)).length
-  const header = stoppedEarly
-    ? `batch: ${executed}/${total} executed · FAILED at [${failedIndex}] · ${elapsed}`
-    : `batch: ${total} actions · ${succeeded} executed without tool errors · ${elapsed}`
+    || (entry?.ok === false && entry?.mutationPossible === true)
+    || contradicted.some(item => item.position === position)).length
+  // A batch that did not fully succeed leads with a code in the `CODE: …` shape
+  // watch-ledger's resultCode already parses, so metrics and the watcher count
+  // it as a failed call. `succeeded` is named explicitly because `executed`
+  // counts attempted entries — including ones refused before any input — which
+  // read as progress when nothing had run (2026-12-04: 430+ such headers).
+  const header = failed
+    ? `BATCH_FAILED: ${succeeded}/${total} succeeded · ${executed} attempted · FAILED at [${failedIndex}] · ${elapsed}`
+    : `batch: ${total} actions · ${succeeded} succeeded · ${elapsed}`
   const lines = [header]
   const guardCode = failedEntry?.error?.code
   if (guardCode === 'BATCH_PRECONDITION_FAILED') {
@@ -2207,6 +2400,14 @@ function batchContent(result, requestedActions) {
   }
   if (unverified > 0) {
     lines.push(`verification: ${unverified} action(s) are UNVERIFIED — inspect the returned view before depending on their effects.`)
+  }
+  if (contradicted.length > 0) {
+    const named = contradicted.map(item => `[${item.index}]`).join(', ')
+    // Wording is shared by every op that can report `changed:false` (a drag
+    // renders "unchanged", wait_for/navigate print no change word at all) and
+    // avoids the literal phrase repeat-guards' legacy no-progress predicate
+    // matches, so this note can never turn a changed batch into a no-progress one.
+    lines.push(`note: the final post-batch view differs from the pre-batch baseline, yet action(s) ${named} reported no change in their own observation window — that is NOT evidence that nothing happened; the change may belong to that action or a later one. Treat ${named} as UNVERIFIED and inspect the returned view.`)
   }
   // A batch is not transactional: the actions before the failure already ran.
   // Saying so explicitly stops the model from re-running the whole sequence (it
@@ -2312,7 +2513,9 @@ function findContent(result) {
   const countText = summary.countExact === false ? `at least ${count}` : String(count)
   const lines = [`find ${JSON.stringify(summary.query ?? '')}: ${countText} rendered match(es)`]
   if (summary.scrolled === true) {
-    lines.push(`scrolled ${summary.scrollContainer ?? 'container'} (${Number(summary.scrollSteps) || 0} steps)`)
+    // A scroll scan only walks one container, so a count from it is not a
+    // document-wide count; say so instead of letting the model assume otherwise.
+    lines.push(`scrolled ${summary.scrollContainer ?? 'container'} (${Number(summary.scrollSteps) || 0} steps); results are scoped to that container only, not the whole document or other frames`)
   }
   if (summary.occurrence !== undefined) lines.push(`showing occurrence ${summary.occurrence}`)
   for (const match of matches) {
@@ -2424,13 +2627,18 @@ function clipboardPasteContent(result) {
   }
   const chars = Number.isFinite(Number(pasted.chars)) ? Math.max(0, Math.floor(Number(pasted.chars))) : 0
   const mode = pasted.mode === 'append' ? 'append' : 'replace'
-  const lines = [`pasted ${chars} chars from the ${target} into ${targetLabel} · ${mode}${pasted.submitted === true ? ' · submitted' : ''}`]
+  const typed = isRecord(result?.typed) ? result.typed : {}
+  const unverified = pasted.unverified === true || result?.unverified === true || typed.verified === false
+  // Never headline an unverified or no-change dispatch as a completed paste.
+  const verb = unverified ? 'dispatched' : result?.changed === false ? 'attempted to paste' : 'pasted'
+  const lines = [`${verb} ${chars} chars from the ${target} into ${targetLabel} · ${mode}${pasted.submitted === true ? ' · submitted' : ''}`]
   if (pasted.truncated === true) {
     lines.push(`note: pasted the first ${chars} of ${pasted.totalChars ?? 'more'} chars (one typed paste is limited to 20000)`)
   }
-  const typed = isRecord(result?.typed) ? result.typed : {}
-  if (result?.changed === false) {
-    lines.push('result: NO VISIBLE CHANGE — the field value did not change. Check that the label is an editable field, or click the field first and paste into the focused element.')
+  if (unverified) {
+    lines.push('warning: UNVERIFIED — the text was dispatched into a canvas editor and no readback proves it landed. Inspect the page before reporting the paste as done; a canvas editor such as Google Sheets needs a real clipboard paste (trusted Ctrl+V), so do not repeat this blindly.')
+  } else if (result?.changed === false) {
+    lines.push('result: NO VISIBLE CHANGE — the field value did not change, so the paste did not land. Check that the label is an editable field, or click the field first and paste into the focused element.')
   } else if (typeof typed.valuePreview === 'string') {
     lines.push(`value now ${JSON.stringify(typed.valuePreview)}`)
   }
@@ -2524,7 +2732,7 @@ function placesContent(result) {
   const places = Array.isArray(result?.places) ? result.places : []
   const query = typeof result?.query === 'string' ? result.query : ''
   const lines = [`${places.length} personal place(s)${query ? ` matching ${JSON.stringify(query)}` : ''}:`]
-  if (places.length === 0) lines.push('No matching destination was found. Refine query/sources or ask the user; do not guess a URL.')
+  if (places.length === 0) lines.push('No matching destination was found. For a public destination, you may use web search to find its exact URL. Private/personal destinations still require an exact match: refine query/sources or ask the user; do not guess a URL or a private destination.')
   for (const place of places) {
     const details = []
     if (Number.isFinite(place.visitCount)) details.push(`${place.visitCount} visits`)
@@ -2556,7 +2764,7 @@ const NO_OP_VIEW_TOOLS = new Set(['browser_switch_tab', 'browser_screenshot', 'b
  * @param {ImageDedupe} [imageDedupe]
  * @param {ReturnType<typeof createDownloadsFolder>} downloadsFolder
  */
-function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker()) {
+function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker(), confirmRuntime = undefined) {
   const names = []
   let virtualClipboardIsImage = false
   /**
@@ -2590,6 +2798,23 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     const tool = createMcpToolDefinition(ctx, {
       ...definition,
       async call(toolArgs, exec) {
+        const sessionId = exec?.agent?.session?.id
+        if (definition.name !== AGENT_HELP_TOOL.name && sessionId !== undefined && sessionId !== null) {
+          const pendingHelp = helpRuntime?.requestedForSession?.(sessionId)
+          if (pendingHelp !== undefined) {
+            const error = new Error('HELP_ALREADY_REQUESTED: agent_request_help was already recorded in this turn; no browser action was sent. End your turn now with a short final message asking the user for what you need.')
+            error.code = 'HELP_ALREADY_REQUESTED'
+            error.mutationPossible = false
+            throw error
+          }
+          const pendingConfirm = confirmRuntime?.requestedForSession?.(sessionId)
+          if (pendingConfirm !== undefined) {
+            const error = new Error('CONFIRMATION_PENDING: agent_request_confirmation was already recorded in this turn; no browser action was sent. End your turn now and wait for the user to approve or deny.')
+            error.code = 'CONFIRMATION_PENDING'
+            error.mutationPossible = false
+            throw error
+          }
+        }
         guard.beginCall(definition.name, toolArgs)
         const sentBefore = bridge.commandsSent
         try {
@@ -2599,8 +2824,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             delete toolArgs.view
           }
           if (topLevelKeys !== undefined && isRecord(toolArgs)) rejectUnknownArguments(definition.name, toolArgs, topLevelKeys)
-          const sessionId = exec?.agent?.session?.id
-          const result = await viewFormatContext.run({ sessionId, viewDelta }, () => call(toolArgs, exec))
+          const resultContext = { sessionId, viewDelta, browserEvidence: undefined }
+          const formatted = await viewFormatContext.run(resultContext, () => call(toolArgs, exec))
+          const result = resultContext.browserEvidence === undefined ? formatted : {
+            ...formatted,
+            structuredContent: { browserEvidence: resultContext.browserEvidence },
+          }
           bridge.lastRejection = undefined
           let deduped = result
           if (Array.isArray(result?.content)) {
@@ -2671,13 +2900,26 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         }
       },
     })
+    // The SDK commits content + meta, not the canonical MCP value. Use its pure
+    // presentation projection so evidence survives replay without changing model
+    // text/images or annotating frozen events. Invalid evidence stays present.
+    tool.output = {
+      ...tool.output,
+      presentationMeta(_args, value) {
+        const structured = value?.structuredContent
+        const normalized = normalizeBrowserEvidence(isRecord(structured) && Object.hasOwn(structured, 'browserEvidence')
+          ? structured.browserEvidence ?? null : undefined)
+        if (normalized.state === 'absent') return null
+        return { browserEvidence: normalized.state === 'valid' ? normalized.evidence : { version: 1, invalid: true } }
+      },
+    }
     if (definition.parallelSafe === true) tool.isConcurrencySafe = () => true
     return tool
   }
   ctx.tools.register(define({
     name: 'browser_screenshot',
     rawName: 'browser_screenshot',
-    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view (and draws a 4-edge pixel grid on unlabelled/canvas pages); "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures one {x,y,width,height} (via region) or 1-6 rectangles in one call (via regions:[...], cropped locally from one viewport capture with zero inter-region drift) and returns zoomed precision loupes with 4-edge coordinate rulers in the requested space (pass top-level view_id for image px, or top-level space:"css"; never put space/view_id inside region). Set to_clipboard:true to store clean PNG without overlays in the agent virtual clipboard for browser_clipboard paste (single capture/region only). detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
+    description: 'See the active tab as a screenshot with tab, viewport, scroll, and scale metadata. scope "viewport" (default) preserves the normal labelled view (and draws a 4-edge pixel grid on unlabelled/canvas pages); "full_page" captures the whole document and restores viewport/scroll afterward; "region" captures one {x,y,width,height} (via region) or 1-6 rectangles in one call (via regions:[...], cropped locally from one viewport capture with zero inter-region drift) and returns precision loupes with 4-edge coordinate rulers in the requested space (pass top-level view_id for image px, or top-level space:"css"; never put space/view_id inside region). Large regions may be downscaled, not magnified; request a tighter region for magnification. Set to_clipboard:true to store clean PNG without overlays in the agent virtual clipboard for browser_clipboard paste (single capture/region only). detail "fast" returns a small 640px model view; "high" is for tiny text. delay_ms waits in the page before capture.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -2819,7 +3061,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         const lines = [
           `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
           `moved dx=${Math.round(Number(result?.moved?.dx) || 0)} dy=${Math.round(Number(result?.moved?.dy) || 0)}`,
-          ...(result?.wheel === true ? ['scroll handled by a trusted wheel event (canvas app)'] : []),
+          ...(result?.wheel === true ? ['scroll handled by a trusted wheel fallback event'] : []),
         ]
         return actionContent(result, lines)
       }
@@ -3119,7 +3361,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_select_option',
     rawName: 'browser_select_option',
-    description: 'Choose an option on a native select element. Clicking a select does not open the operating-system dropdown, so use this instead. Provide the label id and the option text (or value); matching is case-insensitive and also accepts a unique substring.',
+    description: 'Choose an option on a native <select> only. Use browser_type for input/textarea fields or browser_click for custom dropdown controls. Clicking a select does not open the operating-system dropdown, so use this instead. Provide the label id and the option text (or value); matching is case-insensitive and also accepts a unique substring.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3413,27 +3655,27 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_press_key',
     rawName: 'browser_press_key',
-    description: 'Press one key, optionally with ctrl/alt/shift/meta held. Use it for Enter to submit, Tab/Shift+Tab to move focus, Escape to dismiss, Backspace to edit, and arrow keys to move a caret. `key` also accepts a composite chord such as "shift+Tab", "ctrl+Shift+ArrowLeft", or "meta+Enter": the leading tokens are modifiers and the last token is the key. Never press ctrl/cmd+W or ctrl+Z casually. Uses trusted browser input and returns a confirmation; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
+    description: 'Press one key, optionally with ctrl/alt/shift/meta held. Use it for Enter to submit, Tab/Shift+Tab to move focus, Escape to dismiss, Backspace to edit, and arrow keys to move a caret. Function keys F1–F12 are supported (F2 enters edit mode in a spreadsheet cell or text box). `key` also accepts a composite chord such as "shift+Tab", "ctrl+Shift+ArrowLeft", or "meta+Enter": the leading tokens are modifiers and the last token is the key. Never press ctrl/cmd+W, ctrl/cmd+F4, alt+F4, or ctrl+Z casually. hold_ms keeps the key down for a bounded window (long-press widgets), repeat sends auto-repeat keydowns while it is held, and action:"down"/"up" holds one modifier across calls so later clicks and typing see it held — always release a held modifier with action:"up" before the turn ends. Turn end or interruption triggers automatic release; do not assume a held modifier persists into a new turn. Uses trusted browser input and returns a confirmation; the view is auto/compact (no screenshot) unless the page changed or you pass view:"full".',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['key'],
       properties: {
-        key: { type: 'string', minLength: 1, description: 'Key name such as Enter, Tab, Escape, Space, Backspace, ArrowDown, or KeyA. A composite chord is accepted too: "shift+Tab", "ctrl+Shift+ArrowLeft", "meta+Enter".' },
+        key: { type: 'string', minLength: 1, description: 'Key name such as Enter, Tab, Escape, Space, Backspace, ArrowDown, or KeyA. A composite chord is accepted too: "shift+Tab", "ctrl+Shift+ArrowLeft", "meta+Enter". With action:"down"/"up" it must be one bare modifier: "shift", "ctrl", "alt", or "meta".' },
         modifiers: {
           type: 'array',
           description: 'Modifier keys held during the press. Optional when the chord already names them.',
           items: { type: 'string', enum: ['ctrl', 'alt', 'shift', 'meta'] },
         },
+        action: { type: 'string', enum: ['press', 'down', 'up'], description: 'press (default) presses and releases. down holds one modifier for this turn until action:"up" releases it; clicks and typing in between see it held. Turn end or interruption triggers automatic release. Never assume it persists into a new turn.' },
+        hold_ms: { type: 'integer', minimum: 0, maximum: 3000, description: 'Keep the key down this long before releasing (0-3000). Default 0 presses and releases immediately. Use for long-press widgets.' },
+        repeat: { type: 'integer', minimum: 0, maximum: 50, description: 'Extra auto-repeat keydown events sent while the key is held (0-50). Spaced evenly across hold_ms, or 50ms apart when hold_ms is omitted.' },
         view: { type: 'string', enum: ['auto', 'full', 'compact', 'none'], description: 'View mode. auto (default) confirms compactly and escalates to full when the page changes; full returns a screenshot; compact/none return text only. Ask for full when you need to see.' },
         expect: actionExpectSchemaForOperation('press_key'),
       },
     },
     async call(args, exec) {
-      const normalized = normalizeKeyChord(args.key, args.modifiers)
-      /** @type {Record<string, unknown>} */
-      const forward = { key: normalized.key }
-      if (normalized.modifiers !== undefined) forward.modifiers = normalized.modifiers
+      const forward = normalizePressKeyToolArgs(args)
       const view = checkedView(args.view)
       if (view !== undefined) forward.view = view
       const expect = checkedActionExpect(args.expect, 'press_key', 'browser_press_key.expect')
@@ -3446,7 +3688,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_clipboard',
     rawName: 'browser_clipboard',
-    description: 'Copy, read, write, paste, or clear text and images. target "virtual" (default) is the agent session clipboard; target "system" is the computer clipboard and is opt-in. Copy reads selection/label text, a page image (source:"image", optional label or standalone image tab), or a downloaded image file in Downloads (source:"download", filename). browser_screenshot with to_clipboard:true also stores a clean PNG. Read returns the stored text or image. Virtual text paste types; virtual image paste uses real OS clipboard staging + one trusted Ctrl+V with best-effort preservation/restoration (falling back to synthetic delivery if unavailable). System rich paste sends trusted Ctrl+V; rich:false types text. Clear empties the virtual clipboard. Never expose system clipboard contents without a user request.',
+    description: 'Copy, read, write, paste, or clear text and images. target "virtual" (default) is the agent session clipboard; target "system" is the computer clipboard and is opt-in. Copy reads selection/label text, a page image (source:"image", optional label or standalone image tab), or a downloaded image file in Downloads (source:"download", filename). source:"label" reads the target element\'s own text/value; it does not click Copy buttons (use browser_click for those). browser_screenshot with to_clipboard:true also stores a clean PNG. Read returns the stored text or image. Virtual text paste types; virtual image paste uses real OS clipboard staging + one trusted Ctrl+V with best-effort preservation/restoration (falling back to synthetic delivery if unavailable). System rich paste sends trusted Ctrl+V; rich:false types text. Clear empties the virtual clipboard. Never expose system clipboard contents without a user request.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -3454,7 +3696,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       properties: {
         action: { type: 'string', enum: CLIPBOARD_ACTIONS, description: 'copy = read selection/label text, page image, or downloaded image; read = return stored text or image; write = store text; paste = insert clipboard content; clear = empty the virtual clipboard.' },
         target: { type: 'string', enum: CLIPBOARD_TARGETS, description: 'virtual (default) is the extension\'s own session clipboard; system is the computer clipboard. Use "system" only when the user asks.' },
-        source: { type: 'string', enum: CLIPBOARD_SOURCES, description: 'copy only. selection (default) reads selected text; label reads labelled text; image copies a labelled image/thumbnail (or solo image tab) as PNG; download loads an image file from Downloads by filename as PNG.' },
+        source: { type: 'string', enum: CLIPBOARD_SOURCES, description: 'copy only. selection (default) reads selected text; label reads the target element\'s own text/value and does not click Copy buttons (use browser_click for those); image copies a labelled image/thumbnail (or solo image tab) as PNG; download loads an image file from Downloads by filename as PNG.' },
         label: { type: 'integer', minimum: 1, description: 'Label id from the current view: element to copy with source:"label" or source:"image", or field to focus before paste. Omit on paste to use the focused element.' },
         filename: { type: 'string', minLength: 1, maxLength: 1024, description: 'copy with source:"download" only: exact relative image filename inside Downloads (PNG/JPEG/GIF/WebP), normally returned by browser_download.' },
         text: { type: 'string', maxLength: CLIPBOARD_MAX_CHARS, description: 'write only: the text to store (at most 100000 characters).' },
@@ -3838,7 +4080,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       properties: {
         url: { type: 'string', description: 'Absolute http(s) URL to open. Required unless history is used.' },
         history: { type: 'string', enum: ['back', 'forward', 'reload'], description: 'History action instead of a URL.' },
-        new_tab: { type: 'boolean', description: 'Open url in a new tab. Only valid with url.' },
+        new_tab: { type: 'boolean', description: 'Open url in a new tab. true requires url; false (default) is also accepted with history.' },
       },
     },
     async call(args, exec) {
@@ -3848,6 +4090,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       if (!hasUrl && !hasHistory) {
         throw new Error(`browser_navigate requires url or history. Got ${JSON.stringify(args)}. Pass {"url":"https://…"} to load a page or {"history":"back"|"forward"|"reload"}.`)
       }
+      if (args.new_tab !== undefined && typeof args.new_tab !== 'boolean') throw new Error('browser_navigate new_tab must be a boolean')
       /** @type {Record<string, unknown>} */
       const forward = {}
       if (hasUrl) {
@@ -3860,12 +4103,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('browser_navigate supports only http and https URLs')
         forward.url = args.url
-        if (args.new_tab !== undefined) forward.new_tab = args.new_tab === true
+        if (args.new_tab !== undefined) forward.new_tab = args.new_tab
       } else {
         if (args.history !== 'back' && args.history !== 'forward' && args.history !== 'reload') {
           throw new Error('browser_navigate history must be "back", "forward", or "reload"')
         }
-        if (args.new_tab !== undefined) throw new Error('browser_navigate new_tab is only valid with url')
+        if (args.new_tab === true) throw new Error('browser_navigate new_tab:true is only valid with url')
         forward.history = args.history
       }
       const result = await bridge.request({ op: 'navigate', args: forward }, exec.callId, exec.signal)
@@ -4378,7 +4621,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_wait_for',
     rawName: 'browser_wait_for',
-    description: 'Wait for the page to reach a condition instead of taking repeated screenshots: text appears, the URL changes, the page goes idle, or a fixed time passes. Give at least one condition; fixed ms waits longer than 5000ms require reason. timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. Optional view is forwarded when supplied; the executor defaults to compact (or full after navigation or on canvas editors).',
+    description: 'Wait for the page to reach a condition instead of taking repeated screenshots: text appears, the URL changes, the page goes idle, or a fixed time passes. Give at least one condition; fixed ms waits longer than 5000ms require reason. timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. idle:true waits for a ~1s quiet window (no DOM mutations, no fetch/XHR started during the wait still in flight, document loaded): it settles a page that is still rendering, but it does NOT prove a streamed response finished — wait for the text you expect with text: instead of sleeping or polling browser_read_text. Optional view is forwarded when supplied; the executor defaults to compact (or full after navigation or on canvas editors).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -4443,6 +4686,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       /** @type {Array<Record<string, any>>} */
       const bridgeActions = []
       let declaredWaitMs = 0
+      let declaredHoldMs = 0
       for (const [index, action] of args.actions.entries()) {
         if (!isRecord(action)) throw new Error(`browser_batch actions[${index}] must be an object with an op`)
         assertBatchArgumentNames(action, `browser_batch actions[${index}]`)
@@ -4457,6 +4701,11 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         // Model-facing flat args are normalized into the executor's {op, args}
         // shape; a nested args object wins over duplicated flat fields.
         let actionArgs = isRecord(nested) ? { ...flat, ...nested } : flat
+        const allowedKeys = batchOpToolArgs(op)
+        const strayKey = Object.keys(actionArgs).find(key => !allowedKeys.includes(key))
+        if (strayKey !== undefined) {
+          throw new Error(`${unknownArgumentMessage(`browser_batch actions[${index}] ${op}`, strayKey, allowedKeys)}; no actions ran`)
+        }
         for (const guard of ['before', 'after']) {
           if (actionArgs[guard] === undefined) continue
           actionArgs[guard] = normalizeWaitConditions(actionArgs[guard], `browser_batch actions[${index}].${guard}`)
@@ -4480,13 +4729,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           }
           declaredWaitMs += declaredWaitBudget(actionArgs)
         }
-        // Batch key presses get the same composite-chord normalization as the
+        // Batch key presses get the same chord, hold, and refusal rules as the
         // standalone tool, so {"op":"press_key","key":"shift+Tab"} works here too.
         if (op === 'press_key') {
-          const chord = normalizeKeyChord(actionArgs.key, actionArgs.modifiers, `browser_batch actions[${index}] press_key `)
-          actionArgs = { ...actionArgs, key: chord.key }
-          if (chord.modifiers === undefined) delete actionArgs.modifiers
-          else actionArgs.modifiers = chord.modifiers
+          rejectUnknownArguments(`browser_batch actions[${index}] press_key`, actionArgs, PRESS_KEY_BATCH_ARGS)
+          const press = normalizePressKeyToolArgs(actionArgs, `browser_batch actions[${index}] press_key `)
+          actionArgs = { ...actionArgs, ...press }
+          if (press.modifiers === undefined) delete actionArgs.modifiers
+          declaredHoldMs += (Number(press.hold_ms) || 0) + (Number(press.repeat) || 0) * KEY_REPEAT_INTERVAL_MS
         } else if (op === 'drag') {
           const { before, after, ...dragOnly } = actionArgs
           const { forward } = normalizeDragToolArgs(dragOnly, `browser_batch actions[${index}]`)
@@ -4510,7 +4760,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       if (view !== undefined) forward.view = view
       // Cover every declared wait (10s when a guard omits timeout_ms), ordinary
       // action time, and capture overhead while retaining a finite overall bound.
-      const batchTimeoutMs = Math.min(2_000_000, Math.max(15_000, 15_000 + bridgeActions.length * 6_000 + declaredWaitMs))
+      const batchTimeoutMs = Math.min(2_000_000, Math.max(15_000, 15_000 + bridgeActions.length * 6_000 + declaredWaitMs + declaredHoldMs))
       const result = await bridge.request({ op: 'batch', args: forward }, exec.callId, exec.signal, batchTimeoutMs, exec.agent?.session?.id)
       return batchContent(result, flatActions)
     },
@@ -4658,7 +4908,7 @@ export function apply(ctx, config = {}) {
     const helpRuntime = createHelpRuntime({ bridge })
     const osClipboard = config.osClipboard ?? createOsClipboard()
     const singleTableEditBySession = new Map()
-    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta)
+    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta, confirmRuntime)
     /** @type {Map<string, { effort: string, reason: 'aborted'|'interrupted'|'partial'|'blocked' }>} effort of an immediately preceding aborted or PARTIAL/BLOCKED turn per session */
     const interruptedEffortBySession = new Map()
     /** @type {Map<string, { turn: number, label: 'DONE'|'PARTIAL'|'BLOCKED'|undefined }>} latest final assistant completion label per session */
@@ -4673,8 +4923,13 @@ export function apply(ctx, config = {}) {
         const prompt = bridge.turnContext?.prompt ?? claimed ?? lastPromptBySession.get(sessionId) ?? ''
         const classification = classifyPrompt(prompt)
         effort = effortFor(reasoningPolicy, classification)
-        const carry = interruptedEffortBySession.get(sessionId)
+        const localCarry = interruptedEffortBySession.get(sessionId)
         interruptedEffortBySession.delete(sessionId)
+        // A user stop/steer restarts the DSH child process, wiping the in-memory
+        // map; fall back to companion-supplied effortCarry from turn.context.
+        const contextCarry = bridge.turnContext?.effortCarry
+        if (bridge.turnContext?.effortCarry !== undefined) delete bridge.turnContext.effortCarry
+        const carry = localCarry ?? contextCarry
         if (reasoningPolicy === 'auto' && carry !== undefined) {
           effort = applyInterruptedEffortFloor(effort, classification, carry.effort, prompt, carry.reason)
         }
@@ -4683,6 +4938,7 @@ export function apply(ctx, config = {}) {
           const oldest = effortByTurn.keys().next().value
           if (oldest !== undefined) effortByTurn.delete(oldest)
         }
+        bridge.activity({ kind: 'reasoning-policy', effort, classification })
         bridge.logEvent('reasoning.policy', {
           policy: reasoningPolicy,
           classification,
@@ -4851,6 +5107,8 @@ export function apply(ctx, config = {}) {
           if (text.trim().length === 0) return
           if (session?.id !== undefined && session?.id !== null) {
             viewDelta.seedFromPrompt(String(session.id), text, typeof data.id === 'string' ? data.id : undefined)
+            helpRuntime.clearSession(session.id)
+            confirmRuntime.clearSession(session.id)
           }
           lastPromptBySession.set(String(session.id), text)
           sessionsWithToolCalls.delete(String(session.id))
@@ -4953,6 +5211,11 @@ export function apply(ctx, config = {}) {
               planRuntime.endTurn(session, turn, outcome)
             } catch (error) {
               bridge.logEvent('turn.outcome.error', { part: 'plan', turn, message: error instanceof Error ? error.message : String(error) }, 'warn')
+            }
+            try {
+              helpRuntime.endTurn(session)
+            } catch (error) {
+              bridge.logEvent('turn.outcome.error', { part: 'help', turn, message: error instanceof Error ? error.message : String(error) }, 'warn')
             }
             try {
               confirmRuntime.endTurn(session, turn)
@@ -5061,6 +5324,27 @@ export function apply(ctx, config = {}) {
           return
         }
         if (state.needsRead && !state.nudged) {
+          if (helpRuntime.requestedForSession(sessionId) !== undefined || confirmRuntime.requestedForSession(sessionId) !== undefined) {
+            // The turn is already stopping to ask the user (and browser tools
+            // are locked until the user replies), so do not nudge a final read.
+            state.nudged = true
+            state.lastReason = 'awaiting-user'
+            bridge.logEvent('docs.final.check', {
+              ...details, outcome: 'skipped-awaiting-user', reason: 'awaiting-user',
+            }, 'info')
+            return
+          }
+          if (docsFinalCheck.docsDocumentTabOpen() === false) {
+            // The document is gone (trashed or deleted, or its tab navigated to
+            // Drive): a forced browser_docs_read can only fail the tab check
+            // (2026-12-02). Keep the turn honestly unverified instead.
+            state.nudged = true
+            state.lastReason = 'no-docs-tab'
+            bridge.logEvent('docs.final.check', {
+              ...details, outcome: 'skipped-no-docs-tab', reason: 'no-docs-tab',
+            }, 'info')
+            return
+          }
           state.nudged = true
           const text = 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.'
           const message = Object.freeze({

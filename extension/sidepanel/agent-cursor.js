@@ -5,6 +5,10 @@
  * screenshot, so it cannot affect a click, a guard, or what the model sees. It
  * is never a substitute for the trusted input that follows it, and a cursor
  * failure must never fail an action.
+ *
+ * Hiding takes the whole host out of the paint (`visibility:hidden`), not just
+ * the mover's opacity, and `hide()` only resolves once a frame without it has
+ * been committed, so a capture can never contain the cursor.
  */
 
 /**
@@ -144,6 +148,8 @@ export function agentCursorPage(command, options = {}) {
 
     // Anything the page has since put in the top layer would otherwise cover us.
     const raise = () => {
+      // Re-entering the top layer is a paint the capture must not see.
+      if (state.hidden > 0) return
       if (!document.querySelector(':modal, :popover-open:not([data-crazyagent-cursor])')) return
       try {
         host.hidePopover()
@@ -152,9 +158,41 @@ export function agentCursorPage(command, options = {}) {
     }
 
     const fade = (opacity, ms) => {
+      // Nothing may bring the cursor back while a capture holds it hidden.
+      if (state.hidden > 0 && opacity > 0) return
       mover.style.transition = `opacity ${ms}ms linear`
       mover.style.opacity = String(opacity)
     }
+
+    // Opacity on the mover alone is not enough: a fade that lands mid-capture
+    // would paint the glow again, and visibility:hidden alone can leave a
+    // top-layer popover with promoted animations in a compositor frame. Take
+    // the host out of layout/top-layer paint completely until `show()`.
+    const setHostVisible = visible => {
+      if (visible) {
+        host.style.setProperty('display', 'block', 'important')
+        host.style.setProperty('visibility', 'visible', 'important')
+        try { host.showPopover?.() } catch {}
+      } else {
+        host.style.setProperty('visibility', 'hidden', 'important')
+        host.style.setProperty('display', 'none', 'important')
+        try { host.hidePopover?.() } catch {}
+      }
+    }
+
+    const applyHidden = () => {
+      setHostVisible(false)
+      mover.style.transition = 'none'
+      mover.style.opacity = '0'
+    }
+
+    /**
+     * Resolves only after a frame carrying the current styles has been committed:
+     * the first callback runs before that frame's paint, the second after it.
+     */
+    const committedPaint = () => new Promise(resolve => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    })
 
     const cursor = {
       host,
@@ -162,6 +200,7 @@ export function agentCursorPage(command, options = {}) {
       raise,
       read() {
         const matrix = new DOMMatrixReadOnly(getComputedStyle(mover).transform)
+        const hostStyle = getComputedStyle(host)
         return {
           ok: true,
           present: true,
@@ -170,6 +209,9 @@ export function agentCursorPage(command, options = {}) {
           opacity: Number(getComputedStyle(mover).opacity),
           moving: state.motion !== null,
           hidden: state.hidden,
+          // Observed from the host's computed style, never from the counter, so
+          // the panel can tell a hidden host from a merely counted one.
+          hostHidden: hostStyle.visibility === 'hidden' || hostStyle.display === 'none',
         }
       },
       move({ x, y, press: pressing = false, maxMs = 460 }) {
@@ -205,18 +247,19 @@ export function agentCursorPage(command, options = {}) {
       },
       async hide() {
         state.hidden += 1
-        if (document.hidden) return cursor.read()
-        mover.style.transition = 'none'
-        mover.style.opacity = '0'
-        await Promise.race([
-          new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-          new Promise(resolve => setTimeout(resolve, 40)),
-        ])
+        // Applied before the first await, so no frame produced from here on can
+        // carry the cursor however the mover's opacity is left by a glide.
+        applyHidden()
+        // A hidden document is not painted at all, so no frame is coming.
+        if (!document.hidden) await committedPaint()
         return cursor.read()
       },
       show() {
         state.hidden = Math.max(0, state.hidden - 1)
-        if (state.hidden === 0) fade(1, 120)
+        if (state.hidden === 0) {
+          setHostVisible(true)
+          fade(1, 120)
+        }
         return cursor.read()
       },
       dispose() {
@@ -286,10 +329,33 @@ export function agentCursorPage(command, options = {}) {
 
 const PING_MS = 4_000
 const COMMAND_TIMEOUT_MS = 800
+/**
+ * Hiding waits for a committed frame, so a busy page needs longer than the old
+ * 300 ms before the panel may treat a hide as lost.
+ */
+const HIDE_TIMEOUT_MS = 600
+const HIDE_ATTEMPTS = 3
+
+/**
+ * The page reports the whole host out of the paint, not a merely faded mover.
+ * A cursor left on an open page by an older build has no `hostHidden` field, so
+ * its own counter is taken as proof rather than refusing every capture there.
+ */
+const hostHidden = result => result?.hidden > 0 && result?.hostHidden !== false
+/** Positive evidence that the cursor is still on screen; never capture over it. */
+const stillPainted = result => result?.present === true && result?.hidden === 0
+
+function cursorVisibleError() {
+  const error = new Error('The agent cursor is still painted, so the screenshot was refused instead of captured over it. Take the screenshot again.')
+  error.code = 'CURSOR_VISIBLE'
+  return error
+}
 
 /**
  * Owns the cursor for one agent turn at a time, following the active tab.
  * Every method swallows its own failures: restricted pages simply have no cursor.
+ * The one exception is `whileHidden`, which refuses a capture when the page
+ * proves the cursor is still painted, because that screenshot would be wrong.
  * @param {{run: Function, activeTabId: () => Promise<number>}} deps
  */
 export function createAgentCursor({ run, activeTabId }) {
@@ -297,15 +363,31 @@ export function createAgentCursor({ run, activeTabId }) {
   let tabId
   let position
   let pingTimer = null
+  /** Captures holding the cursor hidden; nothing may create or re-show one meanwhile. */
+  let captures = 0
+  /** Per-tab command queue so unawaited show/move calls cannot race hideForCapture. */
+  const tabQueues = new Map()
+  /** Tabs where a cursor was positively attached, so hide+read timeouts fail closed. */
+  const attachedTabs = new Set()
 
-  const send = async (id, command, options = {}, timeoutMs = COMMAND_TIMEOUT_MS) => {
-    try {
-      const result = await run(id, agentCursorPage, [command, { ...position, ...options }], timeoutMs)
-      if (Number.isFinite(result?.x) && Number.isFinite(result?.y)) position = { x: result.x, y: result.y }
-      return result
-    } catch {
-      return undefined
-    }
+  const send = (id, command, options = {}, timeoutMs = COMMAND_TIMEOUT_MS) => {
+    const prev = tabQueues.get(id) ?? Promise.resolve()
+    const runNext = prev.catch(() => {}).then(async () => {
+      try {
+        const result = await run(id, agentCursorPage, [command, { ...position, ...options }], timeoutMs)
+        if (Number.isFinite(result?.x) && Number.isFinite(result?.y)) position = { x: result.x, y: result.y }
+        if (result?.present === true) attachedTabs.add(id)
+        else if (result?.present === false || command === 'stop') attachedTabs.delete(id)
+        return result
+      } catch {
+        return undefined
+      }
+    })
+    const tail = runNext.finally(() => {
+      if (tabQueues.get(id) === tail) tabQueues.delete(id)
+    })
+    tabQueues.set(id, tail)
+    return runNext
   }
 
   const useTab = async id => {
@@ -317,11 +399,41 @@ export function createAgentCursor({ run, activeTabId }) {
 
   /** Put the cursor on whichever tab the agent is now looking at. */
   const follow = async () => {
-    if (!active) return
+    // A cursor created or refreshed mid-capture would be painted into it.
+    if (!active || captures > 0) return
     const id = await activeTabId().catch(() => undefined)
-    if (!active || id === undefined) return
+    if (!active || captures > 0 || id === undefined) return
     await useTab(id)
+    if (captures > 0) return
     await send(id, 'ensure')
+  }
+
+  /**
+   * Hide the cursor and confirm it. A lost or slow response is not success: the
+   * page is asked what it actually has, and a cursor that is provably still
+   * painted — or unreachable while known to be attached — is hidden again
+   * before anything may capture.
+   * @returns {Promise<{hides: number, painted: boolean}>} hides sent, and whether
+   * the last look still left the cursor potentially painted
+   */
+  const hideForCapture = async id => {
+    let hides = 0
+    let painted = false
+    for (let attempt = 0; attempt < HIDE_ATTEMPTS; attempt += 1) {
+      hides += 1
+      if (hostHidden(await send(id, 'hide', {}, HIDE_TIMEOUT_MS))) return { hides, painted: false }
+      const observed = await send(id, 'read')
+      if (observed === undefined) {
+        // When both hide and read time out on a tab known to have an attached
+        // cursor (e.g. a heavy Docs tab), fail closed instead of capturing over it.
+        painted = attachedTabs.has(id)
+        if (!painted) return { hides, painted: false }
+        continue
+      }
+      painted = stillPainted(observed)
+      if (!painted) return { hides, painted: false }
+    }
+    return { hides, painted }
   }
 
   return {
@@ -347,8 +459,10 @@ export function createAgentCursor({ run, activeTabId }) {
 
     /** Glide to top-level viewport CSS coordinates; resolves on arrival. */
     async moveTo(id, x, y, { press = false, maxMs } = {}) {
-      if (!active) return
+      // A glide that lands mid-capture would create or move a painted cursor.
+      if (!active || captures > 0) return
       await useTab(id)
+      if (captures > 0) return
       await send(id, 'move', { x, y, press, ...(maxMs === undefined ? {} : { maxMs }) })
       position = { x, y }
     },
@@ -356,12 +470,20 @@ export function createAgentCursor({ run, activeTabId }) {
     /** Run a capture with the cursor out of the picture. */
     async whileHidden(id, capture) {
       if (!active) return capture()
-      await useTab(id)
-      await send(id, 'hide', {}, 300)
+      captures += 1
+      let hides = 0
       try {
+        await useTab(id)
+        const hidden = await hideForCapture(id)
+        hides = hidden.hides
+        if (hidden.painted) throw cursorVisibleError()
         return await capture()
       } finally {
-        void send(id, 'show')
+        captures -= 1
+        // One show per hide sent, so a retried hide never strands the counter.
+        // The next operation's own `follow()` brings a cursor back; nothing here
+        // re-creates one, so no page query or script is added to a capture.
+        for (let sent = 0; sent < hides; sent += 1) void send(id, 'show')
       }
     },
   }

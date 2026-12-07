@@ -117,8 +117,23 @@ test('the registered tool sends no browser command and its request rides the dur
   const sent = frames.filter(frame => frame.type === 'activity' && frame.activity?.kind === 'help-request')
   assert.deepEqual(sent.map(frame => frame.activity), [{ kind: 'help-request', category: 'login', reason: 'Log in to the bank site.' }])
 
-  // DSH deep-freezes committed session events; the turn/end listener must not try to annotate one.
+  // After agent_request_help is recorded, further browser tools in the same
+  // turn fail closed before reaching the bridge (no post-help actions).
+  const clickTool = fake.tools.get('browser_click')
+  await assert.rejects(
+    clickTool.execute({ label: 5 }, exec),
+    error => error.code === 'HELP_ALREADY_REQUESTED' && error.mutationPossible === false,
+  )
+  assert.deepEqual(frames.filter(frame => frame.type === 'browser.command'), [], 'blocked post-help tool must send zero bridge commands')
+
+  // DSH deep-freezes committed session events; the turn/end listener must not try to annotate one,
+  // and must clear the post-help tool lock for the next turn.
   const frozen = Object.freeze({ type: 'turn/end', data: Object.freeze({ turn: 1, reason: Object.freeze({ kind: 'completed' }) }) })
   assert.doesNotThrow(() => fake.listeners.get('session/event')(session, frozen))
   assert.deepEqual(Object.keys(frozen.data), ['turn', 'reason'])
+
+  // On a new turn after turn/end, browser tools are unlocked again (they fail on bridge timeout, not HELP_ALREADY_REQUESTED).
+  const unlocked = fake.tools.get('browser_tabs').execute({}, { ...exec, callId: 'tabs-next-turn' })
+  await assert.rejects(unlocked, error => error.code !== 'HELP_ALREADY_REQUESTED')
+  assert.ok(frames.some(frame => frame.type === 'browser.command' && frame.command?.op === 'tabs.list'))
 })

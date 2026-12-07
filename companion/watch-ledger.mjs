@@ -12,7 +12,7 @@
  * also trigger Marathon advisory steering. Hard signals alert without the model.
  */
 
-import { noProgressResultText } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
+import { browserEvidenceOutcome, noProgressResultText } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
 import { expandIdRanges } from '../packages/dsh-browser-extension/lib/view-delta.js'
 
 /** Observation tools that mutate nothing (the OBSERVE_ONLY list, §3.3.2). */
@@ -450,9 +450,11 @@ export class WatchLedger {
     if (callId !== null) this.state.inFlight.delete(callId)
     const name = pending?.name ?? (typeof frame.name === 'string' ? frame.name : 'unknown')
     const args = pending?.args
-    const ok = frame.ok === true
+    const evidence = browserEvidenceOutcome(Object.hasOwn(frame, 'browserEvidence') ? frame.browserEvidence ?? null : undefined)
+    const legacy = evidence.state === 'absent'
+    const ok = frame.ok === true && !evidence.failed
     const text = typeof frame.text === 'string' ? frame.text : ''
-    const code = ok ? null : resultCode(text)
+    const code = ok ? null : legacy ? resultCode(text) : evidence.code ?? null
     const cls = toolClass(name)
     const readOnly = cls === 'observe'
     const control = cls === 'control'
@@ -485,16 +487,16 @@ export class WatchLedger {
       }
       this.state.currentTabTitle = namedTitle
     }
-    // V2: an ok ACT result whose text matches the provider's NO VISIBLE CHANGE
-    // marker made no effect (shared predicate, agree by construction).
-    const noEffect = ok && cls === 'act' && noProgressResultText(text)
-    // V2: only an ok ACT result is a mutation; control and observe are not.
-    if (ok && cls === 'act') {
+    // Only genuinely absent evidence uses the legacy prose convention. Unknown
+    // or malformed facts cannot prove progress, even with a successful transport.
+    const noEffect = cls === 'act' && (legacy ? ok && noProgressResultText(text) : evidence.noEffect)
+    const effectful = ok && cls === 'act' && (legacy ? !noEffect : evidence.effectful)
+    if (ok && cls === 'act' && (legacy || effectful)) {
       this.state.lastOkMutationAt = at
       this.state.okMutationCount += 1
       this.state.okMutationsSinceOpenDecrease += 1
-      if (!noEffect) this.state.okEffectfulActCount += 1
     }
+    if (effectful) this.state.okEffectfulActCount += 1
     // Connectivity streak is about the executor, not progress: keep for all.
     if (code === 'SIDE_PANEL_CLOSED') this.state.sidePanelClosedStreak += 1
     else if (ok) this.state.sidePanelClosedStreak = 0
@@ -511,7 +513,7 @@ export class WatchLedger {
     // Novel SPA screen reset: an effectful act that reveals a previously unseen
     // set of controls resets SUBGOAL_DWELL so multi-task single-URL flows do not
     // accumulate dwell across tasks, while revisiting earlier screens never resets.
-    if (ok && cls === 'act' && !noEffect && screenSig !== null) {
+    if (effectful && screenSig !== null) {
       if (!subgoalReset && this.state.seenSpaScreens.size > 0 && !this.state.seenSpaScreens.has(screenSig)) {
         this.#resetSubgoal(at)
         subgoalReset = true
@@ -524,7 +526,7 @@ export class WatchLedger {
     if (!ok) this.state.subgoalErrors += 1
     if (noEffect) this.state.subgoalNoEffect += 1
     if (cls === 'observe') this.state.subgoalObserve += 1
-    if (ok && cls === 'act' && !noEffect) this.state.subgoalEffectfulActs += 1
+    if (effectful) this.state.subgoalEffectfulActs += 1
     if (cls === 'act') this.state.nonPlanResultsSinceRevision += 1
     this.state.eventCount += 1
     // M4 whole-turn aggregates: fingerprint occurrence + outcome variation, and
@@ -555,7 +557,7 @@ export class WatchLedger {
       this.state.actResultsTotal += 1
       if (pageKey === null) {
         this.state.actResultsUnknownPage += 1
-      } else if (ok && !noEffect) {
+      } else if (effectful) {
         const pkey = `${pageKey}|${fingerprint}|${controlName ?? ''}`
         const pst = this.state.pageActStats.get(pkey)
         if (pst !== undefined) {
@@ -567,8 +569,10 @@ export class WatchLedger {
         }
       }
     }
-    const advancingStep = isAdvancingScrollResult(name, ok, noEffect, text)
-      || isAdvancingStepperClick(name, ok, noEffect, text, controlName)
+    const advancingStep = legacy
+      ? isAdvancingScrollResult(name, ok, noEffect, text) || isAdvancingStepperClick(name, ok, noEffect, text, controlName)
+      : effectful && ((name === 'browser_scroll' && evidence.moved)
+        || (name === 'browser_click' && controlName !== null && STEPPER_CONTROL_PATTERN.test(controlName)))
     this.state.events.push({
       n: this.state.eventCount,
       at,

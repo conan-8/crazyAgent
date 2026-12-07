@@ -182,7 +182,7 @@ const LABEL_HINT_MAX_LABELS = 25
 const LABEL_HINT_MAX_CHARS = 1_200
 /** >0 while batch actions run: inner actions must not build their own view. */
 let batchDepth = 0
-/** Named keys supported by press_key, with DOM and CDP keyboard data. */
+/** Named keys supported by press_key, with DOM and CDP keyboard data. Function keys carry no text; ctrl/cmd+F4 and alt+F4 are refused before dispatch. */
 const KEY_SPECS = {
   Enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
   Tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
@@ -197,6 +197,18 @@ const KEY_SPECS = {
   End: { key: 'End', code: 'End', keyCode: 35 },
   PageUp: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
   PageDown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+  F1: { key: 'F1', code: 'F1', keyCode: 112 },
+  F2: { key: 'F2', code: 'F2', keyCode: 113 },
+  F3: { key: 'F3', code: 'F3', keyCode: 114 },
+  F4: { key: 'F4', code: 'F4', keyCode: 115 },
+  F5: { key: 'F5', code: 'F5', keyCode: 116 },
+  F6: { key: 'F6', code: 'F6', keyCode: 117 },
+  F7: { key: 'F7', code: 'F7', keyCode: 118 },
+  F8: { key: 'F8', code: 'F8', keyCode: 119 },
+  F9: { key: 'F9', code: 'F9', keyCode: 120 },
+  F10: { key: 'F10', code: 'F10', keyCode: 121 },
+  F11: { key: 'F11', code: 'F11', keyCode: 122 },
+  F12: { key: 'F12', code: 'F12', keyCode: 123 },
   Space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
   Period: { key: '.', code: 'Period', keyCode: 190, text: '.', shifted: '>' },
   Comma: { key: ',', code: 'Comma', keyCode: 188, text: ',', shifted: '<' },
@@ -214,6 +226,26 @@ const KEY_SPECS = {
 const KEY_ALIASES = { right: 'ArrowRight', left: 'ArrowLeft', up: 'ArrowUp', down: 'ArrowDown' }
 /** CDP Input.dispatchKeyEvent modifier bits. */
 const MODIFIER_BITS = { alt: 1, ctrl: 2, meta: 4, shift: 8 }
+/**
+ * Modifier keys that can be held down across calls. A modifier is the only key
+ * worth holding open-endedly: everything else has a bounded single-call hold.
+ */
+const MODIFIER_KEY_SPECS = {
+  shift: { key: 'Shift', code: 'ShiftLeft', keyCode: 16, bit: MODIFIER_BITS.shift },
+  control: { key: 'Control', code: 'ControlLeft', keyCode: 17, bit: MODIFIER_BITS.ctrl },
+  ctrl: { key: 'Control', code: 'ControlLeft', keyCode: 17, bit: MODIFIER_BITS.ctrl },
+  alt: { key: 'Alt', code: 'AltLeft', keyCode: 18, bit: MODIFIER_BITS.alt },
+  meta: { key: 'Meta', code: 'MetaLeft', keyCode: 91, bit: MODIFIER_BITS.meta },
+  cmd: { key: 'Meta', code: 'MetaLeft', keyCode: 91, bit: MODIFIER_BITS.meta },
+  command: { key: 'Meta', code: 'MetaLeft', keyCode: 91, bit: MODIFIER_BITS.meta },
+}
+/** A hold can never wedge the executor, and a repeat can never flood the page. */
+const KEY_HOLD_MAX_MS = 3_000
+const KEY_REPEAT_MAX = 50
+const KEY_REPEAT_INTERVAL_MS = 50
+const KEY_HOLD_MAX_HELD = 4
+const KEY_ACTIONS = new Set(['press', 'down', 'up'])
+const PRESS_KEY_ARGS = ['key', 'modifiers', 'action', 'hold_ms', 'repeat', 'view', 'expect']
 
 /**
  * Every printable ASCII character mapped to its physical key and key code.
@@ -265,6 +297,22 @@ export class BrowserError extends Error {
     this.name = 'BrowserError'
     this.code = code
   }
+}
+
+// The signal of the browser command whose code is running. The side panel runs
+// commands one at a time in model order (same assumption as confirmGuardActive);
+// nested execute() calls restore the outer signal.
+let activeCommandSignal = null
+
+/**
+ * Stop a command whose panel disconnected or whose bridge cancelled it before
+ * its next browser step. A closed panel must not keep typing or re-attach
+ * chrome.debugger while a replacement panel needs it.
+ * @param {AbortSignal | null | undefined} [signal]
+ */
+function assertCommandActive(signal = activeCommandSignal) {
+  if (!signal?.aborted) return
+  throw new BrowserError('COMMAND_ABORTED', 'The side panel disconnected or the command was cancelled before the next browser step; no further input was dispatched.')
 }
 
 /** @param {number} ms */
@@ -445,7 +493,7 @@ async function runInTab(tabId, func, args, timeoutMs = 4_000) {
  * @param {number} [timeoutMs]
  * @returns {Promise<Array<{frameId: number, result: any}>>}
  */
-async function runInAllFrames(tabId, func, args = [], timeoutMs = 3_000) {
+export async function runInAllFrames(tabId, func, args = [], timeoutMs = 3_000) {
   let results
   try {
     results = await dialogManager.racePending(tabId, Promise.race([
@@ -461,11 +509,18 @@ async function runInAllFrames(tabId, func, args = [], timeoutMs = 3_000) {
       )),
     ]))
   } catch (error) {
-    if (error instanceof BrowserError || error?.code === 'DIALOG_PENDING') throw error
+    if (error?.code === 'DIALOG_PENDING') throw error
+    if (error instanceof BrowserError && error.code !== 'SCRIPT_TIMEOUT') throw error
+    // A hung third-party iframe (e.g. an embedded media widget) can stall
+    // executeScript({allFrames:true}) even while the top frame is healthy.
+    // Fall back once to frame 0 so top-frame probes still succeed.
+    const fallbackTimeoutMs = error?.code === 'SCRIPT_TIMEOUT' ? Math.min(timeoutMs, 2_000) : timeoutMs
     try {
-      const result = await runInTab(tabId, func, args, timeoutMs)
+      const result = await runInTab(tabId, func, args, fallbackTimeoutMs)
       return [{ frameId: 0, result }]
-    } catch {
+    } catch (fallbackError) {
+      if (fallbackError?.code === 'DIALOG_PENDING') throw fallbackError
+      if (error instanceof BrowserError) throw error
       throw new BrowserError('SCRIPT_FAILED', `Chrome could not run in this tab: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
@@ -505,6 +560,60 @@ async function pauseInTab(tabId, ms) {
   } catch {
     await sleep(ms)
   }
+}
+
+/** DOM-quiet window the post-batch settle waits for before the final view. */
+export const BATCH_SETTLE_QUIET_MS = 200
+/** Hard ceiling for the post-batch settle; a busy page is captured as it is. */
+export const BATCH_SETTLE_MAX_MS = 500
+/** Bounded wait for a navigation the last batch action started. */
+const BATCH_SETTLE_NAVIGATION_MS = 2_500
+
+/**
+ * Wait for a short DOM-quiet window before a view is captured. A CSS exit
+ * animation removes or reclasses its overlay first and fades it afterwards, so
+ * a mutation-quiet window long enough to outlast the animation is the only
+ * DOM-visible signal that the transition finished; capturing inside it
+ * photographs a half-faded overlay that a follow-up click_at then aims at.
+ * Self-contained page function; exported for unit tests.
+ *
+ * Bounded and honest: it never waits past `maxMs`, and it reports `settled:false`
+ * when the window was never observed (or when the page cannot be observed at
+ * all) instead of claiming a settle that did not happen.
+ * @param {number} quietMs
+ * @param {number} maxMs
+ * @returns {Promise<{settled: boolean, waitedMs: number}>}
+ */
+export function settleQuietWindowPage(quietMs, maxMs) {
+  const started = performance.now()
+  const quiet = Math.max(0, Number(quietMs) || 0)
+  const budget = Math.max(0, Number(maxMs) || 0)
+  return new Promise(resolve => {
+    let done = false
+    let observer
+    let lastActivityAt = started
+    const finish = settled => {
+      if (done) return
+      done = true
+      try { observer?.disconnect() } catch {}
+      resolve({ settled, waitedMs: Math.round(performance.now() - started) })
+    }
+    try {
+      if (typeof MutationObserver !== 'function' || !document.documentElement) return finish(false)
+      observer = new MutationObserver(() => { lastActivityAt = performance.now() })
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+    } catch {
+      return finish(false)
+    }
+    const tick = () => {
+      if (done) return
+      const now = performance.now()
+      if (now - lastActivityAt >= quiet) return finish(true)
+      if (now - started >= budget) return finish(false)
+      setTimeout(tick, 25)
+    }
+    tick()
+  })
 }
 
 /**
@@ -830,16 +939,164 @@ async function detachDebugger(tabId) {
   }
 }
 
+/**
+ * Keys this executor attempted keyDown for and has not released yet, per tab.
+ * Even a rejected dispatch may have delivered input, so turn end, a debugger
+ * detach, and an explicit action:"up" all try to release them. A key that
+ * cannot be released stays tracked: the next release attempt retries it and
+ * the model is told it is still held. `url` is the document that received the
+ * keydown, so a navigation can drop an entry whose key state is already gone.
+ * @type {Map<number, Map<string, {spec: {key: string, code: string, keyCode: number}, bit: number, url?: string, releasing?: Promise<boolean>}>>}
+ */
+const heldKeysByTab = new Map()
+
+function trackHeldKey(tabId, spec, bit, url) {
+  const held = heldKeysByTab.get(tabId) ?? new Map()
+  held.set(spec.key, { spec, bit, url })
+  heldKeysByTab.set(tabId, held)
+}
+
+function untrackHeldKey(tabId, name) {
+  const held = heldKeysByTab.get(tabId)
+  if (!held) return
+  held.delete(name)
+  if (held.size === 0) heldKeysByTab.delete(tabId)
+}
+
+/** Modifier bits of the keys still held on one tab, for later trusted input. */
+function heldModifierMask(tabId) {
+  let mask = 0
+  for (const entry of heldKeysByTab.get(tabId)?.values() ?? []) mask |= entry.bit
+  return mask
+}
+
+/** @returns {string[]} canonical names of the keys still held on one tab */
+function heldKeyNames(tabId) {
+  return [...(heldKeysByTab.get(tabId)?.keys() ?? [])]
+}
+
+/**
+ * Trusted input params with the modifiers this executor still holds on one
+ * tab, so a held shift reaches a later click as `event.shiftKey`.
+ * @param {number} tabId
+ * @param {string} method
+ * @param {Record<string, any>} params
+ */
+function withHeldModifiers(tabId, method, params) {
+  if (method !== 'Input.dispatchMouseEvent' && method !== 'Input.dispatchKeyEvent') return params
+  if (!params || typeof params !== 'object') return params
+  return { ...params, modifiers: (Number(params.modifiers) || 0) | heldModifierMask(tabId) }
+}
+
+/**
+ * Release a tracked key, sharing an in-flight keyUp with detach/turn cleanup.
+ * Only a successful release removes the entry; failures remain retryable.
+ * @param {number} tabId
+ * @param {string} name canonical key name
+ * @returns {Promise<boolean>} whether the key is released
+ */
+async function sendHeldKeyUp(tabId, name) {
+  const entry = heldKeysByTab.get(tabId)?.get(name)
+  if (!entry) return true
+  if (entry.releasing) return entry.releasing
+  entry.releasing = (async () => {
+    try {
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: entry.spec.key,
+        code: entry.spec.code,
+        windowsVirtualKeyCode: entry.spec.keyCode,
+        nativeVirtualKeyCode: entry.spec.keyCode,
+        modifiers: heldModifierMask(tabId) & ~entry.bit,
+      })
+      if (heldKeysByTab.get(tabId)?.get(name) === entry) untrackHeldKey(tabId, name)
+      return true
+    } catch {
+      return false
+    }
+  })()
+  const released = await entry.releasing
+  if (!released) delete entry.releasing
+  return released
+}
+
+/**
+ * Best-effort keyUp in reverse press order (main key before its modifiers).
+ * A failed release stays tracked so a later action:"up" can retry it.
+ * @param {number} tabId
+ * @returns {Promise<{released: string[], unreleased: string[]}>}
+ */
+async function releaseHeldKeys(tabId) {
+  const held = heldKeysByTab.get(tabId)
+  if (!held || held.size === 0) return { released: [], unreleased: [] }
+  const released = []
+  const unreleased = []
+  for (const name of [...held.keys()].reverse()) {
+    if (await sendHeldKeyUp(tabId, name)) {
+      released.push(name)
+    } else {
+      unreleased.push(name)
+    }
+  }
+  return { released, unreleased }
+}
+
+/**
+ * Drop held keys whose document is gone. A key belongs to the document that
+ * received its keydown: after a navigation the old key state no longer exists,
+ * so keeping the entry would silently apply the modifier to the new page.
+ * @param {{id: number, url?: string}} tab
+ * @returns {Promise<string[]>} names that were dropped
+ */
+async function releaseStaleHeldKeys(tab) {
+  const held = heldKeysByTab.get(tab.id)
+  if (!held) return []
+  const dropped = []
+  for (const [name, entry] of [...held]) {
+    if (entry.url === undefined || entry.url === tab.url) continue
+    await sendHeldKeyUp(tab.id, name)
+    // The document that held the key is gone either way, so the entry goes.
+    untrackHeldKey(tab.id, name)
+    dropped.push(name)
+  }
+  return dropped
+}
+
+/**
+ * Release after the debugger went away: the session that held the key is gone,
+ * so one reattach is tried before giving up. Never throws — an unreleasable
+ * key stays tracked and is reported to the model.
+ * @param {number} tabId
+ */
+async function releaseHeldKeysAfterDetach(tabId) {
+  const first = await releaseHeldKeys(tabId)
+  if (first.unreleased.length === 0) return first
+  try {
+    await attachDebugger(tabId)
+  } catch {
+    return first
+  }
+  try {
+    return await releaseHeldKeys(tabId)
+  } finally {
+    await detachDebugger(tabId)
+  }
+}
+
 function watchDebuggerDetach() {
   if (debuggerDetachWatcher || !globalThis.chrome?.debugger?.onDetach) return
   debuggerDetachWatcher = true
   chrome.debugger.onDetach.addListener(source => {
     if (activeDebuggerRun && !debuggerCleanup && source.tabId !== undefined) activeDebuggerRun.attachments.delete(source.tabId)
+    if (source.tabId !== undefined && heldKeysByTab.has(source.tabId)) {
+      void releaseHeldKeysAfterDetach(source.tabId).catch(() => {})
+    }
   })
 }
 
 async function ensureDebuggerAttachment(run, tabId) {
   if (!run.active || activeDebuggerRun !== run) throw new BrowserError('DEBUGGER_RUN_ENDED', 'The agent turn ended before trusted input could run.')
+  assertCommandActive()
   watchDebuggerDetach()
   let attachment = run.attachments.get(tabId)
   if (attachment === undefined) {
@@ -891,6 +1148,7 @@ export async function endDebuggerRun() {
   const run = activeDebuggerRun
   if (!run) {
     if (debuggerCleanup) await debuggerCleanup
+    for (const tabId of [...heldKeysByTab.keys()]) await releaseHeldKeys(tabId).catch(() => {})
     return
   }
   run.active = false
@@ -899,6 +1157,8 @@ export async function endDebuggerRun() {
   const cleanup = (async () => {
     await run.started.catch(() => {})
     await Promise.allSettled([...run.operations])
+    // A held key must never survive the turn: release before detaching.
+    for (const tabId of [...heldKeysByTab.keys()]) await releaseHeldKeys(tabId).catch(() => {})
     for (const [tabId, attachment] of run.attachments) {
       const attached = await attachment.then(() => true).catch(() => false)
       if (attached) await detachDebugger(tabId)
@@ -927,6 +1187,7 @@ async function runDebuggerOperation(tabId, fn) {
  * @param {() => Promise<any>} fn
  */
 export async function withDebugger(tabId, fn) {
+  assertCommandActive()
   const run = activeDebuggerRun
   if (run?.active) {
     const operation = (async () => {
@@ -987,9 +1248,9 @@ async function glideToLabel(tab, target, options) {
 /** Dispatch a trusted left click at CSS viewport coordinates. */
 async function trustedClick(tabId, x, y, { glideMs } = {}) {
   void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: glideMs ?? 140 })
-  const base = { x, y, button: 'left', clickCount: 1 }
+  const base = { x, y, button: 'left', clickCount: 1, modifiers: heldModifierMask(tabId) }
   await dialogManager.racePending(tabId, (async () => {
-    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0, modifiers: base.modifiers })
     await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
     await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
   })())
@@ -1001,26 +1262,26 @@ async function trustedClick(tabId, x, y, { glideMs } = {}) {
  */
 async function docsTrustedClick(tabId, x, y) {
   void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: 220 })
-  const base = { x, y, button: 'left', clickCount: 1 }
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+  const base = { x, y, button: 'left', clickCount: 1, modifiers: heldModifierMask(tabId) }
+  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0, modifiers: base.modifiers })
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
 }
 
 async function docsTrustedHover(tabId, x, y) {
   void agentCursor.moveTo(tabId, x, y, { maxMs: 220 })
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0, modifiers: heldModifierMask(tabId) })
 }
 
 /** Revalidate after hover, then dispatch or settle the complete trusted click. */
 async function roleTrustedClick(tabId, x, y, hooks = {}) {
   void agentCursor.moveTo(tabId, x, y, { press: true, maxMs: 140 })
-  const base = { x, y, button: 'left', clickCount: 1 }
+  const base = { x, y, button: 'left', clickCount: 1, modifiers: heldModifierMask(tabId) }
   const release = () => chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
   let pressed = false
   let released = false
   try {
-    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 })
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0, modifiers: base.modifiers })
     if (await hooks.beforePress?.() === false) throw new BrowserError('ROLE_CLICK_STALE_TARGET', 'The role target changed after hover')
     pressed = true
     hooks.onPress?.()
@@ -1048,7 +1309,7 @@ async function trustedWheel(tabId, x, y, deltaX, deltaY) {
     y,
     deltaX,
     deltaY,
-    modifiers: 0,
+    modifiers: heldModifierMask(tabId),
   })
 }
 
@@ -1432,6 +1693,7 @@ async function labelAllFrames(tabId, limit) {
         text: label.text,
         ...(label.popup === true ? { popup: true } : {}),
         ...(label.dialog === true ? { dialog: true } : {}),
+        ...(label.hasPopup === true ? { hasPopup: true } : {}),
       })
     }
     for (const label of data.labels) {
@@ -1623,6 +1885,12 @@ export function pageMetrics() {
   const active = document.activeElement
   const layout = (() => {
     const items = []
+    const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary'])
+    const interactiveRoles = new Set([
+      'button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+      'tab', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'textbox',
+      'searchbox', 'spinbutton', 'slider', 'treeitem',
+    ])
     const nodes = document.querySelectorAll('a[href],button,input,select,textarea,summary,[role],[contenteditable]:not([contenteditable="false"]),[onclick],[tabindex]:not([tabindex="-1"]),canvas,iframe')
     let reads = 0
     for (const node of nodes) {
@@ -1635,8 +1903,19 @@ export function pageMetrics() {
       // control, and the key only has to be stable across two views.
       const raw = String(node.textContent ?? '').trim() || String(node.getAttribute?.('aria-label') ?? '')
       const text = raw.slice(0, 256).replace(/\s+/gu, ' ').trim().slice(0, 64)
+      const tag = node.tagName.toLowerCase()
+      const role = String(node.getAttribute?.('role') ?? '').trim().toLowerCase()
+      const ce = node.getAttribute?.('contenteditable')
+      const ti = node.getAttribute?.('tabindex')
+      const actionable = interactiveTags.has(tag)
+        || interactiveRoles.has(role)
+        || (ce !== null && ce !== undefined && ce !== 'false')
+        || node.hasAttribute?.('onclick') === true
+        || (ti !== null && ti !== undefined && ti !== '' && ti !== '-1')
       items.push({
-        tag: node.tagName.toLowerCase(),
+        tag,
+        ...(role ? { role } : {}),
+        actionable,
         text,
         x: Math.round(rect.left),
         y: Math.round(rect.top),
@@ -1646,11 +1925,20 @@ export function pageMetrics() {
     }
     return items
   })()
+  const surfaces = []
+  for (const candidate of document.querySelectorAll('canvas,video,iframe')) {
+    if (surfaces.length >= 8) break
+    const box = candidate.getBoundingClientRect()
+    if (box.width < 24 || box.height < 24) continue
+    if (box.bottom < 1 || box.right < 1 || box.top > vh - 1 || box.left > vw - 1) continue
+    surfaces.push({ kind: candidate.tagName.toLowerCase(), x: Math.round(box.left), y: Math.round(box.top), w: Math.round(box.width), h: Math.round(box.height) })
+  }
   return {
     title: document.title,
     url: location.href,
     timeOrigin: performance.timeOrigin,
     readyState: document.readyState,
+    surfaces,
     fingerprint: {
       url: location.href,
       title: document.title,
@@ -1734,6 +2022,34 @@ export async function labelPage(limit) {
     idsByElement: new WeakMap(),
     byId: new Map(),
     infoById: new Map(),
+  }
+  // Every page-context label miss classifies itself through this one function,
+  // so the model is never told "not in the current view" for an id this context
+  // never produced, an id whose element was pruned, or an id that names a
+  // control in another frame. It lives on globalThis because page functions are
+  // serialized alone and cannot reference module helpers. Message only: the
+  // refusal itself stays fail-closed.
+  globalThis.__crazyagentDescribeUnknownLabel = label => {
+    const id = Number(label)
+    const maxAssigned = Math.max(0, (Number(state.nextId) || 1) - 1)
+    // A miss on a non-numeric key must never be described as a pruned id.
+    const resolvesNumerically = state.byId instanceof Map && state.byId.has(id)
+    const recorded = !resolvesNumerically && state.infoById instanceof Map ? state.infoById.get(id) : undefined
+    const frameId = Math.floor(id / 100_000)
+    if (maxAssigned === 0 && !recorded) {
+      return `Label ${label} was never assigned: this frame context has handed out no labels yet (it may have navigated or reloaded since the id was issued). Take a fresh view and use one of its labels.`
+    }
+    if (frameId > 0 && id > maxAssigned) {
+      return `Label ${label} was not assigned by this frame context (its ids are 1..${maxAssigned}); ids of that size name controls in subframe ${frameId} (${frameId}*100000+n), so this id belongs to another frame context. Use a label from the current view.`
+    }
+    if (!Number.isFinite(id) || id < 1 || id > maxAssigned) {
+      return `Label ${label} was never assigned by this page context; the ids it has assigned are 1..${maxAssigned}. No fresh view can resolve it: use a label from the current view, or browser_click_at with screenshot coordinates.`
+    }
+    if (recorded) {
+      const what = `${recorded.tag ?? 'element'}${recorded.text ? ` ${JSON.stringify(String(recorded.text).slice(0, 60))}` : ''}`
+      return `Label ${label} (${what}) was assigned by this page context, but its element is gone and the id was pruned; a re-rendered replacement gets a new id. Take a fresh view and use a current label.`
+    }
+    return `Label ${label} is not in the current view. Take a fresh screenshot to get current labels.`
   }
   const labelRole = el => {
     const explicit = el.getAttribute?.('role')
@@ -1969,22 +2285,32 @@ export async function labelPage(limit) {
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.matches(':disabled')
     const role = labelRole(el)
     const text = labelText(el)
-    const OVERLAY_SELECTOR = '[role="menu"],[role="listbox"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.docos-anchoreddocoview,.docos-stream-view,.kix-commentoverlayrenderer-normal,.docs-side-sheet,[role="complementary"]'
+    const OVERLAY_SELECTOR = '[role="menu"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.docos-anchoreddocoview,.docos-stream-view,.kix-commentoverlayrenderer-normal,.docs-side-sheet,[role="complementary"]'
+    const CHROME_BAR_SELECTOR = '[role="menubar"],[role="toolbar"],.goog-toolbar,#docs-toolbar,.docs-toolbar-wrapper'
     let popup = false
     let dialog = false
     let inChromeBar = false
+    let inListbox = false
+    let hasPopup = role === 'combobox'
+      || (typeof el.getAttribute === 'function' && Boolean(el.getAttribute('aria-haspopup')) && el.getAttribute('aria-haspopup') !== 'false')
     for (let cur = el, depth = 0; depth < 32 && cur; depth += 1, cur = composedParent(cur)) {
       if (typeof cur.matches === 'function') {
+        if (depth <= 2 && !hasPopup && typeof cur.getAttribute === 'function') {
+          const hp = cur.getAttribute('aria-haspopup')
+          if (hp && hp !== 'false') hasPopup = true
+        }
         if (cur.matches('[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"]')) {
           popup = true
           dialog = true
           break
         }
         if (cur.matches(OVERLAY_SELECTOR)) { popup = true; break }
-        if (cur.matches('[role="menubar"],[role="toolbar"]')) { inChromeBar = true; break }
+        if (cur.matches('[role="listbox"]')) { inListbox = true; continue }
+        if (cur.matches(CHROME_BAR_SELECTOR)) { inChromeBar = true; break }
       }
     }
-    if (!popup && !inChromeBar && (role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'option' || role === 'dialog' || role === 'alertdialog' || role === 'listbox' || role === 'menu')) {
+    if (!popup && !inChromeBar && inListbox) popup = true
+    if (!popup && !inChromeBar && !hasPopup && (role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'option' || role === 'dialog' || role === 'alertdialog' || role === 'listbox' || role === 'menu')) {
       popup = true
       if (role === 'dialog' || role === 'alertdialog') dialog = true
     }
@@ -1995,6 +2321,7 @@ export async function labelPage(limit) {
       disabled,
       ...(popup ? { popup: true } : {}),
       ...(dialog ? { dialog: true } : {}),
+      ...(hasPopup ? { hasPopup: true } : {}),
     })
     if (editableOnly) editableLabelCount += 1
     labels.push({
@@ -2005,6 +2332,7 @@ export async function labelPage(limit) {
       disabled,
       ...(popup ? { popup: true } : {}),
       ...(dialog ? { dialog: true } : {}),
+      ...(hasPopup ? { hasPopup: true } : {}),
       x: Math.round(rect.left),
       y: Math.round(rect.top),
       w: Math.round(rect.width),
@@ -2093,6 +2421,12 @@ export async function labelPage(limit) {
   // baseline every skipped-view action is compared against.
   const layout = (() => {
     const items = []
+    const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary'])
+    const interactiveRoles = new Set([
+      'button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+      'tab', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'textbox',
+      'searchbox', 'spinbutton', 'slider', 'treeitem',
+    ])
     const nodes = document.querySelectorAll('a[href],button,input,select,textarea,summary,[role],[contenteditable]:not([contenteditable="false"]),[onclick],[tabindex]:not([tabindex="-1"]),canvas,iframe')
     let reads = 0
     for (const node of nodes) {
@@ -2105,8 +2439,19 @@ export async function labelPage(limit) {
       // control, and the key only has to be stable across two views.
       const raw = String(node.textContent ?? '').trim() || String(node.getAttribute?.('aria-label') ?? '')
       const text = raw.slice(0, 256).replace(/\s+/gu, ' ').trim().slice(0, 64)
+      const tag = node.tagName.toLowerCase()
+      const role = String(node.getAttribute?.('role') ?? '').trim().toLowerCase()
+      const ce = node.getAttribute?.('contenteditable')
+      const ti = node.getAttribute?.('tabindex')
+      const actionable = interactiveTags.has(tag)
+        || interactiveRoles.has(role)
+        || (ce !== null && ce !== undefined && ce !== 'false')
+        || node.hasAttribute?.('onclick') === true
+        || (ti !== null && ti !== undefined && ti !== '' && ti !== '-1')
       items.push({
-        tag: node.tagName.toLowerCase(),
+        tag,
+        ...(role ? { role } : {}),
+        actionable,
         text,
         x: Math.round(box.left),
         y: Math.round(box.top),
@@ -2128,6 +2473,7 @@ export async function labelPage(limit) {
       disabled: info.disabled === true || element.disabled === true || element.getAttribute('aria-disabled') === 'true',
       ...(info.popup === true ? { popup: true } : {}),
       ...(info.dialog === true ? { dialog: true } : {}),
+      ...(info.hasPopup === true ? { hasPopup: true } : {}),
     })
   }
   return {
@@ -2178,9 +2524,18 @@ export async function labelPage(limit) {
 async function selectOption(label, wanted) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (el.tagName.toLowerCase() !== 'select') {
-    return { ok: false, code: 'NOT_SELECT', message: `Label ${label} is a ${el.tagName.toLowerCase()}, not a select.` }
+    return { ok: false, code: 'NOT_SELECT', message: `Label ${label} is a <${el.tagName.toLowerCase()}>; browser_select_option requires a native <select>. Use browser_type for input/textarea fields or browser_click for custom dropdown controls.` }
   }
   const normalize = value => String(value ?? '').replace(/\s+/gu, ' ').trim().toLowerCase()
   const target = normalize(wanted)
@@ -2220,7 +2575,16 @@ async function selectOption(label, wanted) {
 async function hoverLabelled(label, options) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   const info = state?.infoById?.get(label) ?? {}
   const vw = window.innerWidth
@@ -2621,7 +2985,14 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
   if (!el) {
-    return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view. Take a fresh screenshot to get current labels.` }
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
   }
   if (!el.isConnected) {
     return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists on the page. Take a fresh screenshot.` }
@@ -2936,7 +3307,16 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
 async function typeLabelled(label, text, mode) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   const tag = el.tagName.toLowerCase()
   const type = (el.type || '').toLowerCase()
@@ -3067,7 +3447,16 @@ async function typeLabelled(label, text, mode) {
 async function ensureEditableFocus(label, fallbackResolve = false) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   let target = el
   if (fallbackResolve && el.isContentEditable !== true) {
@@ -3140,7 +3529,16 @@ function waitEditableFrame() {
 async function prepareLabelledTyping(label, mode) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
   if (typeof el.focus === 'function') el.focus({ preventScroll: true })
@@ -3393,17 +3791,116 @@ function syntheticKeyPage(key, code, keyCode, modifiers) {
  * Poll page conditions until they all hold or the budget expires. Self-contained
  * page function. `ms` is fulfilled by the caller's page-side delay, so it only
  * has to be reported, not waited for again.
- * @param {{text: string|null, url: string|null, idle: boolean}} conditions
+ *
+ * `idle` is a quiet window, not proof that a response finished: the DOM must
+ * have been still for `idleMs` (default 1000ms, clamped to 300..3000 and to the
+ * observation budget), no fetch/XHR started during this wait may still be in
+ * flight, and the document must have finished loading. A stream that began
+ * before this wait is only visible through its DOM mutations.
+ * @param {{text: string|null, url: string|null, idle: boolean, idleMs?: number}} conditions
  * @param {number} timeoutMs
  */
 export async function waitForConditionsPage(conditions, timeoutMs) {
   const started = performance.now()
   const deadline = started + Math.max(0, Number(timeoutMs) || 0)
-  let lastMutationAt = performance.now()
+  const idle = conditions.idle === true
+  const requestedQuietMs = Math.floor(Number(conditions.idleMs))
+  const wantedQuietMs = Number.isFinite(requestedQuietMs) && requestedQuietMs > 0
+    ? Math.min(3_000, requestedQuietMs)
+    : 1_000
+  // A quiet window longer than the observation budget can never be proven, so
+  // cap it (never below the historical 300ms floor) instead of never resolving.
+  const quietMs = idle
+    ? Math.max(300, Math.min(wantedQuietMs, Math.max(300, (Number(timeoutMs) || 0) - 200)))
+    : 0
+  let lastActivityAt = performance.now()
   let observer
-  if (conditions.idle === true) {
-    observer = new MutationObserver(() => { lastMutationAt = performance.now() })
-    observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+  let resourceObserver
+  const restores = []
+  const activeXhr = new Set()
+  let inflightFetch = 0
+  const markActivity = () => { lastActivityAt = performance.now() }
+  if (idle) {
+    if (typeof MutationObserver === 'function') {
+      try {
+        observer = new MutationObserver(markActivity)
+        observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+      } catch {
+        observer = undefined
+      }
+    }
+    // Network activity that starts while this wait runs keeps the page busy, so
+    // a streaming fetch/XHR is not reported as settled between tokens. Both
+    // wrappers are removed again before this function returns.
+    const scope = typeof window !== 'undefined' ? window : globalThis
+    const patch = (target, key, wrap) => {
+      try {
+        if (!target || typeof target[key] !== 'function') return
+        const original = target[key]
+        const hadOwn = Object.prototype.hasOwnProperty.call(target, key)
+        target[key] = wrap(original)
+        restores.push(() => {
+          try {
+            if (hadOwn) target[key] = original
+            else delete target[key]
+          } catch {}
+        })
+      } catch {}
+    }
+    patch(scope, 'fetch', original => function (...args) {
+      inflightFetch += 1
+      markActivity()
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        inflightFetch = Math.max(0, inflightFetch - 1)
+        markActivity()
+      }
+      let result
+      try {
+        result = original.apply(this, args)
+      } catch (error) {
+        done()
+        throw error
+      }
+      return Promise.resolve(result).then(value => { done(); return value }, error => { done(); throw error })
+    })
+    patch(scope.XMLHttpRequest?.prototype, 'send', original => function (...args) {
+      activeXhr.add(this)
+      markActivity()
+      try {
+        this.addEventListener?.('loadend', () => { activeXhr.delete(this); markActivity() }, { once: true })
+      } catch {}
+      return original.apply(this, args)
+    })
+    try {
+      if (typeof PerformanceObserver === 'function') {
+        resourceObserver = new PerformanceObserver(list => {
+          for (const entry of list.getEntries?.() ?? []) {
+            const at = Number(entry?.responseEnd) || Number(entry?.startTime) || 0
+            if (at > lastActivityAt) lastActivityAt = at
+          }
+        })
+        resourceObserver.observe({ type: 'resource', buffered: true })
+      }
+    } catch {
+      resourceObserver = undefined
+    }
+  }
+  const inflightRequests = () => {
+    let count = inflightFetch
+    for (const xhr of activeXhr) {
+      if (!xhr || xhr.readyState === 4) activeXhr.delete(xhr)
+      else count += 1
+    }
+    return count
+  }
+  const isIdle = () => {
+    if (performance.now() - lastActivityAt < quietMs) return false
+    if (inflightRequests() > 0) return false
+    if (String(document.readyState ?? 'complete') !== 'complete') return false
+    return true
   }
   const wantedText = typeof conditions.text === 'string' ? conditions.text.toLowerCase() : null
   const wantedUrl = typeof conditions.url === 'string' ? conditions.url : null
@@ -3425,15 +3922,21 @@ export async function waitForConditionsPage(conditions, timeoutMs) {
       if (!bodyText.includes(wantedText)) return false
     }
     if (!matchUrl()) return false
-    if (conditions.idle === true && performance.now() - lastMutationAt < 300) return false
+    if (idle && !isIdle()) return false
     return true
   }
-  let found = check()
-  while (!found && performance.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 100))
+  let found = false
+  try {
     found = check()
+    while (!found && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      found = check()
+    }
+  } finally {
+    try { observer?.disconnect() } catch {}
+    try { resourceObserver?.disconnect() } catch {}
+    for (const restore of restores) restore()
   }
-  observer?.disconnect()
   return { found, elapsedMs: Math.round(performance.now() - started) }
 }
 
@@ -3473,16 +3976,41 @@ function readSelection() {
  * clipboard limit.
  * @param {number} limit
  */
-function readSelectionForClipboard(limit) {
+export function readSelectionForClipboard(limit) {
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(Number(limit), 100_000) : 100_000
   const selection = window.getSelection()
   const raw = String(selection?.toString() ?? '')
-  return {
-    text: raw.slice(0, cap),
-    chars: Math.min(raw.length, cap),
-    totalChars: raw.length,
-    collapsed: selection ? selection.isCollapsed !== false : true,
+  if (raw.length > 0) {
+    return {
+      text: raw.slice(0, cap),
+      chars: Math.min(raw.length, cap),
+      totalChars: raw.length,
+      collapsed: selection ? selection.isCollapsed !== false : true,
+    }
   }
+  // Monaco-style editors (Google Apps Script) keep the selection in a hidden
+  // textarea, so window.getSelection() is empty even right after Ctrl+A and
+  // Ctrl+C (2026-12-02: copy failed with CLIPBOARD_EMPTY). Read the focused
+  // field's own selection instead. Password fields are never read.
+  const active = document.activeElement
+  const tag = String(active?.tagName ?? '').toLowerCase()
+  if (tag === 'textarea' || tag === 'input') {
+    if (tag === 'input' && String(active.type ?? '').toLowerCase() === 'password') {
+      return { text: '', chars: 0, totalChars: 0, collapsed: true }
+    }
+    const value = String(active.value ?? '')
+    const start = Number.isFinite(active.selectionStart) ? active.selectionStart : 0
+    const end = Number.isFinite(active.selectionEnd) ? active.selectionEnd : value.length
+    const picked = end > start ? value.slice(start, end) : ''
+    return {
+      text: picked.slice(0, cap),
+      chars: Math.min(picked.length, cap),
+      totalChars: picked.length,
+      collapsed: picked.length === 0,
+      fromField: true,
+    }
+  }
+  return { text: '', chars: 0, totalChars: 0, collapsed: true }
 }
 
 /**
@@ -3499,7 +4027,16 @@ function readSelectionForClipboard(limit) {
 function readLabelClipboardText(label) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view. Take a fresh screenshot.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists. Take a fresh screenshot.` }
   const tag = String(el.tagName ?? '').toLowerCase()
   const type = String(el.type ?? '').toLowerCase()
@@ -3587,7 +4124,16 @@ export function extractImageForClipboard(label) {
   if (label > 0) {
     const state = globalThis.__crazyagent
     const el = state?.byId?.get(label)
-    if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view. Take a fresh screenshot.` }
+    if (!el) {
+      const describe = globalThis.__crazyagentDescribeUnknownLabel
+      return {
+        ok: false,
+        code: 'UNKNOWN_LABEL',
+        message: typeof describe === 'function'
+          ? describe(label)
+          : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+      }
+    }
     if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists. Take a fresh screenshot.` }
     const tag = String(el.tagName ?? '').toLowerCase()
     if (tag === 'img') return describeImg(el)
@@ -3664,7 +4210,16 @@ async function syntheticDrag(fromX, fromY, toX, toY) {
 function focusTypingTarget(label, mode) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
-  if (!el) return { ok: false, code: 'UNKNOWN_LABEL', message: `Label ${label} is not in the current view.` }
+  if (!el) {
+    const describe = globalThis.__crazyagentDescribeUnknownLabel
+    return {
+      ok: false,
+      code: 'UNKNOWN_LABEL',
+      message: typeof describe === 'function'
+        ? describe(label)
+        : `Label ${label} cannot be resolved: this frame context has no label state from the current labelling pass (it may have navigated, reloaded, or never been labelled). Take a fresh view and use one of its labels.`,
+    }
+  }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
   const TYPING_SELECTOR = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
   const typingTarget = node => {
@@ -4815,6 +5370,28 @@ async function clipboardImageFromBlob(blob, maxDim = CLIPBOARD_IMAGE_MAX_DIM) {
  * @param {ReturnType<typeof parseScreenshotArgs>} [captureRequest]
  * @param {{afterCoordAction?: boolean}} [overlayOptions]
  */
+/**
+ * Capture a viewport image for a pixel comparison only. Nothing is stored as a
+ * view, a coordinate basis, or a model-visible view id, because the caller asked
+ * for no image and must never be left aiming at a capture it never saw.
+ * @param {chrome.tabs.Tab} tab
+ * @param {import('./protocol.js').Settings} settings
+ */
+async function capturePixelComparisonView(tab, settings) {
+  const windowId = await getWindowId()
+  const quality = Number(settings.quality) || 72
+  const maxWidth = Number(settings.captureWidth) || 1280
+  const captured = await agentCursor.whileHidden(tab.id, () => captureViewportImage(windowId, tab, quality))
+  const { clean: _clean, coordGrid: _coordGrid, ...image } = await compressDataUrl(captured.dataUrl, maxWidth, quality, {})
+  const metrics = await runInTab(tab.id, pageMetrics, [])
+  return {
+    image,
+    viewport: metrics.viewport,
+    tab: { id: tab.id, url: metrics.url || tab.url || '' },
+    timeOrigin: metrics.timeOrigin,
+  }
+}
+
 async function snapshot(detail, settings, retried = false, delayMs = 0, captureRequest, overlayOptions) {
   const request = captureRequest ?? { scope: 'viewport', space: 'image', toClipboard: false }
   const started = performance.now()
@@ -5136,7 +5713,10 @@ function scrollFor(tab, metrics) {
  */
 export function deriveLayoutShiftOutcome(stored, metrics) {
   const shift = compareLayoutFingerprints(stored?.fingerprint?.layout, metrics?.fingerprint?.layout)
-  if (!shift.layoutChanged && !shift.structural) return { layoutChanged: false }
+  // A passive clock or status pill that only rewrites its own text in place
+  // leaves every actionable control unchanged, so it is not stale coordinates;
+  // an actionable control changing identity (e.g. Cancel -> Delete) still is.
+  if (!shift.layoutChanged && !shift.geometryChanged && !shift.actionableChanged) return { layoutChanged: false }
   const px = Math.max(Math.abs(shift.maxDy), Math.abs(shift.maxDx))
   const detail = shift.layoutChanged
     ? `${shift.movedCount} control(s) moved up to ${px}px`
@@ -5148,6 +5728,8 @@ export function deriveLayoutShiftOutcome(stored, metrics) {
       maxDy: shift.maxDy,
       movedCount: shift.movedCount,
       structural: shift.structural,
+      geometryChanged: shift.geometryChanged,
+      actionableChanged: shift.actionableChanged,
     },
     layoutNote: `layout changed since your last view (${detail}): screenshot coordinates from that view are stale — take a fresh view before the next coordinate action.`,
   }
@@ -5175,7 +5757,8 @@ function fingerprintChanged(before, after) {
  */
 function deriveFingerprintOutcome(stored, metrics) {
   const changed = fingerprintChanged(stored?.fingerprint, metrics?.fingerprint)
-  return { changed, signals: changed ? ['fingerprint-changed'] : [] }
+  const canvasUnmeasured = !changed && metrics?.surfaces?.some(surface => surface.kind === 'canvas')
+  return { changed: canvasUnmeasured ? null : changed, signals: changed ? ['fingerprint-changed'] : [] }
 }
 
 /**
@@ -5453,9 +6036,10 @@ function storeCompactView(tab, metrics, labels) {
   const scrolled = Math.abs((after?.y ?? 0) - (before?.y ?? 0)) > 40 || Math.abs((after?.x ?? 0) - (before?.x ?? 0)) > 40
   const resized = Math.abs((beforeViewport.width ?? 0) - (metrics.viewport?.width ?? 0)) > 1
     || Math.abs((beforeViewport.height ?? 0) - (metrics.viewport?.height ?? 0)) > 1
-  if (canvasEditorForUrl(tab?.url) || scrolled || resized || layout.layoutChanged || layout.structural) {
-    if (scrolled || resized || layout.layoutChanged || layout.structural) {
-      recordImageInvalidation(tab, layout.layoutChanged || layout.structural ? 'layout' : scrolled ? 'scroll' : 'resize', layout)
+  const layoutDrifted = layout.layoutChanged || layout.geometryChanged || layout.actionableChanged
+  if (canvasEditorForUrl(tab?.url) || scrolled || resized || layoutDrifted) {
+    if (scrolled || resized || layoutDrifted) {
+      recordImageInvalidation(tab, layoutDrifted ? 'layout' : scrolled ? 'scroll' : 'resize', layout)
     }
     delete stored.image
     imageBasesByTab.delete(tab.id)
@@ -5557,6 +6141,49 @@ async function buildActionView(tab, settings, requested, options = {}) {
   if (stored?.image?.data) payload.basisViewId = stored.viewId
   storeCompactView(tab, labelled.metrics, labelled.labels)
   return { mode: 'compact', payload }
+}
+
+/**
+ * Bounded settle between the last batch action and the single final view.
+ *
+ * The batch captures exactly one view for every action it ran, so a view taken
+ * the instant the last action returns photographs whatever the page is still
+ * doing: a navigation the action started, or a CSS exit animation that has
+ * removed its overlay but not finished fading it. Both mislead the follow-up
+ * action. This waits for the navigation to finish loading and then for a short
+ * DOM-quiet window, and it never waits past its ceilings. It only delays the
+ * capture: every stale-view, layout-shift, and image-basis guard in
+ * buildBatchView still runs unchanged on the settled page.
+ * @param {chrome.tabs.Tab} tab
+ * @param {number} windowId
+ * @returns {Promise<{settled: boolean, waitedMs: number, reason?: string, navigationWaitedMs?: number}>}
+ */
+async function settleBeforeBatchView(tab, windowId) {
+  // A pending dialog is reported by buildBatchView itself; settling around it
+  // would only delay that report.
+  if (dialogManager.pending(tab.id)) return { settled: false, waitedMs: 0, reason: 'dialog-pending' }
+  const started = performance.now()
+  const current = await chrome.tabs.get(tab.id).catch(() => undefined)
+  const loading = value => value?.status === 'loading'
+    || (typeof value?.pendingUrl === 'string' && value.pendingUrl.length > 0)
+  let navigationWaitedMs
+  if (current !== undefined && loading(current)) {
+    const navigationStarted = performance.now()
+    await waitForTabComplete(tab.id, windowId, BATCH_SETTLE_NAVIGATION_MS).catch(() => {})
+    navigationWaitedMs = Math.round(performance.now() - navigationStarted)
+  }
+  const quiet = await runInTab(
+    tab.id,
+    settleQuietWindowPage,
+    [BATCH_SETTLE_QUIET_MS, BATCH_SETTLE_MAX_MS],
+    BATCH_SETTLE_MAX_MS + 1_000,
+  ).catch(() => undefined)
+  return {
+    settled: quiet?.settled === true,
+    ...(quiet === undefined ? { reason: 'settle-unavailable' } : {}),
+    waitedMs: Math.round(performance.now() - started),
+    ...(navigationWaitedMs === undefined ? {} : { navigationWaitedMs }),
+  }
 }
 
 /**
@@ -5786,6 +6413,9 @@ export function resolveCanvasActionView(tab, requested, context = {}) {
   if (context.op === 'click' && context.navigated !== true) {
     const target = context.target
     if (target?.popup === true || (Number(target?.frameId) || 0) !== 0) {
+      // A popup/dropdown trigger (aria-haspopup or combobox) opens new menu
+      // options whose labels are hidden by view:"none"; keep at least compact.
+      if (requested === 'none' && target?.hasPopup === true) return 'compact'
       return requested
     }
   }
@@ -5816,6 +6446,10 @@ const DIALOG_BATCH_EDIT_KEYS = new Set([
 ])
 
 function isSafeDialogBatchKey(rawArgs) {
+  // A held or repeated key can outlive the dialog it was typed into, so the
+  // dialog-anchored canvas batch keeps press-and-release keys only.
+  if (rawArgs?.action !== undefined && rawArgs.action !== 'press') return false
+  if (rawArgs?.hold_ms !== undefined || rawArgs?.repeat !== undefined) return false
   const rawKey = typeof rawArgs?.key === 'string' ? rawArgs.key.trim() : ''
   if (!rawKey) return false
   const explicitMods = Array.isArray(rawArgs?.modifiers)
@@ -6168,6 +6802,17 @@ async function readText(settings, scope, offset, maxChars) {
   }
 }
 
+export function shouldCaptureAutoView(metrics, labelCount) {
+  const { width, height } = metrics?.viewport ?? {}
+  if (!(width > 0 && height > 0) || labelCount > 8) return false
+  return (metrics.surfaces ?? []).some(surface => {
+    if (surface.kind !== 'canvas') return false
+    const visibleWidth = Math.max(0, Math.min(width, surface.x + surface.w) - Math.max(0, surface.x))
+    const visibleHeight = Math.max(0, Math.min(height, surface.y + surface.h) - Math.max(0, surface.y))
+    return visibleWidth * visibleHeight >= width * height * 0.5
+  })
+}
+
 async function autoView(settings) {
   const started = performance.now()
   const windowId = await getWindowId()
@@ -6182,6 +6827,7 @@ async function autoView(settings) {
   if (current.id !== tab.id || current.url !== tab.url) {
     throw new BrowserError('STALE_TAB', 'The active tab changed during auto view; retry the view before acting')
   }
+  if (shouldCaptureAutoView(metrics, labelled.labels.length)) return snapshot('normal', settings)
   return {
     op: 'auto_view',
     view: 'compact',
@@ -6397,7 +7043,7 @@ export async function searchPlaces(args = {}, api = chrome) {
         }
       } else {
         const maxResults = Math.min(100, Math.max(request.limit * 4, 20))
-        items = await api.history.search({ text: request.query, maxResults })
+        items = await api.history.search({ text: request.query, maxResults, startTime: 0 })
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -6521,16 +7167,39 @@ async function activateTab(settings, tabId, query) {
     const timer = setTimeout(finish, 400)
     chrome.tabs.onActivated.addListener(listener)
   })
-  const active = await getActiveTab(windowId)
+  // A transient download tab can steal the activation for a moment (2026-12-02:
+  // browser_switch_tab failed with ACTIVATE_FAILED when a second download tab
+  // opened). Settle briefly before declaring failure.
+  let active = await getActiveTab(windowId)
+  for (let attempt = 0; active.id !== id && attempt < 3; attempt += 1) {
+    await chrome.tabs.update(id, { active: true }).catch(() => {})
+    await sleep(120)
+    active = await getActiveTab(windowId)
+  }
   if (active.id !== id) throw new BrowserError('ACTIVATE_FAILED', `Chrome did not activate tab ${id}`)
   if (target.discarded) await waitForTabComplete(id, windowId, 2_000)
   await prepareDebuggerRunTab(id).catch(() => {})
+  const queryFacts = requestedQuery === undefined ? {} : { requestedQuery, matchCount, matchScore }
+  if (isProtectedUrl(active.url)) {
+    // The switch worked; only the capture is impossible. Returning the tab facts
+    // beats failing the whole call with PROTECTED_PAGE (transient about:blank
+    // download tabs, PDF and extension viewers).
+    return {
+      op: 'tabs.activate',
+      requestedTabId: id,
+      tab: { id: active.id, title: active.title ?? '', url: active.url ?? '', status: active.status },
+      view: 'none',
+      protectedPage: true,
+      note: 'The tab is active, but Chrome blocks screenshots and scripts on it (about:blank, a PDF or extension viewer, or a browser page), so no view was captured. Inspect it with browser_tabs, or navigate it to a normal website.',
+      ...queryFacts,
+    }
+  }
   const shot = await snapshot('normal', settings)
   return {
     ...shot,
     op: 'tabs.activate',
     requestedTabId: id,
-    ...(requestedQuery === undefined ? {} : { requestedQuery, matchCount, matchScore }),
+    ...queryFacts,
   }
 }
 
@@ -7193,6 +7862,10 @@ async function click(settings, args) {
     expectSession.context.pageTextFrameId = target.frameId
     expectSession.context.expectEvidence.text_landed = { before: await readActionPageText(tab, expectSession.expectation.text_landed, target.frameId) }
   }
+  // Whether a press actually reached the page. A stale-label refusal before any
+  // press may be retried once by signature; one after a press must never be
+  // replayed, because the first press may already have acted.
+  let pressDispatched = false
   const clickOnce = async labelTarget => {
     const guardArgs = confirmGuardActive ? [CONFIRM_GUARD_PATTERN] : []
     const handleClickError = async (error, fallbackLabelText) => {
@@ -7209,7 +7882,7 @@ async function click(settings, args) {
       throw error
     }
     let prepared
-    let pressDispatched = false
+    pressDispatched = false
     let needSyntheticFallback = false
     try {
       const trustedResult = await withDebugger(tab.id, async () => {
@@ -7278,6 +7951,7 @@ async function click(settings, args) {
     if (prepared?.obsToken && !pressDispatched) {
       await runInFrame(tab.id, labelTarget.frameId, clickLabelled, [labelTarget.localId, null, { phase: 'abort', obsToken: prepared.obsToken }], 400).catch(() => {})
     }
+    pressDispatched = true
     await glideToLabel(tab, labelTarget, { press: true })
     try {
       return await runInFrame(
@@ -7298,7 +7972,25 @@ async function click(settings, args) {
   // reported as this click changing the page. The stored view is still compared
   // separately for the stale-coordinate warning.
   const layoutBaseline = await runInTab(tab.id, pageMetrics, []).catch(() => undefined)
-  const result = await clickOnce(target)
+  let result = await clickOnce(target)
+  let reResolved
+  // A re-render (virtualized rows in Gmail/Calendar, SPA route swaps) detaches
+  // the labelled element and hands the replacement a new id. When nothing was
+  // pressed yet, the recorded signature may be resolved once against a fresh
+  // label pass on the same page; a weak or ambiguous signature keeps the
+  // original refusal, and a press that already happened is never replayed.
+  if (result && typeof result === 'object' && result.ok === false && !pressDispatched && isRecoverableLabelCode(result.code)) {
+    const recovered = await recoverStaleLabel(tab, target, beforeUrl)
+    if (recovered.recovered) {
+      if (recovered.recovered.label !== label) {
+        reResolved = { from: label, to: recovered.recovered.label, ...recovered.recovered.signature }
+      }
+      if (expectSession.expectation?.text_landed !== undefined) {
+        expectSession.context.pageTextFrameId = recovered.recovered.frameId
+      }
+      result = await clickOnce(recovered.recovered)
+    }
+  }
   // A frame destroyed mid-injection (for example a drag batch reflowing the DOM
   // around the target) can yield a null script result rather than a thrown
   // error; runInFrame only rejects undefined. Fail closed with a recoverable
@@ -7348,19 +8040,36 @@ async function click(settings, args) {
     lateModal = await runInTab(tab.id, waitForPaint, [750, LATE_MODAL_POLL_MS], LATE_MODAL_POLL_MS + 2_000).catch(() => undefined)
   }
   const __afterWait = performance.now()
-  const currentAfter = await chrome.tabs.get(tab.id).catch(() => current)
-  const navigated = (currentAfter?.url ?? '') !== beforeUrl
+  let currentAfter = await chrome.tabs.get(tab.id).catch(() => current)
+  let navigated = (currentAfter?.url ?? '') !== beforeUrl
+  const isTabLoading = t => t?.status === 'loading'
+    || (typeof t?.pendingUrl === 'string' && t.pendingUrl.length > 0 && t.pendingUrl !== beforeUrl)
+  if (!navigated && isTabLoading(currentAfter)) {
+    // Slow-TTFB servers (>2.5s before response headers) keep tab.url on the old
+    // page while Chrome is actively navigating. Give one bounded extra window
+    // before capturing so working clicks are not reported as NO VISIBLE CHANGE.
+    await waitForTabComplete(tab.id, windowId, 2_500)
+    currentAfter = await chrome.tabs.get(tab.id).catch(() => currentAfter)
+    navigated = (currentAfter?.url ?? '') !== beforeUrl
+  }
+  const navigationPending = !navigated && isTabLoading(currentAfter)
+  const pendingUrl = navigationPending && typeof currentAfter?.pendingUrl === 'string' && currentAfter.pendingUrl.length > 0
+    ? currentAfter.pendingUrl
+    : undefined
   const pendingNavigation = result.pendingNavigation === true
-  const baseChanged = pendingNavigation ? navigated : result.changed === true
+  const baseChanged = navigationPending ? null : (pendingNavigation ? navigated : result.changed === true)
+  const canvasUnmeasured = layoutBaseline?.surfaces?.some(surface => surface.kind === 'canvas') === true
   const signals = Array.isArray(result.signals) ? result.signals : []
   if (batchDepth > 0) {
     const inner = {
-      changed: baseChanged,
+      changed: baseChanged === false && canvasUnmeasured ? null : baseChanged,
       signals,
       clicked: result.clicked,
       navigated,
+      ...(navigationPending ? { navigationPending: true, ...(pendingUrl ? { pendingUrl } : {}) } : {}),
       scrolledIntoView,
       ...(clickScroll ? { scroll: clickScroll } : {}),
+      ...(reResolved ? { reResolved } : {}),
       ...(Array.isArray(result.newText) ? { newText: result.newText } : {}),
     }
     inner._actionEvidence = await finishActionExpect(expectSession, tab, inner)
@@ -7378,11 +8087,13 @@ async function click(settings, args) {
   }
   const storedBefore = lastViewByTab.get(activeTab.id)
   const __beforeView = performance.now()
-  const { payload, mode } = await buildActionView(activeTab, settings, viewMode, { changed: baseChanged || openedNewTab, signals, layoutBaseline })
+  const { payload, mode } = await buildActionView(activeTab, settings, viewMode, { changed: openedNewTab ? true : baseChanged, signals, layoutBaseline })
   const viewMs = Math.round(performance.now() - __beforeView)
-  const initialChanged = mode === 'full' && pendingNavigation
-    ? clickNavigated || (payload.tab?.title ?? '') !== (tab.title ?? '')
-    : (payload.changed ?? (baseChanged || openedNewTab))
+  const initialChanged = navigationPending && !openedNewTab
+    ? null
+    : mode === 'full' && pendingNavigation
+      ? clickNavigated || (payload.tab?.title ?? '') !== (tab.title ?? '')
+      : (payload.changed ?? (openedNewTab ? true : baseChanged))
   const initialSignals = mode === 'full'
     ? signals
     : (Array.isArray(payload.signals) ? payload.signals : [])
@@ -7401,7 +8112,10 @@ async function click(settings, args) {
     labelsDelta: payload.labelsDelta,
     layoutChanged: fullActionShift?.layoutChanged === true,
   })
-  const changed = reconciled.changed
+  const stillNavigationPending = navigationPending && !clickNavigated
+  const changed = stillNavigationPending
+    ? null
+    : (reconciled.changed === false && canvasUnmeasured ? null : reconciled.changed)
   // Keep the page-scroll metadata from the view and add the click's own scroll
   // delta, so the provider can report fromY/toY/dy without losing y/maxY/atTop.
   const resultScroll = clickScroll
@@ -7415,8 +8129,10 @@ async function click(settings, args) {
     changed,
     signals: reportedSignals,
     navigated: clickNavigated,
+    ...(stillNavigationPending ? { navigationPending: true, ...(pendingUrl ? { pendingUrl } : {}) } : {}),
     ...(resultScroll ? { scroll: resultScroll } : {}),
     scrolledIntoView,
+    ...(reResolved ? { reResolved } : {}),
     clickMs: Math.round(performance.now() - started),
     clickTimings: {
       ...result.timings,
@@ -7499,7 +8215,7 @@ async function hover(settings, args) {
       }
       void agentCursor.moveTo(tab.id, topX, topY, { maxMs: 140 })
       await chrome.debugger.sendCommand({ tabId: tab.id }, 'Input.dispatchMouseEvent', {
-        type: 'mouseMoved', x: topX, y: topY, button: 'none', clickCount: 0,
+        type: 'mouseMoved', x: topX, y: topY, button: 'none', clickCount: 0, modifiers: heldModifierMask(tab.id),
       })
       dispatchedTrusted = true
       await pauseInTab(tab.id, 220)
@@ -7689,23 +8405,40 @@ async function dispatchTrustedMoveToEnd(tabId) {
  * cleanly without triggering Enter-to-send.
  * @param {number} tabId
  * @param {string} text
- * @param {{multilineKey?: 'shift-enter'|'raw'}} [options]
+ * @param {{multilineKey?: 'shift-enter'|'raw', onInput?: () => void}} [options]
  */
-async function dispatchTrustedText(tabId, text, { multilineKey = 'shift-enter' } = {}) {
+async function dispatchTrustedText(tabId, text, { multilineKey = 'shift-enter', onInput } = {}) {
   if (typeof text !== 'string' || text.length === 0) return
-  if (multilineKey === 'shift-enter' && /[\r\n]/u.test(text)) {
-    const lines = splitTextForTrustedInput(text)
-    for (let index = 0; index < lines.length; index += 1) {
-      if (index > 0) {
-        await dispatchTrustedKey(tabId, KEY_SPECS.Enter, MODIFIER_BITS.shift)
-      }
-      if (lines[index].length > 0) {
-        await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: lines[index] })
-      }
-    }
-    return
+  const signal = activeCommandSignal
+  let inputStarted = false
+  const noteInput = () => {
+    inputStarted = true
+    onInput?.()
   }
-  await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text })
+  const insert = async value => {
+    assertCommandActive(signal)
+    noteInput()
+    await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: value })
+    assertCommandActive(signal)
+  }
+  try {
+    if (multilineKey === 'shift-enter' && /[\r\n]/u.test(text)) {
+      const lines = splitTextForTrustedInput(text)
+      for (let index = 0; index < lines.length; index += 1) {
+        if (index > 0) {
+          await dispatchTrustedKey(tabId, KEY_SPECS.Enter, MODIFIER_BITS.shift, undefined, { onInput: noteInput })
+          assertCommandActive(signal)
+        }
+        if (lines[index].length > 0) await insert(lines[index])
+      }
+      return
+    }
+    await insert(text)
+  } catch (error) {
+    // A rejected CDP call or a later cancelled line cannot prove text missed.
+    if (inputStarted) error.mutationPossible = true
+    throw error
+  }
 }
 
 /**
@@ -7807,20 +8540,26 @@ async function trustedTypeIntoLabel(tabId, target, request, domResult) {
   let prepared
   try {
     prepared = await runInFrame(tabId, target.frameId, prepareLabelledTyping, [target.localId, request.mode], 3_000)
-  } catch {
+  } catch (error) {
+    if (error?.code === 'COMMAND_ABORTED') throw error
     prepared = undefined
   }
   if (!prepared?.ok) return { method: 'dom', ...domResult }
+  let inputStarted = false
+  const onInput = () => { inputStarted = true }
   try {
     await withDebugger(tabId, async () => {
       if (request.text.length === 0) {
-        if (request.mode === 'replace') await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0)
+        if (request.mode === 'replace') await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0, undefined, { onInput })
       } else {
-        await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter' })
+        await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter', onInput })
       }
     })
   } catch (error) {
-    if (isDebuggerBusy(error)) throw error
+    if (inputStarted) error.mutationPossible = true
+    // Only a clean attachment failure can retain the DOM result. In particular,
+    // a failed release or cancellation must stop typeText before submit:true.
+    if (error?.code !== 'DEBUGGER_FAILED' || error.mutationPossible === true || error.dispatch !== undefined) throw error
     return { method: 'dom', ...domResult }
   }
   await settleAfterInput(tabId, undefined)
@@ -8039,14 +8778,70 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
  */
 async function pressEnter(tabId) {
   const spec = KEY_SPECS.Enter
+  let inputStarted = false
   try {
-    await withDebugger(tabId, () => dispatchTrustedKey(tabId, spec, 0))
+    await withDebugger(tabId, () => dispatchTrustedKey(tabId, spec, 0, undefined, {
+      onInput: () => { inputStarted = true },
+    }))
     return true
   } catch (error) {
-    if (isDebuggerBusy(error)) throw error
+    if (inputStarted) error.mutationPossible = true
+    // Never replay a possibly delivered submit or synthesize around held keys.
+    if (error?.code !== 'DEBUGGER_FAILED' || error.mutationPossible === true || error.dispatch !== undefined || heldKeysByTab.has(tabId)) throw error
     await runInTab(tabId, syntheticKeyPage, [spec.key, spec.code, spec.keyCode, 0], 2_000)
     return false
   }
+}
+
+/**
+ * Window a form submit gets to start navigating before the view is captured.
+ * Most submits either navigate within a few hundred milliseconds or never
+ * navigate at all (chat composers, AJAX forms), so this is a short poll, not a
+ * wait for a navigation that may never come.
+ */
+const SUBMIT_NAVIGATION_START_MS = 500
+/** Bounded wait for a submit-started navigation to finish loading. */
+const SUBMIT_NAVIGATION_LOAD_MS = 5_000
+
+/**
+ * Give a submitted form a bounded chance to start and finish navigating.
+ *
+ * `browser_type(..., submit:true)` presses Enter and used to return immediately,
+ * so the view was captured while the page was still unloading and the model saw
+ * a page it could not act on. This polls briefly for the navigation to begin,
+ * then waits a bounded time for it to load. It never claims a navigation that
+ * did not happen: a submit that stays on the page returns `navigated:false`, and
+ * one that is still loading after the ceiling returns `navigationPending:true`
+ * so the caller reports an unverified outcome instead of a stale view.
+ * @param {chrome.tabs.Tab} tab
+ * @param {number} windowId
+ * @param {string} beforeUrl URL the tab had before Enter was pressed
+ * @returns {Promise<{navigated: boolean, navigationPending: boolean, waitedMs: number}>}
+ */
+async function settleAfterSubmit(tab, windowId, beforeUrl) {
+  const started = performance.now()
+  const startedNavigating = current => current !== undefined && (
+    (current.url ?? '') !== beforeUrl
+    || current.status === 'loading'
+    || (typeof current.pendingUrl === 'string' && current.pendingUrl.length > 0 && current.pendingUrl !== beforeUrl)
+  )
+  let current = await chrome.tabs.get(tab.id).catch(() => undefined)
+  const startDeadline = started + SUBMIT_NAVIGATION_START_MS
+  while (!startedNavigating(current) && performance.now() < startDeadline) {
+    await sleep(60)
+    current = await chrome.tabs.get(tab.id).catch(() => current)
+  }
+  if (!startedNavigating(current)) {
+    return { navigated: false, navigationPending: false, waitedMs: Math.round(performance.now() - started) }
+  }
+  await waitForTabComplete(tab.id, windowId, SUBMIT_NAVIGATION_LOAD_MS).catch(() => {})
+  const after = await chrome.tabs.get(tab.id).catch(() => current)
+  const navigated = (after?.url ?? '') !== beforeUrl
+  const navigationPending = !navigated && (
+    after?.status === 'loading'
+    || (typeof after?.pendingUrl === 'string' && after.pendingUrl.length > 0 && after.pendingUrl !== beforeUrl)
+  )
+  return { navigated, navigationPending, waitedMs: Math.round(performance.now() - started) }
 }
 
 /**
@@ -8067,18 +8862,42 @@ async function typeText(settings, args) {
   }
   const expectSession = await startActionExpect('type', args, tab, settings)
   let textTarget
+  let effectiveLabel = request.label
+  let reResolved
   let outcome
   try {
     if (request.label !== undefined) {
       textTarget = resolveLabelTarget(tab, request.label)
       if (!textTarget) throw await decorateStaleLabelError(tab, missingLabelError(tab, request.label))
       if (expectSession.expectation?.text_landed !== undefined) {
-        const before = await readActionLabelledText(tab, textTarget, request.label, expectSession.expectation.text_landed)
+        const before = await readActionLabelledText(tab, textTarget, effectiveLabel, expectSession.expectation.text_landed)
         expectSession.context.expectEvidence.text_landed = { before }
       }
       let domResult
       try {
         domResult = await runInFrame(tab.id, textTarget.frameId, typeLabelled, [textTarget.localId, request.text, request.mode], 5_000)
+        // A re-render detaches the element and hands the replacement a new id.
+        // typeLabelled refuses before it mutates anything, so the recorded
+        // signature may be resolved once against a fresh label pass; an
+        // ambiguous or weak signature keeps the original refusal.
+        if (domResult && typeof domResult === 'object' && domResult.ok === false && isRecoverableLabelCode(domResult.code)) {
+          const recovered = await recoverStaleLabel(tab, textTarget, tab.url ?? '')
+          if (recovered.recovered) {
+            textTarget = recovered.recovered
+            effectiveLabel = recovered.recovered.label
+            if (recovered.recovered.label !== request.label) {
+              reResolved = { from: request.label, to: recovered.recovered.label, ...recovered.recovered.signature }
+            }
+            if (expectSession.expectation?.text_landed !== undefined) {
+              // The before-evidence was read off the detached element; re-read it
+              // on the recovered one so both sides share one scope.
+              expectSession.context.expectEvidence.text_landed = {
+                before: await readActionLabelledText(tab, textTarget, effectiveLabel, expectSession.expectation.text_landed),
+              }
+            }
+            domResult = await runInFrame(tab.id, textTarget.frameId, typeLabelled, [textTarget.localId, request.text, request.mode], 5_000)
+          }
+        }
       } catch (error) {
         const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
         if (code === 'SCRIPT_TIMEOUT') throw new BrowserError('TYPE_TIMEOUT', 'Typing into this field did not complete. Take a fresh view and try again.')
@@ -8113,24 +8932,39 @@ async function typeText(settings, args) {
   if (canvasEditor) invalidateCanvasImageBases(tab.id)
   if (expectSession.expectation?.text_landed !== undefined) {
     const after = request.label !== undefined
-      ? await readActionLabelledText(tab, textTarget, request.label, expectSession.expectation.text_landed)
+      ? await readActionLabelledText(tab, textTarget, effectiveLabel, expectSession.expectation.text_landed)
       : await readActionFocusedText(tab, expectSession.expectation.text_landed)
     expectSession.context.expectEvidence.text_landed.after = after
   }
   let submitted = false
+  let submitNavigation
   if (request.submit) {
+    const beforeSubmitUrl = tab.url ?? ''
     await pressEnter(tab.id)
     submitted = true
+    submitNavigation = await settleAfterSubmit(tab, windowId, beforeSubmitUrl)
+    if (submitNavigation.navigated || submitNavigation.navigationPending) {
+      // The page the stored image and its coordinate basis belong to is gone or
+      // going; keep the labels (the registry checks the URL) but drop the image.
+      const stored = lastViewByTab.get(tab.id)
+      if (stored) delete stored.image
+      imageBasesByTab.delete(tab.id)
+    }
   }
   const beforeChars = outcome.beforeChars ?? 0
   const afterChars = outcome.afterChars ?? 0
   const beforePreview = outcome.beforePreview ?? ''
   const valuePreview = outcome.valuePreview
   const verdict = outcome.verdict
-  const changed = verdict === undefined
+  const submitNavigated = submitNavigation?.navigated === true
+  const submitPending = submitNavigation?.navigationPending === true
+  const measuredChanged = verdict === undefined
     ? afterChars !== beforeChars || valuePreview !== beforePreview
     : verdict.changed
-  const signals = changed === true ? ['text-changed'] : []
+  // A submit that navigated changed the page whatever the field readback says,
+  // and one that is still loading cannot be judged at all.
+  const changed = submitNavigated ? true : submitPending ? null : measuredChanged
+  const signals = submitNavigated ? ['navigation'] : (changed === true ? ['text-changed'] : [])
   const typed = {
     ...(request.label === undefined ? {} : { label: request.label }),
     chars: request.text.length,
@@ -8140,6 +8974,7 @@ async function typeText(settings, args) {
     beforeChars,
     afterChars,
     charsAdded: verdict === undefined ? afterChars - beforeChars : verdict.charsAdded,
+    ...(submitNavigation === undefined ? {} : { submitWaitedMs: submitNavigation.waitedMs }),
     ...(verdict === undefined
       ? { valuePreview: valuePreview ?? '' }
       : {
@@ -8154,7 +8989,9 @@ async function typeText(settings, args) {
         }),
   }
   if (batchDepth > 0) {
-    const inner = { changed, signals, typed }
+    const inner = { changed, signals, typed, ...(reResolved ? { reResolved } : {}) }
+    if (submitNavigated) inner.navigated = true
+    if (submitPending) inner.navigationPending = true
     inner._actionEvidence = await finishActionExpect(expectSession, tab, inner)
     if (expectSession.expectation) inner.expect = expectSession.expectation
     return inner
@@ -8168,7 +9005,16 @@ async function typeText(settings, args) {
   })
   const viewMode = expectSession.expectation?.pixel_changed === true ? 'full' : requestedView
   const { payload } = await buildActionView(activeTab, settings, viewMode, { changed, signals })
-  const finalResult = { ...payload, op: 'type', typed, changed, signals }
+  const finalResult = {
+    ...payload,
+    op: 'type',
+    typed,
+    changed,
+    signals,
+    ...(submitNavigated ? { navigated: true } : {}),
+    ...(submitPending ? { navigationPending: true } : {}),
+    ...(reResolved ? { reResolved } : {}),
+  }
   finalResult._actionEvidence = await finishActionExpect(expectSession, activeTab, finalResult, { pixelAfter: payload })
   if (expectSession.expectation) finalResult.expect = expectSession.expectation
   return finalResult
@@ -8190,12 +9036,69 @@ function keyCharEntry(raw) {
 }
 
 /**
+ * Resolve a bare modifier name (`shift`, `ctrl`, `alt`, `meta`) to its own key
+ * data. A modifier carries no text and is the only key that may stay held
+ * across calls.
+ * @param {string} raw
+ * @returns {{key: string, code: string, keyCode: number, bit: number} | undefined}
+ */
+function modifierKeySpec(raw) {
+  return MODIFIER_KEY_SPECS[String(raw ?? '').trim().toLowerCase()]
+}
+
+/** @param {number} mask @returns {string[]} modifier names present in a CDP mask */
+function modifierNames(mask) {
+  const names = []
+  if ((mask & MODIFIER_BITS.alt) !== 0) names.push('alt')
+  if ((mask & MODIFIER_BITS.ctrl) !== 0) names.push('ctrl')
+  if ((mask & MODIFIER_BITS.meta) !== 0) names.push('meta')
+  if ((mask & MODIFIER_BITS.shift) !== 0) names.push('shift')
+  return names
+}
+
+/**
+ * The tab/window closers, refused again on the EFFECTIVE mask. The tool layer
+ * refuses chords before any bridge traffic, but a modifier held by an earlier
+ * action:"down" is not part of the chord the model wrote, so a held ctrl
+ * followed by a plain `w` has to be refused here too.
+ * @param {number} mask
+ * @param {string} key
+ * @returns {string | undefined} the refusal reason
+ */
+function refusedChordReason(mask, key) {
+  const ctrlOrMeta = (mask & (MODIFIER_BITS.ctrl | MODIFIER_BITS.meta)) !== 0
+  const closesUserTab = ctrlOrMeta && (/^[wW]$/u.test(key) || /^key[wW]$/iu.test(key))
+  const closesTabWithF4 = ctrlOrMeta && /^f4$/iu.test(key)
+  const closesWindowWithF4 = (mask & MODIFIER_BITS.alt) !== 0 && /^f4$/iu.test(key)
+  if (closesUserTab) return "ctrl/cmd+W closes the user's tab or window and must never be pressed. Do not close tabs; use browser_tabs to inspect them, and ask the user to close one."
+  if (closesTabWithF4) return 'ctrl/cmd+F4 closes the tab and must never be pressed. Do not close tabs; ask the user to close one.'
+  if (closesWindowWithF4) return 'alt+F4 closes the browser window and must never be pressed. Do not close windows; ask the user to close one.'
+  return undefined
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} maximum
+ * @param {string} name
+ * @returns {number} 0 when absent
+ */
+function boundedKeyInt(value, maximum, name) {
+  if (value === undefined) return 0
+  if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+    throw new BrowserError('BAD_KEY', `${name} must be an integer from 0 to ${maximum}`)
+  }
+  return value
+}
+
+/**
  * Resolve a press_key key name into DOM + CDP keyboard data.
  * @param {string} raw
  * @param {number} mask
  * @returns {{key: string, code: string, keyCode: number, text?: string}}
  */
 function resolveKeySpec(raw, mask) {
+  const modifier = modifierKeySpec(raw)
+  if (modifier) return { key: modifier.key, code: modifier.code, keyCode: modifier.keyCode }
   const named = Object.keys(KEY_SPECS).find(name => name.toLowerCase() === raw.toLowerCase())
   if (named) {
     const base = KEY_SPECS[named]
@@ -8250,6 +9153,8 @@ function splitCompositeKey(raw) {
  * @param {Record<string, any>} args
  */
 export function parsePressKeyArgs(args) {
+  const unknown = unknownArgumentMessage('press_key', args, PRESS_KEY_ARGS)
+  if (unknown) throw new BrowserError('BAD_KEY', unknown)
   if (typeof args.key !== 'string' || args.key.length === 0) {
     throw new BrowserError('BAD_KEY', 'key must be a named key, a single printable ASCII character, or a KeyA/Digit1 code name')
   }
@@ -8275,34 +9180,177 @@ export function parsePressKeyArgs(args) {
   if (keyCharEntry(key)?.entry.needsShift === true && (mask & MODIFIER_BITS.shift) === 0) {
     mask |= MODIFIER_BITS.shift
   }
-  return { key, modifiers, mask, spec: resolveKeySpec(key, mask) }
+  const action = args.action === undefined ? 'press' : args.action
+  if (typeof action !== 'string' || !KEY_ACTIONS.has(action)) {
+    throw new BrowserError('BAD_KEY', 'action must be "press", "down", or "up"')
+  }
+  const modifierKey = modifierKeySpec(key)
+  if (action === 'down') {
+    if (!modifierKey) {
+      throw new BrowserError('BAD_KEY', 'action "down" holds one modifier key: use key "shift", "ctrl", "alt", or "meta". To hold any other key, use hold_ms inside a single call.')
+    }
+    if (modifiers.length > 0) {
+      throw new BrowserError('BAD_KEY', 'action "down" takes one bare modifier key without extra modifiers')
+    }
+  }
+  if (action !== 'press' && (args.hold_ms !== undefined || args.repeat !== undefined)) {
+    throw new BrowserError('BAD_KEY', `hold_ms and repeat are not valid with action "${action}"; a held key stays down until you release it with action:"up"`)
+  }
+  const holdMs = boundedKeyInt(args.hold_ms, KEY_HOLD_MAX_MS, 'hold_ms')
+  const repeat = boundedKeyInt(args.repeat, KEY_REPEAT_MAX, 'repeat')
+  // A modifier key reports its own bit so later trusted input on this tab sees it.
+  if (modifierKey) mask |= modifierKey.bit
+  return {
+    key: modifierKey ? modifierKey.key : key,
+    modifiers,
+    mask,
+    spec: resolveKeySpec(key, mask),
+    action,
+    holdMs,
+    repeat,
+    modifierBit: modifierKey?.bit ?? 0,
+  }
 }
 
 /**
- * Dispatch one trusted keyDown/keyUp pair through the debugger. Key-down uses
- * text when the key produces one (Enter submits forms, Space inserts), and
- * rawKeyDown otherwise (Tab still moves focus). Optional Blink editing commands
- * (e.g. ['selectAll'], ['moveToEndOfDocument']) apply only if keydown is not
+ * Dispatch one trusted key through the debugger. Key-down uses text when the
+ * key produces one (Enter submits forms, Space inserts), and rawKeyDown
+ * otherwise (Tab still moves focus). Optional Blink editing commands (e.g.
+ * ['selectAll'], ['moveToEndOfDocument']) apply only if keydown is not
  * defaultPrevented by the page.
+ *
+ * `holdMs` keeps the key down for a bounded window, `repeat` sends that many
+ * extra auto-repeat keyDown events inside it, and `action:"down"` leaves the
+ * key held for later calls until `action:"up"` releases it. Anything that can
+ * outlive this call is tracked, and a keyDown that was delivered is ALWAYS
+ * followed by a keyUp attempt unless the caller deliberately asked to hold.
  * @param {number} tabId
  * @param {{key: string, code: string, keyCode: number, text?: string}} spec
  * @param {number} mask
  * @param {string[]} [commands]
+ * @param {{action?: 'press'|'down'|'up', holdMs?: number, repeat?: number, modifierBit?: number, url?: string, onInput?: () => void}} [timing]
+ * @returns {Promise<{heldMs: number, repeats: number, held: boolean, released: boolean}>}
  */
-async function dispatchTrustedKey(tabId, spec, mask, commands) {
-  const base = {
-    key: spec.key,
-    code: spec.code,
-    windowsVirtualKeyCode: spec.keyCode,
-    nativeVirtualKeyCode: spec.keyCode,
-    modifiers: mask,
+async function dispatchTrustedKey(tabId, spec, mask, commands, timing = {}) {
+  const action = timing.action ?? 'press'
+  const holdMs = timing.holdMs ?? 0
+  const repeat = timing.repeat ?? 0
+  const ownBit = timing.modifierBit ?? modifierKeySpec(spec.key)?.bit ?? 0
+  const signal = activeCommandSignal
+  const send = params => {
+    assertCommandActive(signal)
+    timing.onInput?.()
+    return chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', params)
   }
-  const cmd = Array.isArray(commands) && commands.length > 0 ? { commands } : {}
-  const down = typeof spec.text === 'string'
-    ? { type: 'keyDown', ...base, text: spec.text, unmodifiedText: spec.text, ...cmd }
-    : { type: 'rawKeyDown', ...base, ...cmd }
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', down)
-  await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+  const releaseFailure = names => {
+    const failure = new BrowserError('KEY_UP_FAILED', `The release could not be delivered; ${names.join(', ')} may still be held in the page. Release each with browser_press_key action:"up" before typing anything else.`)
+    failure.mutationPossible = true
+    return failure
+  }
+  if (action === 'up') {
+    assertCommandActive(signal)
+    timing.onInput?.()
+    if (!await sendHeldKeyUp(tabId, spec.key)) throw releaseFailure([spec.key])
+    return { heldMs: 0, repeats: 0, held: false, released: true }
+  }
+  // Never turn a press of a previously held key into an accidental release.
+  if (heldKeysByTab.get(tabId)?.has(spec.key)) {
+    throw new BrowserError('KEY_ALREADY_HELD', `${spec.key} is already held on this tab. Release it with action:"up" before pressing it again.`)
+  }
+  const refusal = refusedChordReason(mask | heldModifierMask(tabId), spec.key)
+  if (refusal) throw new BrowserError('KEY_REFUSED', refusal)
+  const keyParams = key => ({
+    key: key.key,
+    code: key.code,
+    windowsVirtualKeyCode: key.keyCode,
+    nativeVirtualKeyCode: key.keyCode,
+    modifiers: heldModifierMask(tabId),
+  })
+  const wait = async ms => {
+    assertCommandActive(signal)
+    let timer
+    let onAbort
+    try {
+      await new Promise(resolve => {
+        timer = setTimeout(resolve, ms)
+        onAbort = resolve
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+      assertCommandActive(signal)
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+  const owned = []
+  const press = async (key, bit, extras = {}) => {
+    assertCommandActive(signal)
+    // A rejected CDP call may have delivered input. Track before sending, even
+    // without hold_ms, so every possibly delivered down gets a release attempt.
+    trackHeldKey(tabId, key, bit, timing.url)
+    owned.push(key.key)
+    await send({ type: 'rawKeyDown', ...keyParams(key), ...extras })
+    assertCommandActive(signal)
+  }
+  let startedAt = performance.now()
+  let repeats = 0
+  let downError
+  const unreleased = []
+  try {
+    // The mask alone does not produce modifier keydown events. Acquire only
+    // missing modifiers, excluding the main key when it is itself a modifier.
+    for (const name of modifierNames(mask & ~ownBit & ~heldModifierMask(tabId))) {
+      const modifier = modifierKeySpec(name)
+      await press(modifier, modifier.bit)
+    }
+    const cmd = Array.isArray(commands) && commands.length > 0 ? { commands } : {}
+    const extras = typeof spec.text === 'string'
+      ? { type: 'keyDown', text: spec.text, unmodifiedText: spec.text, ...cmd }
+      : cmd
+    startedAt = performance.now()
+    await press(spec, ownBit, extras)
+    if (action !== 'down') {
+      const windowMs = holdMs > 0 ? holdMs : repeat * KEY_REPEAT_INTERVAL_MS
+      if (repeat > 0) {
+        const gap = windowMs / (repeat + 1)
+        for (let index = 1; index <= repeat; index += 1) {
+          await wait(gap)
+          await send({ type: 'rawKeyDown', ...keyParams(spec), ...extras, autoRepeat: true })
+          assertCommandActive(signal)
+          repeats += 1
+        }
+      }
+      const remaining = windowMs - (performance.now() - startedAt)
+      if (remaining > 0) await wait(remaining)
+    }
+  } catch (error) {
+    if (owned.length > 0) error.mutationPossible = true
+    downError = error
+  } finally {
+    // Cleanup ignores cancellation. Reverse order releases the main key first;
+    // modifiers owned by an earlier action:"down" are deliberately untouched.
+    if (action !== 'down' || downError) {
+      for (const name of owned.reverse()) {
+        if (!await sendHeldKeyUp(tabId, name)) unreleased.push(name)
+      }
+    }
+  }
+  if (unreleased.length > 0) {
+    // Preserve cancellation so a batch cannot continue after failed cleanup.
+    if (downError?.code === 'COMMAND_ABORTED') {
+      downError.mutationPossible = true
+      downError.message += ` ${releaseFailure(unreleased).message}`
+      throw downError
+    }
+    throw releaseFailure(unreleased)
+  }
+  if (downError) throw downError
+  return {
+    heldMs: Math.round(performance.now() - startedAt),
+    repeats,
+    held: action === 'down',
+    released: action !== 'down',
+  }
 }
 
 /**
@@ -8315,25 +9363,71 @@ async function pressKey(settings, args) {
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
   const request = parsePressKeyArgs(args)
+  // A held key belongs to the document that received its keydown; a navigation
+  // means that state is gone, so stale entries are dropped before any input.
+  await releaseStaleHeldKeys(tab)
+  const heldBefore = heldKeyNames(tab.id)
+  // A modifier held by an earlier action:"down" is not part of the chord the
+  // model wrote, so the closers are refused again on the effective mask.
+  const effectiveMask = request.mask | heldModifierMask(tab.id)
+  const refusal = refusedChordReason(effectiveMask, request.spec.key)
+  if (refusal) {
+    throw new BrowserError('KEY_REFUSED', `refuses ${[...modifierNames(effectiveMask), request.spec.key].join('+')}: ${refusal}`)
+  }
+  if (request.action === 'down') {
+    if (heldBefore.includes(request.spec.key)) {
+      throw new BrowserError('KEY_ALREADY_HELD', `${request.spec.key} is already held on this tab. Release it with action:"up" before holding it again.`)
+    }
+    if (heldBefore.length >= KEY_HOLD_MAX_HELD) {
+      throw new BrowserError('KEY_HOLD_LIMIT', `At most ${KEY_HOLD_MAX_HELD} keys can stay held on one tab (held: ${heldBefore.join(', ')}). Release one with action:"up" first.`)
+    }
+  }
+  if (request.action === 'up' && !heldBefore.includes(request.spec.key)) {
+    throw new BrowserError('KEY_NOT_HELD', `${request.spec.key} is not held on this tab, so there is nothing to release.`)
+  }
   const canvasEditor = canvasEditorForUrl(tab.url)
   let viewMode = actionViewForTab(tab, parseViewArg(args, 'auto'))
   const expectSession = await startActionExpect('press_key', args, tab, settings)
-  if (expectSession.expectation?.pixel_changed === true) viewMode = 'full'
   if (expectSession.expectation?.text_landed !== undefined) {
     const beforeText = await readActionFocusedText(tab, expectSession.expectation.text_landed)
     expectSession.context.expectEvidence.text_landed = { before: beforeText }
   }
   const before = expectSession.context.pixelBefore ?? lastViewByTab.get(tab.id)
-  const pressed = { key: request.key, modifiers: request.modifiers, trusted: true }
+  const holds = request.action !== 'press' || request.holdMs > 0 || request.repeat > 0
+  const pressed = {
+    key: request.key,
+    modifiers: request.modifiers,
+    trusted: true,
+    action: request.action,
+    holdMs: request.holdMs,
+    repeat: request.repeat,
+  }
+  let inputStarted = false
   try {
-    await withDebugger(tab.id, () => dispatchTrustedKey(tab.id, request.spec, request.mask))
+    const outcome = await withDebugger(tab.id, () => dispatchTrustedKey(tab.id, request.spec, request.mask, undefined, {
+      action: request.action,
+      holdMs: request.holdMs,
+      repeat: request.repeat,
+      modifierBit: request.modifierBit,
+      url: tab.url,
+      onInput: () => { inputStarted = true },
+    }))
+    pressed.heldMs = outcome.heldMs
+    pressed.repeats = outcome.repeats
+    pressed.held = outcome.held
+    pressed.released = outcome.released
   } catch (error) {
-    if (isDebuggerBusy(error)) throw error
+    if (inputStarted) error.mutationPossible = true
+    // Only an attachment failure before input can fall back. Dispatch or
+    // post-input errors must never replay an already/possibly delivered chord.
+    // Holds and existing held modifiers need trusted input even before dispatch.
+    if (holds || heldBefore.length > 0 || inputStarted || error?.code !== 'DEBUGGER_FAILED') throw error
     pressed.trusted = false
     await runInTab(tab.id, syntheticKeyPage, [request.spec.key, request.spec.code, request.spec.keyCode, request.mask], 2_000)
   } finally {
     if (canvasEditor) invalidateCanvasImageBases(tab.id)
   }
+  pressed.heldKeys = heldKeyNames(tab.id)
   await settleAfterInput(tab.id, undefined)
   if (expectSession.expectation?.text_landed !== undefined) {
     expectSession.context.expectEvidence.text_landed.after = await readActionFocusedText(tab, expectSession.expectation.text_landed)
@@ -8360,7 +9454,19 @@ async function pressKey(settings, args) {
     return finalResult
   }
   const finalResult = { ...payload, op: 'press_key', pressed }
-  finalResult._actionEvidence = await finishActionExpect(expectSession, activeTab, finalResult, { pixelAfter: payload })
+  let pixelAfter = payload
+  let pixelChanged
+  if (expectSession.expectation?.pixel_changed === true) {
+    // A requested pixel check measures on its own captures, so `view:"none"` and
+    // `"compact"` stay text-only instead of being silently upgraded to a full view.
+    pixelAfter = await capturePixelComparisonView(activeTab, settings)
+    const viewport = pixelAfter.viewport ?? payload.viewport ?? { width: 1, height: 1 }
+    const diff = await diffRegion(before, pixelAfter, viewport.width / 2, viewport.height / 2, Math.max(viewport.width, viewport.height))
+    pixelChanged = diff.changed
+    finalResult.changed = diff.changed
+    finalResult.signals = diff.changed ? ['pixels-changed'] : []
+  }
+  finalResult._actionEvidence = await finishActionExpect(expectSession, activeTab, finalResult, { pixelAfter, pixelChanged })
   if (expectSession.expectation) finalResult.expect = expectSession.expectation
   return finalResult
 }
@@ -8371,21 +9477,23 @@ async function pressKey(settings, args) {
  * @returns {{url: string, newTab: boolean} | {history: 'back'|'forward'|'reload'}}
  */
 function parseNavigateArgs(args) {
-  const hasUrl = args.url !== undefined && args.url !== null && args.url !== ''
-  const hasHistory = args.history !== undefined && args.history !== null && args.history !== ''
+  const hasUrl = args.url !== undefined
+  const hasHistory = args.history !== undefined
   if (hasUrl && hasHistory) throw new BrowserError('BAD_NAVIGATE', 'Provide either url or history for navigate, not both.')
   if (!hasUrl && !hasHistory) throw new BrowserError('BAD_NAVIGATE', 'navigate requires a url or a history action')
+  if (args.new_tab !== undefined && typeof args.new_tab !== 'boolean') throw new BrowserError('BAD_NAVIGATE', 'new_tab must be a boolean')
   if (hasHistory) {
-    if (args.new_tab !== undefined) throw new BrowserError('BAD_NAVIGATE', 'new_tab is only valid with a url')
-    const action = String(args.history)
+    if (args.new_tab === true) throw new BrowserError('BAD_NAVIGATE', 'new_tab:true is only valid with a url')
+    const action = args.history
     if (action !== 'back' && action !== 'forward' && action !== 'reload') {
       throw new BrowserError('BAD_NAVIGATE', "history must be 'back', 'forward', or 'reload'")
     }
     return { history: action }
   }
+  if (typeof args.url !== 'string' || args.url.trim().length === 0) throw new BrowserError('BAD_URL', 'url must be a non-empty http(s) URL')
   let parsed
   try {
-    parsed = new URL(String(args.url))
+    parsed = new URL(args.url)
   } catch {
     throw new BrowserError('BAD_URL', 'url must be an absolute http(s) URL')
   }
@@ -8496,8 +9604,33 @@ async function navigate(settings, args) {
   }
   if (batchDepth > 0) return { navigated }
   await prepareDebuggerRunTab(tabId).catch(() => {})
-  const shot = await snapshot('normal', settings)
+  let shot
+  try {
+    shot = await snapshot('normal', settings)
+  } catch (error) {
+    throw classifyNavigateSnapshotError(error, navigated)
+  }
   return { ...shot, op: 'navigate', navigated }
+}
+
+/**
+ * Turn Chrome's generic frame-0 error-page scripting failure after navigation
+ * into a clear NAVIGATION_FAILED error instead of "Could not label the page".
+ * @param {unknown} error
+ * @param {{requestedUrl?: string, toUrl?: string}} [navigated]
+ */
+export function classifyNavigateSnapshotError(error, navigated = {}) {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  const code = error && typeof error === 'object' ? /** @type {any} */ (error).code : undefined
+  const isErrorPage = (code === 'LABEL_FAILED' || code === 'SCRIPT_FAILED')
+    && (/Frame with ID 0 is showing error page/iu.test(message)
+      || /^chrome-error:\/\//iu.test(String(navigated?.toUrl ?? '')))
+  if (!isErrorPage) return error
+  const target = navigated?.requestedUrl || navigated?.toUrl || 'the requested URL'
+  return new BrowserError(
+    'NAVIGATION_FAILED',
+    `The page failed to load for ${target} (Chrome error page — DNS, TLS, network, or nonexistent domain). Check the URL spelling or search instead of retrying URL variants.`,
+  )
 }
 
 const WAIT_CONDITION_FIELDS = ['text', 'url', 'idle', 'ms', 'timeout_ms', 'reason']
@@ -8526,10 +9659,10 @@ function parseWaitConditions(args, allowView) {
   if (unknown) throw new BrowserError('BAD_WAIT', `unknown wait argument ${JSON.stringify(unknown)}`)
   const conditions = {}
   if (args.text !== undefined) {
-    if (typeof args.text !== 'string' || args.text.length === 0) {
-      throw new BrowserError('BAD_WAIT', 'text must be a non-empty string')
+    if (typeof args.text !== 'string') {
+      throw new BrowserError('BAD_WAIT', 'text must be a string')
     }
-    conditions.text = args.text
+    if (args.text.length > 0) conditions.text = args.text
   }
   if (args.url !== undefined) {
     if (typeof args.url !== 'string' || args.url.length === 0) {
@@ -8594,25 +9727,51 @@ function parseBatchGuardArgs(args, index, phase) {
 }
 
 const MAX_NAV_RECOVERIES = 5
+/** Quiet window an idle wait must observe before the page counts as settled. */
+const IDLE_QUIET_MS = 1_000
+/** Slice slack so one page observation can cover a whole quiet window. */
+const IDLE_SLICE_MARGIN_MS = 250
 
 export async function waitForTabConditions(tab, request, started = performance.now()) {
   const { conditions, timeoutMs } = request
-  assertCapturable(tab)
-  if (conditions.ms > 0) await pauseInTab(tab.id, conditions.ms)
+  if (tab?.id === undefined) throw new BrowserError('NO_TAB', 'There is no active tab')
   const pageConditions = {
     text: conditions.text ?? null,
     url: conditions.url ?? null,
     idle: conditions.idle === true,
+    ...(conditions.idle === true ? { idleMs: IDLE_QUIET_MS } : {}),
   }
   const fromUrl = tab.url ?? ''
   let currentUrl = fromUrl
   let navigated = false
   let recoveries = 0
   let found = false
+  // A pure fixed sleep needs no page script and no capture, so it must still
+  // work on the tabs assertCapturable refuses (about:blank download tabs, PDF
+  // and extension viewers). Navigation during the sleep is still reported so
+  // the caller can upgrade its view.
+  if (pageConditions.text === null && pageConditions.url === null && pageConditions.idle !== true) {
+    if (conditions.ms > 0) await pauseInTab(tab.id, conditions.ms)
+    const after = await chrome.tabs.get(tab.id).catch(() => undefined)
+    const toUrl = after?.url ?? fromUrl
+    const moved = after !== undefined && (toUrl !== fromUrl || after.status === 'loading')
+    return {
+      conditions,
+      found: true,
+      timedOut: false,
+      elapsedMs: Math.round(performance.now() - started),
+      ...(moved ? { navigatedDuringWait: { from: fromUrl, to: toUrl } } : {}),
+    }
+  }
+  assertCapturable(tab)
+  if (conditions.ms > 0) await pauseInTab(tab.id, conditions.ms)
   for (;;) {
     const remaining = timeoutMs - Math.round(performance.now() - started)
     if (remaining <= 0) break
-    const sliceMs = Math.min(500, remaining)
+    // An idle wait has to observe one continuous quiet window, so its slice is
+    // sized for that window instead of the 500ms text/url poll; a shorter slice
+    // could never prove it because each slice starts a fresh observation.
+    const sliceMs = Math.min(pageConditions.idle === true ? IDLE_QUIET_MS + IDLE_SLICE_MARGIN_MS : 500, remaining)
     let polled
     try {
       polled = await runInTab(tab.id, waitForConditionsPage, [pageConditions, sliceMs], sliceMs + 2_000)
@@ -8713,7 +9872,7 @@ function dragDriver(tabId) {
     runInFrame,
     withDebugger,
     moveCursor: (id, x, y, options) => agentCursor.moveTo(id, x, y, options),
-    sendCommand: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params),
+    sendCommand: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, withHeldModifiers(tabId, method, params)),
     onDragIntercepted: (tabId, listener) => {
       const event = (source, method, params) => {
         if (source.tabId === tabId && method === 'Input.dragIntercepted') listener(params.data)
@@ -8960,11 +10119,12 @@ async function settleDragSelection(tabId, previous) {
 async function trustedDrag(tabId, fromX, fromY, toX, toY, awaitSelection = false) {
   void agentCursor.moveTo(tabId, fromX, fromY, { press: true, maxMs: 140 })
   void agentCursor.moveTo(tabId, toX, toY, { maxMs: 300 })
+  const modifiers = heldModifierMask(tabId)
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-    type: 'mouseMoved', x: fromX, y: fromY, button: 'none', clickCount: 0,
+    type: 'mouseMoved', x: fromX, y: fromY, button: 'none', clickCount: 0, modifiers,
   })
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-    type: 'mousePressed', x: fromX, y: fromY, button: 'left', buttons: 1, clickCount: 1,
+    type: 'mousePressed', x: fromX, y: fromY, button: 'left', buttons: 1, clickCount: 1, modifiers,
   })
   let selectionSignature = awaitSelection
     ? JSON.stringify(await runInTab(tabId, readSelection, [], 2_000))
@@ -8979,11 +10139,12 @@ async function trustedDrag(tabId, fromX, fromY, toX, toY, awaitSelection = false
       button: 'left',
       buttons: 1,
       clickCount: 1,
+      modifiers,
     })
     if (awaitSelection) selectionSignature = await settleDragSelection(tabId, selectionSignature)
   }
   await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
-    type: 'mouseReleased', x: toX, y: toY, button: 'left', buttons: 0, clickCount: 1,
+    type: 'mouseReleased', x: toX, y: toY, button: 'left', buttons: 0, clickCount: 1, modifiers,
   })
 }
 
@@ -9131,18 +10292,21 @@ async function trustedTypeIntoFallbackTarget(tabId, target, request) {
       fallbackResolve: true,
     })
   } else {
+    let inputStarted = false
+    const onInput = () => { inputStarted = true }
     try {
       await withDebugger(tabId, async () => {
         if (request.text.length === 0) {
           if (request.mode === 'replace' && focused.replaceSelected) {
-            await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0)
+            await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0, undefined, { onInput })
           }
         } else {
-          await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter' })
+          await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter', onInput })
         }
       })
     } catch (error) {
-      if (isDebuggerBusy(error)) throw error
+      if (inputStarted) error.mutationPossible = true
+      if (error?.code !== 'DEBUGGER_FAILED' || error.mutationPossible === true || error.dispatch !== undefined) throw error
       if (!focused.activeEditable) {
         throw new BrowserError('NOT_EDITABLE', 'This element does not accept text and trusted input is unavailable.')
       }
@@ -9920,6 +11084,11 @@ async function clipboardPaste(settings, request) {
     view: request.view,
   })
   const pastedChars = Number.isFinite(Number(typed?.typed?.chars)) ? Number(typed.typed.chars) : clipped.chars
+  // A canvas editor (Sheets/Slides/Docs) reports `verified:false`: the text was
+  // dispatched, but nothing proves it landed, and on Sheets it silently no-ops.
+  // The result must not read as a completed paste (2026-12-02: ok:true with an
+  // exact-duplicate image while no cell changed).
+  const unverified = typed?.typed?.verified === false
   return {
     ...typed,
     op: 'clipboard',
@@ -9937,7 +11106,12 @@ async function clipboardPaste(settings, request) {
       via: request.target === 'system' ? 'system' : 'virtual',
       submitted: typed?.typed?.submitted === true,
       ...(truncated ? { truncated: true, totalChars } : {}),
+      ...(unverified ? { unverified: true } : {}),
     },
+    ...(unverified ? {
+      unverified: true,
+      note: 'The text was dispatched into a canvas editor and no readback proves it landed. Inspect the page before reporting the paste as done; on Google Sheets a text paste into cells needs a real clipboard paste.',
+    } : {}),
     totalMs: Math.round(performance.now() - started),
   }
 }
@@ -10875,10 +12049,12 @@ function docsDriver(io) {
 }
 
 function docsCheckDeadline(context, stage) {
+  assertCommandActive(context.settings?.signal)
   if (context.driver.now() >= context.deadline) throw docsFailure(stage, 'DOCS_DEADLINE', `The Docs operation exceeded ${(context.deadlineMs ?? DOCS_DEADLINE_MS) / 1000}s`)
 }
 
 function docsDriverError(stage, code, error) {
+  if (error?.code === 'COMMAND_ABORTED') return error
   if (error instanceof BrowserError && error.code.startsWith('DOCS_')) return error
   return docsFailure(stage, code, error instanceof Error ? error.message : String(error))
 }
@@ -10958,7 +12134,13 @@ async function docsExport(context, stage, format, options = {}) {
         if (Number.isFinite(Number(result.rateLimitWaitMs))) stats.rateLimitWaitMs += Number(result.rateLimitWaitMs)
       }
     }
-    return typeof result === 'string' ? result : result.body
+    const body = typeof result === 'string' ? result : result.body
+    if (format === 'html' && typeof body === 'string') {
+      context.firstHtmlExport ??= body
+      context.lastHtmlExport = body
+      context.htmlExportCount = (context.htmlExportCount ?? 0) + 1
+    }
+    return body
   } catch (error) {
     throw docsDriverError(stage, error?.code ?? 'DOCS_EXPORT_FAILED', error)
   }
@@ -11148,7 +12330,7 @@ async function docsCloseFind(context, stage, awaitDocumentFocus = false) {
 const DOCS_COUNTER_SETTLE_MS = 80
 const DOCS_COUNTER_STALE_HOLD_MS = 1_200
 
-function docsCounterSettled(previous) {
+function docsCounterSettled(previous, { holdZero = false } = {}) {
   let reading
   let since = 0
   return (current, now) => {
@@ -11157,14 +12339,19 @@ function docsCounterSettled(previous) {
       since = now
       return false
     }
-    return now - since >= (previous !== undefined && current === previous ? DOCS_COUNTER_STALE_HOLD_MS : DOCS_COUNTER_SETTLE_MS)
+    const needStaleHold = (previous !== undefined && current === previous)
+      || (holdZero && current === '0 of 0')
+    return now - since >= (needStaleHold ? DOCS_COUNTER_STALE_HOLD_MS : DOCS_COUNTER_SETTLE_MS)
   }
 }
 
-async function docsFindQuery(context, stage, text, { holdPrevious = false } = {}) {
+async function docsFindQuery(context, stage, text, { holdPrevious = false, holdZero = true } = {}) {
   // With holdPrevious, a reading equal to the counter shown before the query
   // changed must outlast Docs' recount (docsCounterSettled). Replacement
   // verification needs that: its expected count can equal the retained query's.
+  // With holdZero (default true), a transient "0 of 0" while Docs recounts a
+  // newly written query across a multi-tab doc must also outlast the recount
+  // window instead of failing after 80ms; non-zero matches still settle in 80ms.
   const before = holdPrevious ? await docsProbe(context, stage, 'find', {}) : undefined
   const previous = before?.open && before.value !== text ? before.match?.text : undefined
   await docsNativeText(context, stage, 'setFind', text)
@@ -11176,7 +12363,7 @@ async function docsFindQuery(context, stage, text, { holdPrevious = false } = {}
   // write deleted the previous query). Wait until the counter is stable across
   // two consecutive reads before trusting it; a genuine zero-match query still
   // settles at 0 of 0 and fails closed in occurrence resolution.
-  const settled = docsCounterSettled(previous)
+  const settled = docsCounterSettled(previous, { holdZero })
   const end = Math.min(context.deadline, context.driver.now() + 3_000)
   let latest
   while (context.driver.now() < end) {
@@ -11189,7 +12376,16 @@ async function docsFindQuery(context, stage, text, { holdPrevious = false } = {}
 
 async function docsOpenFind(context, text, options = {}) {
   const before = await docsProbe(context, 'open-find-check', 'find', {}).catch(() => undefined)
+  if (before?.open && before.enabled && before.focused === true) {
+    return docsFindQuery(context, 'find-query', text, options)
+  }
   if (!before?.open) {
+    // If Find and replace (Ctrl+H) was left open, close it cleanly first so
+    // Ctrl+F opens a fresh Quick Find bar instead of colliding with the modal.
+    const replaceOpen = await docsProbe(context, 'open-find-replace-check', 'replace', {}).catch(() => undefined)
+    if (replaceOpen?.open === true) {
+      await docsCloseReplace(context).catch(() => {})
+    }
     // When focus sits in a comment card, side sheet, or toolbar control, Ctrl+F
     // can fail to open Docs' Find bar; focus the document editor first.
     try {
@@ -11255,8 +12451,13 @@ async function docsFinish(context, details) {
       : details.verifiedBy === 'page-setup-dialog'
         ? 'DOCS_PAGE_SETUP_VERIFIED'
         : 'DOCS_RENAME_VERIFIED'
+    // Normalized structure excludes volatile export markup from progress evidence.
+    const observed = details.verifiedBy === 'export' && context.htmlExportCount >= 2
+      ? JSON.stringify(parseDocStructure(context.firstHtmlExport)) === JSON.stringify(parseDocStructure(context.lastHtmlExport)) ? 'unchanged' : 'changed'
+      : undefined
     return {
       op: 'docs',
+      ...observed === undefined ? {} : { observed },
       view: 'none',
       screenshotSkipped: true,
       capture: { status: 'skipped', reason: skipReason },
@@ -13016,6 +14217,43 @@ function docsWriteExpectedBlocks(blocks, normal, styles = new Map()) {
 }
 
 const DOCS_WRITE_RUN_MARK_FIELDS = ['bold', 'italic', 'underline', 'strike', 'font', 'fontSize', 'color', 'highlight']
+/** Marks Google Docs applies by itself when it linkifies a bare URL. */
+const DOCS_WRITE_LINK_STYLE_FIELDS = new Set(['underline', 'color'])
+const DOCS_WRITE_URL_LIKE = /^(?:https?:\/\/|www\.)?[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+(?::\d+)?(?:[/?#]\S*)?$/iu
+
+/**
+ * Whether `runs` is `wanted` with Google Docs' automatic linkification applied:
+ * the same full text, with URL-like runs carrying an `href` and Docs' default
+ * link styling (underline + color). Every other mark must still match per
+ * character, so a real formatting error is never tolerated.
+ * @param {Array<Record<string, any>>} runs
+ * @param {Array<Record<string, any>>} wanted
+ * @returns {boolean}
+ */
+function docsWriteAutoLinkSplit(runs, wanted) {
+  const flatten = list => {
+    const chars = []
+    for (const run of list) for (const char of run.text) chars.push({ char, run })
+    return chars
+  }
+  const actualChars = flatten(runs)
+  const wantedChars = flatten(wanted)
+  if (actualChars.length !== wantedChars.length) return false
+  const isAutoLink = run => typeof run.href === 'string' && run.href.length > 0
+    && DOCS_WRITE_URL_LIKE.test(run.text.trim())
+  for (const [index, entry] of actualChars.entries()) {
+    const expected = wantedChars[index]
+    if (entry.char !== expected.char) return false
+    // Docs overrode these two marks on the link itself, so they are dropped on
+    // both sides for exactly those characters.
+    const link = isAutoLink(entry.run)
+    for (const field of DOCS_WRITE_RUN_MARK_FIELDS) {
+      if (link && DOCS_WRITE_LINK_STYLE_FIELDS.has(field)) continue
+      if (entry.run[field] !== expected.run[field]) return false
+    }
+  }
+  return true
+}
 
 function docsWriteComparableRuns(runs) {
   const merged = []
@@ -13057,6 +14295,11 @@ export function docsWriteBlockDifference(actual, expected, flattenedChecklist = 
   }))
   const texts = list => list.map(run => JSON.stringify(run.text)).join(' + ').slice(0, 300)
   if (runs.length !== wanted.length) {
+    // Docs linkifies a bare URL inside plain text, splitting one expected run
+    // into the surrounding text plus a link run. Accept exactly that split
+    // (2026-12-02: a 14-block write was reported 9/14 verified because
+    // "montreal.ca/en/places/mount-royal-park" became its own link run).
+    if (docsWriteAutoLinkSplit(runs, wanted)) return undefined
     return `formatted runs: expected ${wanted.length}${wanted.length ? ` (${texts(wanted)})` : ''}, found ${runs.length}${runs.length ? ` (${texts(runs)})` : ''}`
   }
   for (const [index, format] of wanted.entries()) {
@@ -13508,7 +14751,23 @@ async function docsWriteFlow(context, args) {
   const liveChecklistOwners = new Set()
   const isAnchored = args.after_text !== undefined || args.before_text !== undefined
   try {
-    const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(context, 'write-baseline', 'html', { allowCache: 'any', cacheSource: 'read' }))
+    // The anchored path verifies a FRESH post-mutation export against this
+    // baseline, so a baseline served from the read cache is pinned to the moment
+    // right after a document-tab switch — the least settled moment in the whole
+    // sequence — while the position export is taken seconds later. Any drift at
+    // all between them makes the position loop's fail-closed comparison refuse
+    // on its first read (`DOCS_WRITE_POSITION`) even though the insertion was
+    // clean; the identical retry succeeded only because the failed attempt had
+    // already invalidated that cache. Take one fresh export for anchored writes.
+    // `cacheSource:'read'` still seeds the cache, and DOCS_STALE_TAB, count
+    // equality, selection proof, region guards, and the fail-closed loop are
+    // unchanged — a genuinely misplaced insertion still refuses.
+    const baselineHtml = await timeDocsStage(context, 'baselineExportMs', () => docsExport(
+      context,
+      'write-baseline',
+      'html',
+      isAnchored ? { cacheSource: 'read' } : { allowCache: 'any', cacheSource: 'read' },
+    ))
     const baseline = parseDocsBaseline(baselineHtml)
     const styles = parseNamedStyleDefaults(baselineHtml)
     // Applying a named style recolors the caret to that style's text color (a
@@ -13581,6 +14840,7 @@ async function docsWriteFlow(context, args) {
         await docsWriteApplyColors(context, wanted)
       }
       for (const [index, block] of args.blocks.entries()) {
+        assertCommandActive(context.settings?.signal)
         context.attemptedCount = index + 1
         const wanted = docsWriteBlockFormat(block, normalProbe, styles)
         if (block.page_break === true) {
@@ -15013,9 +16273,13 @@ async function docsTableLocked(settings, args, tab, driver) {
   } catch (error) {
     if (args.action !== 'read' && error instanceof Error) {
       error.mutationPossible = context.tableMutationDispatches > 0
-      error.message += error.mutationPossible
-        ? '; Docs table mutation state may be partial; inspect the document and do not retry the whole operation blindly'
-        : '; no document mutation was sent'
+      const suffix = error.mutationPossible
+        ? 'Docs table mutation state may be partial; inspect the document and do not retry the whole operation blindly'
+        : 'no document mutation was sent'
+      if (error.mutationPossible || !/no document mutation was sent/iu.test(error.message)) {
+        const cleaned = error.message.replace(/\.\s*$/u, '')
+        error.message = `${cleaned}; ${suffix}`
+      }
     }
     throw error
   } finally {
@@ -15556,6 +16820,38 @@ const BATCH_ACTION_FIELDS = [
   'staleScroll', 'scrolledIntoView', 'reResolved', 'newText',
 ]
 const BATCH_ARG_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u
+/** Guard phases and the expectation are accepted on every batch action. */
+const BATCH_GUARD_ARG_KEYS = ['before', 'after', 'expect']
+
+/**
+ * Argument keys one batch op accepts, so an unlisted key is refused before any
+ * action runs instead of being silently dropped by the op. press_key and
+ * wait_for reuse the lists their own parsers enforce; drag mirrors drag.js
+ * `DRAG_KEYS` plus the coordinate keys `dragCoordinates` consumes before that
+ * parser runs. `expect` stays listed everywhere because `parseOperationExpect`
+ * already refuses it pre-dispatch for the ops that cannot measure it.
+ * @param {string} op
+ * @returns {string[]}
+ */
+export function batchOpArgKeys(op) {
+  const own = {
+    click: ['label', 'wait_enabled_ms', 'view'],
+    click_at: ['x', 'y', 'points', 'space', 'view_id', 'settle_ms', 'view'],
+    drag: [
+      'label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy',
+      'to_position', 'hold', 'hold_ms', 'settle_ms', 'space', 'view_id', 'view',
+    ],
+    hover: ['label', 'view'],
+    select_option: ['label', 'option', 'view'],
+    type: ['text', 'label', 'mode', 'submit', 'view'],
+    press_key: PRESS_KEY_ARGS,
+    scroll: ['direction', 'pages', 'amount_px', 'at_x', 'at_y', 'view'],
+    wait_for: [...WAIT_CONDITION_FIELDS, 'view'],
+    navigate: ['url', 'history', 'new_tab'],
+    select: ['from', 'to', 'space', 'view_id', 'view'],
+  }
+  return [...new Set([...(own[op] ?? []), ...BATCH_GUARD_ARG_KEYS])]
+}
 
 function validateBatchArgKeys(value, index) {
   if (Array.isArray(value)) {
@@ -15598,6 +16894,8 @@ async function batch(settings, args) {
       throw new BrowserError('BAD_BATCH', `action ${index + 1} args must be an object`)
     }
     validateBatchArgKeys(action.args ?? {}, index)
+    const unknown = unknownArgumentMessage(`action ${index + 1} ${op}`, action.args ?? {}, batchOpArgKeys(op))
+    if (unknown) throw new BrowserError('BAD_BATCH', `${unknown}; no actions ran`)
     const prepared = { op, args: { ...(action.args ?? {}) } }
     for (const phase of ['before', 'after']) {
       if (prepared.args[phase] === undefined) continue
@@ -15630,6 +16928,7 @@ async function batch(settings, args) {
   batchDepth += 1
   try {
     for (const [index, action] of preparedActions.entries()) {
+      assertCommandActive(settings.signal)
       const guarded = action.before !== undefined || action.after !== undefined
       const item = {
         index: index + 1,
@@ -15639,13 +16938,16 @@ async function batch(settings, args) {
         ...(action.expect ? { expect: action.expect } : {}),
       }
       let inner
+      let inputRan = false
       try {
         if (action.before) item.before = await waitForBatchGuard(action.before, 'before')
+        assertCommandActive(settings.signal)
+        inner = await executeOperationUnchecked(action.op, action.args, settings)
+        inputRan = true
         if (guarded) {
           item.attempted = true
           item.mutationPossible = true
         }
-        inner = await executeOperationUnchecked(action.op, action.args, settings)
         for (const field of BATCH_ACTION_FIELDS) {
           if (inner && inner[field] !== undefined) item[field] = inner[field]
         }
@@ -15656,12 +16958,18 @@ async function batch(settings, args) {
         Object.assign(item, finalizeActionEvidence(item, item.expect))
         actions.push(item)
       } catch (error) {
+        if (error?.code === 'COMMAND_ABORTED') throw error
         const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : 'BATCH_ACTION_FAILED'
         const message = error instanceof Error ? error.message : String(error)
         const guard = error?.batchGuard
         if (guard?.waited) item[guard.phase] = guard.waited
-        if (error?.mutationPossible === true) item.mutationPossible = true
-        if (error?.dispatch !== undefined || code === 'DRAG_NO_EFFECT') item.attempted = true
+        // A pre-input refusal (STALE_VIEW, AMBIGUOUS_VIEW, NO_VIEW,
+        // UNKNOWN_LABEL, DETACHED, ...) proves no input was dispatched, so it
+        // must not claim an attempt. An inner op that returned before a later
+        // guard failed did run its input.
+        const dispatched = inputRan || error?.mutationPossible === true || error?.dispatch !== undefined || code === 'DRAG_NO_EFFECT'
+        item.attempted = dispatched
+        item.mutationPossible = dispatched
         if (code === 'DRAG_NO_EFFECT' && (error?.source || error?.destination)) {
           item.drag = {
             status: 'unchanged',
@@ -15684,9 +16992,18 @@ async function batch(settings, args) {
   } finally {
     batchDepth -= 1
   }
+  // A stopped batch must not capture another view or re-attach the debugger.
+  assertCommandActive(settings.signal)
   const elapsedMs = Math.round(performance.now() - actionsStarted)
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
+  // One bounded settle so the single final view does not photograph a navigation
+  // the last action started or a CSS exit animation that is still fading. A
+  // batch whose every action was refused before input has nothing to settle.
+  const settle = actions.some(item => item.attempted !== false)
+    ? await settleBeforeBatchView(tab, windowId)
+    : { settled: false, waitedMs: 0, reason: 'no-input-dispatched' }
+  assertCommandActive(settings.signal)
   await prepareDebuggerRunTab(tab.id).catch(() => {})
   const viewStarted = performance.now()
   const built = await buildBatchView(tab, settings, actionViewForTab(tab, requestedView))
@@ -15708,6 +17025,7 @@ async function batch(settings, args) {
       stoppedEarly,
       ...(failedIndex === undefined ? {} : { failedIndex }),
       elapsedMs,
+      settle,
       viewMs,
     },
     actions,
@@ -15970,6 +17288,7 @@ const INVALIDATE_DOCS_EXPORT_OPS = new Set([
  * @param {Record<string, any>} [io]
  */
 async function executeOperationUnchecked(op, args, normalized, io = {}) {
+  assertCommandActive(normalized.signal)
   if (INVALIDATE_DOCS_EXPORT_OPS.has(op) || (op === 'clipboard' && args?.action === 'paste')) {
     invalidateDocsExportCache()
   }
@@ -16203,45 +17522,62 @@ export function confirmGuardMatches(name) {
 // one at a time in model order, so a module flag cannot leak across commands.
 let confirmGuardActive = false
 
-export async function execute(op, args = {}, settings) {
+/**
+ * @param {string} op
+ * @param {Record<string, any>} args
+ * @param {import('./protocol.js').Settings} settings
+ * @param {{signal?: AbortSignal}} [options] aborts steps of an evicted/cancelled command
+ */
+export async function execute(op, args = {}, settings, options = {}) {
   // The companion stamps commands of a turn that has the confirmation setting
   // on and no approval. It is transport metadata, never a tool argument.
   if (args && typeof args === 'object' && Object.hasOwn(args, 'confirm_guard')) {
     const { confirm_guard: guard, ...rest } = args
     confirmGuardActive = guard === true
     try {
-      return await execute(op, rest, settings)
+      return await execute(op, rest, settings, options)
     } finally {
       confirmGuardActive = false
     }
   }
   const normalized = normalizeSettings(settings)
-  if (normalized.paused) throw new BrowserError('PAUSED', 'Browser access is paused in the side panel.')
-  await prepareDebuggerCommand().catch(() => {})
-  await agentCursor.follow()
-  const cursor = dialogManager.cursor()
+  const signal = options.signal ?? normalized.signal
+  if (signal) normalized.signal = signal
+  const previousSignal = activeCommandSignal
+  activeCommandSignal = signal ?? previousSignal
   try {
-    const result = await executeOperation(op, args, normalized)
-    return refreshActionEvidence(op, await finishDialogResult(op, result, cursor))
-  } catch (error) {
-    if (error?.name === 'ActionExpectError' || ['BAD_EXPECT', 'EXPECT_UNSUPPORTED', 'EXPECT_BASELINE_UNAVAILABLE'].includes(error?.code)) throw error
-    const refusal = await coordinateRefusalWithView(op, args, error, normalized)
-    if (refusal) return refusal
-    if (op === 'dialog' && error?.code !== 'DIALOG_PENDING') throw error
-    let pending = error?.dialog
-    if (!pending) {
-      const active = await getActiveTab(await getWindowId()).catch(() => undefined)
-      pending = active ? dialogManager.pending(active.id) : undefined
+    assertCommandActive(signal)
+    if (normalized.paused) throw new BrowserError('PAUSED', 'Browser access is paused in the side panel.')
+    await prepareDebuggerCommand().catch(() => {})
+    assertCommandActive(signal)
+    await agentCursor.follow()
+    const cursor = dialogManager.cursor()
+    try {
+      const result = await executeOperation(op, args, normalized)
+      return refreshActionEvidence(op, await finishDialogResult(op, result, cursor))
+    } catch (error) {
+      if (error?.code === 'COMMAND_ABORTED') throw error
+      if (error?.name === 'ActionExpectError' || ['BAD_EXPECT', 'EXPECT_UNSUPPORTED', 'EXPECT_BASELINE_UNAVAILABLE'].includes(error?.code)) throw error
+      const refusal = await coordinateRefusalWithView(op, args, error, normalized)
+      if (refusal) return refusal
+      if (op === 'dialog' && error?.code !== 'DIALOG_PENDING') throw error
+      let pending = error?.dialog
+      if (!pending) {
+        const active = await getActiveTab(await getWindowId()).catch(() => undefined)
+        pending = active ? dialogManager.pending(active.id) : undefined
+      }
+      if (!pending) throw error
+      const reports = dialogManager.takeReports(cursor)
+      const tab = await chrome.tabs.get(pending.tabId).catch(() => undefined)
+      const pendingResult = addDialogReports(pendingDialogResult(op, tab, pending), reports)
+      if (supportsActionEvidence(op) && args.expect !== undefined && pendingResult.expect === undefined) pendingResult.expect = args.expect
+      return refreshActionEvidence(op, pendingResult)
+    } finally {
+      // A navigation replaced the page; bring the cursor back without waiting for it.
+      void agentCursor.follow()
     }
-    if (!pending) throw error
-    const reports = dialogManager.takeReports(cursor)
-    const tab = await chrome.tabs.get(pending.tabId).catch(() => undefined)
-    const pendingResult = addDialogReports(pendingDialogResult(op, tab, pending), reports)
-    if (supportsActionEvidence(op) && args.expect !== undefined && pendingResult.expect === undefined) pendingResult.expect = args.expect
-    return refreshActionEvidence(op, pendingResult)
   } finally {
-    // A navigation replaced the page; bring the cursor back without waiting for it.
-    void agentCursor.follow()
+    activeCommandSignal = previousSignal
   }
 }
 

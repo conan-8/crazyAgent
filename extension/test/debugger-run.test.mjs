@@ -95,6 +95,15 @@ test('a queued turn waits for the previous detach before attaching', async t => 
   await endDebuggerRun()
 })
 
+test('an aborted command fails closed before attaching the debugger', async t => {
+  const events = fakeChrome(t)
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(execute('press_key', { key: 'Enter' }, {}, { signal: controller.signal }),
+    error => error.code === 'COMMAND_ABORTED' && /no further input/u.test(error.message))
+  assert.deepEqual(events, [])
+})
+
 test('read-only commands continue when a debugger cannot attach', async t => {
   const events = fakeChrome(t, { attachError: 'Another debugger is active on this tab' })
   await assert.rejects(beginDebuggerRun(), error => error.code === 'DEBUGGER_BUSY')

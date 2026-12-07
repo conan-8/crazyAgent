@@ -1760,6 +1760,28 @@ test('Docs select_text selects one unique match and returns only Find evidence',
   assert.equal(fake.snapshots(), 0)
 })
 
+test('Docs select_text reuses an already focused Find field without replaying its opening shortcut', async () => {
+  const fake = fakeSelectDocs()
+  fake.state.findOpen = true
+  fake.state.findFocused = true
+  fake.state.findValue = 'previous query'
+  const result = await runSelectDocs(fake)
+  assert.equal(result.docs.status, 'selected')
+  assert.equal(fake.events.includes('key:f:2'), false)
+  assert.equal(fake.events.includes('setFind:needle'), true)
+  assert.equal(fake.state.findOpen, false)
+})
+
+test('Docs select_text still establishes Find focus before changing an unfocused retained query', async () => {
+  const fake = fakeSelectDocs()
+  fake.state.findOpen = true
+  fake.state.findFocused = false
+  fake.state.findValue = 'previous query'
+  const result = await runSelectDocs(fake)
+  assert.equal(result.docs.status, 'selected')
+  assert.ok(fake.events.indexOf('key:f:2') < fake.events.indexOf('setFind:needle'))
+})
+
 test('Docs select_text resolves first, last, and nth with bounded wraparound navigation', async () => {
   const cases = [
     { initialCurrent: 3, occurrence: 'first', expected: 1, key: 'key:Enter:0' },
@@ -2381,6 +2403,7 @@ test('Docs format_many applies eight attributes with one baseline, final export,
   ])
   assert.equal(result.docs.action, 'format_many')
   assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(result.observed, 'changed')
   assert.equal(result.docs.editCount, 2)
   assert.equal(result.docs.attemptedCount, 2)
   assert.equal(result.docs.verifiedCount, 2)
@@ -3853,4 +3876,78 @@ test('S3b docsFormatMany applies strikethrough, superscript, subscript, align, a
   const internalAgain = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'visit', link: '#bookmark=id.nbzq3bw2d9yd' }] }, io)
   assert.equal(internalAgain.docs.status, 'already_applied', JSON.stringify(internalAgain.docs))
   assert.equal(state.keys.slice(internalKeys).includes('k:2'), false, 'an exported internal link is recognised as already applied')
+})
+
+test('docsFindQuery holds transient 0-of-0 recount counters past 80ms while still failing closed on genuine 0-of-0', async () => {
+  // Multi-tab Docs can report "0 of 0" for ~200-400ms while recounting after
+  // setFind; accepting "0 of 0" after 80ms caused false DOCS_MATCH_NOT_UNIQUE
+  // failures on text proven present by the tab export.
+  const makeTransientZeroFake = zeroPolls => {
+    let pollsAfterSet = 0
+    const base = fakeFormatManyDocs({ blocks: [formatManyPara('How this works', 'H2')] })
+    const origRun = base.io.runInTab
+    base.io.runInTab = async (_tabId, fn, callArgs) => {
+      const [command] = callArgs ?? []
+      if (command === 'setFind') {
+        pollsAfterSet = 0
+        return origRun(_tabId, fn, callArgs)
+      }
+      if (command === 'find' && base.state.findOpen && base.state.findValue === 'How this works') {
+        pollsAfterSet += 1
+        if (pollsAfterSet <= zeroPolls) {
+          return { ok: true, open: true, enabled: true, focused: true, value: 'How this works', match: { current: 0, total: 0, text: '0 of 0' } }
+        }
+      }
+      return origRun(_tabId, fn, callArgs)
+    }
+    return base
+  }
+
+  // 4 polls (~240ms) of transient "0 of 0" before Docs reports "1 of 1" must succeed.
+  const transient = makeTransientZeroFake(4)
+  const ok = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'How this works', bold: true }] }, transient.io)
+  assert.equal(ok.docs.status, 'completed', JSON.stringify(ok.docs))
+  assert.equal(ok.docs.verifiedCount, 1)
+
+  // Genuine persistent "0 of 0" still settles after DOCS_COUNTER_STALE_HOLD_MS and fails closed.
+  const genuineZero = makeTransientZeroFake(100)
+  const failed = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'How this works', bold: true }] }, genuineZero.io)
+  assert.equal(failed.docs.status, 'failed')
+  assert.equal(failed.docs.failure.code, 'DOCS_MATCH_NOT_UNIQUE')
+  assert.match(failed.docs.failure.message, /found 0 of 0/u)
+})
+
+test('docsOpenFind closes an open Find-and-replace dialog before pressing Ctrl+F, and outline list-marker misses explain prefix omission', async () => {
+  // 1. Open Find-and-replace modal is dismissed with Escape before Ctrl+F runs.
+  let replaceOpen = true
+  const base = fakeFormatManyDocs({ blocks: [formatManyPara('How this works', 'H2')] })
+  const origRun = base.io.runInTab
+  const origKey = base.io.dispatchTrustedKey
+  const trace = []
+  base.io.runInTab = async (_tabId, fn, callArgs) => {
+    const [command] = callArgs ?? []
+    if (command === 'replace') return { ok: true, open: replaceOpen, findEnabled: true, replacementEnabled: true }
+    return origRun(_tabId, fn, callArgs)
+  }
+  base.io.dispatchTrustedKey = async (_tabId, spec, mask) => {
+    trace.push(`${spec.key}:${mask}`)
+    if (spec.key === 'Escape' && replaceOpen) {
+      replaceOpen = false
+      return
+    }
+    return origKey(_tabId, spec, mask)
+  }
+  const res = await docsFormatMany({}, { action: 'format_many', edits: [{ text: 'How this works', bold: true }] }, base.io)
+  assert.equal(res.docs.status, 'completed', JSON.stringify(res.docs))
+  assert.equal(replaceOpen, false)
+  assert.ok(trace.indexOf('Escape:0') < trace.indexOf('f:2'), `expected Escape before Ctrl+F, got ${JSON.stringify(trace)}`)
+
+  // 2. Query starting with an outline synthetic list marker includes an actionable hint.
+  const listBase = fakeFormatManyDocs({ blocks: [formatManyPara('Why Dartmouth (100 words, required):')] })
+  await assert.rejects(
+    docsFormatMany({}, { action: 'format_many', edits: [{ text: '1. Why Dartmouth (100 words, required):', bold: true }] }, listBase.io),
+    error => error.code === 'DOCS_FORMAT_MATCH_NOT_FOUND'
+      && /outline list markers/iu.test(error.message)
+      && /omit the leading marker/iu.test(error.message),
+  )
 })

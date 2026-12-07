@@ -8,7 +8,8 @@
 - Reload the unpacked extension and reopen its panel after `extension/` changes. Restart the companion after companion, provider, or config changes.
 - Do not re-pair the Android phone to this computer (it stays paired with `conan-evo-x3`).
 - **Keep this file lean (test-enforced 12 KB ceiling):** do not append bug-fix mechanics, internal function names, timings, CSS selectors, or milestone history to `AGENTS.md`. Update the matching file in `docs/invariants/` or `docs/STATUS.md` instead; edit `AGENTS.md` only when a cross-cutting contract changes.
-- **End every response with exact user actions (no fluff):** state clearly and concisely what the user needs to do next—whether to reload the unpacked extension / reopen the side panel, restart the companion, run specific benchmarks (with exact mode/details), run any scripts/commands, or "Nothing needed from you."
+- **End every response with exact user actions (no fluff):** for any runtime change, give the user a tight, ordered checklist covering ONLY what is needed to verify the changed paths—(1) exact reload/restart/command steps (reload unpacked extension, reopen side panel, restart companion, or exact scripts), (2) the exact scenario(s) that actually trigger each changed/repaired path (page/initial state, exact prompt or action, mode/effort—never vague "test X"), and (3) what to inspect to call a verdict (`correct`/`partial`/`wrong`/`blocked`) including any key collateral/non-regression check. When no live action is needed, say `"Nothing needed from you."`
+- **End every response with the expected difference (no fluff):** after the user actions, state what will be observably different once the change is loaded and the stated actions are taken—what should behave differently, what must stay the same, and how a user can tell it worked. If the change is internal only and the user should see no visible difference, say exactly that. Do not promise behavior that is not implemented or verified.
 
 ## Change one observable milestone at a time
 
@@ -30,7 +31,7 @@ Use the cheapest gate that can detect the change, then the next:
 2. Real-extension fixture suites for executor changes (`scripts/edge-*-e2e.mjs`). They inspect page state directly but do not evaluate model decisions.
 3. A complete real-sidebar scenario for behavior changes, from a known initial state with independent final-state inspection. `scripts/model-eval.mjs` runs scripted real-model scenarios on an isolated profile with independent checkers.
 
-Panel UI changes also run `scripts/ui-preview.mjs --scenario <name>` (mock bridge). Never present unit tests, mock-bridge previews, or direct-executor suites as real-model acceptance. Repeat important model-driven scenarios enough to tell a lucky run from reliability.
+Panel UI changes also run `scripts/ui-preview.mjs --scenario <name>` (mock bridge). Never present unit tests, mock-bridge previews, or direct-executor suites as real-model acceptance. Repeat important model-driven scenarios enough to tell a lucky run from reliability. Track status strictly as `implemented → loaded → repaired path exercised → independently accepted`: zero errors in unrelated usage never closes a fix, and unrun live checks stay explicitly open rather than being buried under stacked uncommitted changes.
 
 ## Current focus: Google Docs and semantic editing
 
@@ -41,7 +42,7 @@ Priorities: (1) exact deletion/replacement preserving formatting and neighbors; 
 ## Core invariants
 
 - **Tools & concurrency:** 34 standing model-facing tools (25 general, 8 guarded Docs, `agent_request_help`); `/marathon` (legacy alias `/plan`) adds `browser_plan` and opt-in `confirmIrreversible` adds `agent_request_confirmation` (coexisting). Mutations run exclusively in model order; only `browser_tabs`, `browser_places`, `browser_read_text`, `browser_docs_read`, and `browser_downloads` are parallel-safe.
-- **Fail closed:** Ambiguity, stale or drifted views, unsupported frames, paths outside Downloads, viewport capture drift (`CAPTURE_VIEWPORT_MISMATCH`), and unavailable colors fail with a code instead of guessing or substituting. `ctrl`/`cmd`+`W` is rejected in code.
+- **Fail closed:** Ambiguity, stale or drifted views, unsupported frames, paths outside Downloads, viewport capture drift (`CAPTURE_VIEWPORT_MISMATCH`), and unavailable colors fail with a code instead of guessing or substituting. `ctrl`/`cmd`+`W`, `ctrl`/`cmd`+`F4`, and `alt`+`F4` are rejected in code.
 - **Refusals stay refusals:** Pre-input coordinate refusals (`STALE_VIEW`/`AMBIGUOUS_VIEW`/`NO_VIEW`) return `attempted:false` with a fresh full view and stay refused until re-measured. Drags revalidate endpoints and cancel with `DRAG_STALE_TARGET` on unexpected drift or obstruction; iframe/canvas/video drags report `unknown`. After two consecutive `SIDE_PANEL_CLOSED` results, browser calls fail fast until recovery or a new turn.
 - **DOM & canvas targeting:** Never mutate `contenteditable` with `execCommand` or `selectNodeContents` (use the trusted CDP pipeline). Keep hitboxes, coordinate grids, and loupes model-only (`displayImage` stays clean for humans; yellow cursor hides before capture). Do not relax canvas-editor coordinate/batching/verification guards.
 - **Evidence is separate from outcome:** Keep `observed`, `expectation`, `outcome`, and `mutationPossible` apart. Failed expectations never trigger re-aiming, retry, or re-mutation. DOM readback, `DONE`/`PARTIAL`/`BLOCKED`, plan completion, and `docsVerification` are not verification.

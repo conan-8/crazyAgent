@@ -332,5 +332,67 @@ const equationContext = await evaluate(`(async () => { ${prefix}
 assert.deepEqual(equationContext, { before: false, during: true, after: false, elsewhere: false })
 console.log('PASS equation context: disabled toolbar -> focused enabled controls -> disabled toolbar; other-field focus refuses equation keys')
 
+const visualAutoView = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    document.body.replaceChildren()
+    const canvas = document.createElement('canvas')
+    canvas.id = 'auto-view-canvas'
+    canvas.width = innerWidth
+    canvas.height = innerHeight
+    canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh'
+    document.body.appendChild(canvas)
+    const context = canvas.getContext('2d')
+    context.fillStyle = '#134e4a'
+    context.fillRect(0, 0, canvas.width, canvas.height)
+    context.fillStyle = '#fbbf24'
+    context.fillRect(40, 40, 120, 120)
+    const button = document.createElement('button')
+    button.textContent = 'Paint canvas'
+    button.style.cssText = 'position:fixed;top:20px;left:200px;z-index:1'
+    button.addEventListener('click', () => {
+      context.fillStyle = '#ff0000'
+      context.fillRect(200, 200, 20, 20)
+    })
+    window.__canvasKeyEvents = []
+    window.addEventListener('keydown', event => {
+      window.__canvasKeyEvents.push({ key: event.key, trusted: event.isTrusted, target: event.target.tagName })
+      if (event.key !== 'a') return
+      event.preventDefault()
+      context.fillStyle = '#0000ff'
+      context.fillRect(200, 200, 20, 20)
+    }, true)
+    document.body.appendChild(button)
+  } })
+  const visual = await mod.execute('auto_view', {}, settings)
+  const clicked = await mod.execute('click', { label: visual.labels.find(item => item.text === 'Paint canvas').id }, settings)
+  const pixel = async () => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => Array.from(document.getElementById('auto-view-canvas').getContext('2d').getImageData(205, 205, 1, 1).data) }))[0].result
+  const clickPixel = await pixel()
+  const batch = await mod.execute('batch', { view: 'none', actions: [{ op: 'press_key', args: { key: 'a' } }] }, settings)
+  const keyPixel = await pixel()
+  const keyEvents = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => window.__canvasKeyEvents }))[0].result
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    const paragraph = document.createElement('p')
+    paragraph.textContent = 'A normal readable document.'
+    document.body.replaceChildren(paragraph)
+  } })
+  const readable = await mod.execute('auto_view', {}, settings)
+  return {
+    visual: { hasImage: Boolean(visual.image?.data), surfaces: visual.surfaces, viewport: visual.viewport },
+    canvasInput: { clickChanged: clicked.changed, keyChanged: batch.actions[0].changed, clickPixel, keyPixel, keyEvents, batch: batch.batch, action: batch.actions[0] },
+    readable: { hasImage: Boolean(readable.image?.data), reason: readable.capture?.reason, text: readable.text },
+  }
+})()`)
+assert.deepEqual(visualAutoView.canvasInput.clickPixel, [255, 0, 0, 255], 'the click repainted canvas without changing DOM text')
+assert.deepEqual(visualAutoView.canvasInput.keyPixel, [0, 0, 255, 255], JSON.stringify(visualAutoView.canvasInput))
+assert.equal(visualAutoView.canvasInput.clickChanged, null, 'DOM-only click evidence cannot declare unchanged canvas pixels')
+assert.equal(visualAutoView.canvasInput.keyChanged, null, 'DOM-only batch evidence cannot declare unchanged canvas pixels')
+console.log('PASS canvas-only click and batch effects remain unknown to DOM-only measurements')
+assert.equal(visualAutoView.visual.hasImage, true, 'a dominant canvas receives an automatic screenshot')
+assert.ok(visualAutoView.visual.surfaces.some(surface => surface.kind === 'canvas'))
+assert.equal(visualAutoView.readable.hasImage, false, 'ordinary readable pages stay DOM-first')
+assert.equal(visualAutoView.readable.reason, 'DOM_FIRST_AUTO_VIEW')
+assert.match(visualAutoView.readable.text, /A normal readable document/)
+console.log('PASS dominant-canvas auto view captures while ordinary DOM stays text-only')
+
 console.log('\nALL CANVAS CHECKS PASSED')
 panel.close()

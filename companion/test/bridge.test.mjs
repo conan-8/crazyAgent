@@ -41,14 +41,14 @@ function queueMessages(ws) {
   }
 }
 
-async function connect(url, role, token = TOKEN) {
+async function connect(url, role, token = TOKEN, host) {
   const ws = new WebSocket(url)
   const messages = queueMessages(ws)
   await new Promise((resolve, reject) => {
     ws.once('open', resolve)
     ws.once('error', reject)
   })
-  ws.send(JSON.stringify({ v: 1, type: 'hello', role, token, version: 1 }))
+  ws.send(JSON.stringify({ v: 1, type: 'hello', role, token, version: 1, ...(host ? { host } : {}) }))
   const hello = await messages.next(message => message.type === 'hello.ok')
   assert.equal(hello.type, 'hello.ok')
   return { ws, messages }
@@ -893,4 +893,46 @@ test('M1 deadlineAt and browser.cancel forward cleanly, drop late results, and p
   assert.equal(Number.isFinite(autoCmd.deadlineAt), true)
   const autoCancel = await ui.messages.next(m => m.type === 'browser.cancel' && m.id === autoCmd.id)
   assert.equal(autoCancel.reason, 'timeout')
+})
+
+test('identical UI reconnect notices are counted, not printed, inside the window', async t => {
+  const logs = []
+  const { bridge, url } = await setup(t, { log: message => logs.push(message) })
+
+  // An MV3 service worker wakes and reconnects dozens of times per session.
+  for (let index = 0; index < 3; index += 1) {
+    const client = await connect(url, 'ui', TOKEN, 'background')
+    t.after(() => client.ws.close())
+  }
+  assert.equal(logs.filter(message => message.includes('background executor connected')).length, 1)
+  assert.equal(logs.filter(message => message.includes('more identical')).length, 0)
+
+  await bridge.stop()
+  const summaries = logs.filter(message => message.includes('more identical'))
+  assert.equal(summaries.length, 1)
+  assert.match(summaries[0], /2 more identical "bridge: background executor connected" notice\(s\) in the previous 60s/u)
+})
+
+test('the evicted UI is told whether a panel or the background executor took the slot', async t => {
+  const { url } = await setup(t)
+
+  const closedBy = ws => new Promise(resolve => {
+    ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() }))
+  })
+
+  const first = await connect(url, 'ui')
+  const firstClosed = closedBy(first.ws)
+  const background = await connect(url, 'ui', TOKEN, 'background')
+  t.after(() => { first.ws.close(); background.ws.close() })
+  const evictedByExecutor = await firstClosed
+  assert.equal(evictedByExecutor.code, 4000)
+  assert.match(evictedByExecutor.reason, /background executor/)
+
+  const panel = await connect(url, 'ui')
+  const panelClosed = closedBy(panel.ws)
+  const otherPanel = await connect(url, 'ui')
+  t.after(() => { panel.ws.close(); otherPanel.ws.close() })
+  const evictedByPanel = await panelClosed
+  assert.equal(evictedByPanel.code, 4000)
+  assert.match(evictedByPanel.reason, /another side panel/)
 })

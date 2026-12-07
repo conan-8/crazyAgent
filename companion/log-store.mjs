@@ -7,14 +7,17 @@
  *
  * Redaction is applied to every event before it is written: pairing tokens,
  * API-key-shaped strings, authorization headers, secret-named fields, and
- * inline image/base64 payloads never enter events.jsonl. Screenshots are stored
- * as separate files and are included only when the exporter chooses to.
+ * inline image/base64 payloads never enter events.jsonl. The same redaction
+ * covers exported turn text and signals, so a key masked in events.jsonl cannot
+ * reappear in summary.json or summary.md. Screenshots are stored as separate
+ * files and are included only when the exporter chooses to.
  */
 
 import { appendFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { zipSync, strToU8 } from 'fflate'
+import { normalizeBrowserEvidence } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
 
 /**
  * D4 part 2: a busy run logged each browser result several times (ui capture,
@@ -35,6 +38,231 @@ const SENSITIVE_KEY = /(?:^|_)(?:token|api[-_]?key|secret|password|passwd|author
 const SENSITIVE_QUERY = /([?&](?:token|key|api_key|apikey|secret|password|passwd|auth|authorization|code|session|sig|signature)=)[^&#\s]+/giu
 const API_KEY_SHAPE = /(sk-[A-Za-z0-9_-]{16,})/gu
 const BEARER_SHAPE = /(Bearer\s+)[A-Za-z0-9._~+/=-]+/giu
+
+/*
+ * A page wraps a key across lines and the model re-quotes it in pieces, so
+ * `API_KEY_SHAPE` alone stops at the first gap and writes the rest of the
+ * credential to events.jsonl. These bounds keep the wrapped-key scan cheap and
+ * keep ordinary prose readable.
+ */
+const KEY_PREFIX_SHAPE = /sk-[A-Za-z0-9_-]*/gu
+const KEY_TOKEN_SHAPE = /[A-Za-z0-9_-]+/yu
+const KEY_ALPHABET = /^[A-Za-z0-9_-]+$/u
+/** `sk-` plus the 16 characters `API_KEY_SHAPE` already requires. */
+const KEY_MIN_LENGTH = 19
+/** A whitespace-split continuation must be at least this long to be swallowed. */
+const KEY_CONTINUATION_MIN = 12
+const KEY_MAX_CONTINUATIONS = 8
+const KEY_MAX_LENGTH = 512
+/** Shortest fragment of a tracked key that is redacted on sight. */
+const KEY_FRAGMENT_MIN = 6
+/** …and a short fragment must mix this many character classes (keeps `sk-api` readable). */
+const KEY_FRAGMENT_CLASSES = 3
+/** Shared substring that marks a token as a mangled copy of a tracked key. */
+const KEY_FUZZY_MIN = 12
+const KEY_TRACK_LIMIT = 512
+const JOIN_SCAN_LIMIT = 1_000_000
+
+/** @param {string} token */
+function keyClassCount(token) {
+  let classes = 0
+  if (/[0-9]/u.test(token)) classes += 1
+  if (/[A-Z]/u.test(token)) classes += 1
+  if (/[a-z]/u.test(token)) classes += 1
+  if (/[-_]/u.test(token)) classes += 1
+  return classes
+}
+
+/**
+ * A wrapped continuation is only swallowed while it still looks like key
+ * material: long, restricted to the key alphabet, and mixing character
+ * classes. Prose words and short tokens fail this and stay in the log.
+ * @param {string} token
+ */
+function looksLikeKeyMaterial(token) {
+  return token.length >= KEY_CONTINUATION_MIN
+    && token.length <= KEY_MAX_LENGTH
+    && KEY_ALPHABET.test(token)
+    && keyClassCount(token) >= KEY_FRAGMENT_CLASSES
+}
+
+/**
+ * Locate every API key in `text`, extending each `sk-…` prefix across the
+ * whitespace/newline gaps a page or a model introduces.
+ * @param {string} text
+ * @returns {Array<{start: number, end: number, value: string}>}
+ */
+function findWrappedKeys(text) {
+  /** @type {Array<{start: number, end: number, value: string}>} */
+  const found = []
+  KEY_PREFIX_SHAPE.lastIndex = 0
+  let match
+  while ((match = KEY_PREFIX_SHAPE.exec(text)) !== null) {
+    const start = match.index
+    let end = start + match[0].length
+    let value = match[0]
+    for (let i = 0; i < KEY_MAX_CONTINUATIONS; i += 1) {
+      let cursor = end
+      while (cursor < text.length && /\s/u.test(text[cursor])) cursor += 1
+      if (cursor === end || cursor >= text.length) break
+      KEY_TOKEN_SHAPE.lastIndex = cursor
+      const next = KEY_TOKEN_SHAPE.exec(text)
+      if (!next || !looksLikeKeyMaterial(next[0])) break
+      if (value.length + next[0].length > KEY_MAX_LENGTH) break
+      value += next[0]
+      end = cursor + next[0].length
+    }
+    const wholeKey = match[0].length >= KEY_MIN_LENGTH
+    const wrappedKey = value !== match[0] && value.length >= KEY_MIN_LENGTH && looksLikeKeyMaterial(value)
+    if (!wholeKey && !wrappedKey) continue
+    found.push({ start, end, value })
+    KEY_PREFIX_SHAPE.lastIndex = end
+  }
+  return found
+}
+
+/**
+ * Keys observed anywhere in this run. Once a key is seen, later events may
+ * quote it split, wrapped, or retyped; those fragments are masked too.
+ */
+class KeyTracker {
+  constructor() {
+    /** @type {string[]} */
+    this.values = []
+    /** Every {@link KEY_FUZZY_MIN}-character window of every tracked key. */
+    this.grams = new Set()
+  }
+
+  /** @param {string} value */
+  remember(value) {
+    if (value.length < KEY_MIN_LENGTH || value.length > KEY_MAX_LENGTH) return
+    if (this.values.includes(value)) return
+    this.values.push(value)
+    for (let i = 0; i + KEY_FUZZY_MIN <= value.length; i += 1) {
+      this.grams.add(value.slice(i, i + KEY_FUZZY_MIN))
+    }
+    if (this.values.length > KEY_TRACK_LIMIT) {
+      this.values.splice(0, this.values.length - KEY_TRACK_LIMIT)
+      this.grams = new Set()
+      for (const kept of this.values) {
+        for (let i = 0; i + KEY_FUZZY_MIN <= kept.length; i += 1) {
+          this.grams.add(kept.slice(i, i + KEY_FUZZY_MIN))
+        }
+      }
+    }
+  }
+
+  /** @param {string} token */
+  matches(token) {
+    for (const value of this.values) {
+      if (value.includes(token)) {
+        if (token.length >= KEY_CONTINUATION_MIN || keyClassCount(token) >= KEY_FRAGMENT_CLASSES) return true
+      } else if (token.includes(value)) {
+        return true
+      }
+    }
+    // A token the model retyped with look-alike glyphs still shares long runs
+    // with the real key; a shared window is enough to refuse it.
+    if (token.length >= KEY_FUZZY_MIN) {
+      for (let i = 0; i + KEY_FUZZY_MIN <= token.length; i += 1) {
+        if (this.grams.has(token.slice(i, i + KEY_FUZZY_MIN))) return true
+      }
+    }
+    return false
+  }
+}
+
+/**
+ * Redact whole keys including their whitespace-split continuations, and track
+ * each one so later events cannot leak a fragment of it.
+ * @param {string} text
+ * @param {KeyTracker} keys
+ */
+function redactWrappedKeys(text, keys) {
+  const found = findWrappedKeys(text)
+  if (found.length === 0) return text
+  let out = ''
+  let last = 0
+  for (const key of found) {
+    keys.remember(key.value)
+    out += text.slice(last, key.start) + '[redacted-key]'
+    last = key.end
+  }
+  return out + text.slice(last)
+}
+
+/**
+ * Redact fragments and mangled copies of keys already seen in this run.
+ * @param {string} text
+ * @param {KeyTracker} keys
+ */
+function redactKnownKeys(text, keys) {
+  if (keys.values.length === 0) return text
+  const tokenShape = /[A-Za-z0-9_-]+/gu
+  let out = ''
+  let last = 0
+  let match
+  while ((match = tokenShape.exec(text)) !== null) {
+    const token = match[0]
+    if (token.length < KEY_FRAGMENT_MIN || !keys.matches(token)) continue
+    out += text.slice(last, match.index) + '[redacted-key]'
+    last = match.index + token.length
+  }
+  return last === 0 ? text : out + text.slice(last)
+}
+
+/**
+ * A key can be split across adjacent string items (provider stream chunks, page
+ * lines) where per-item redaction cannot see it. Scan the joined text and mask
+ * the participating part of every item that carries a piece of a key.
+ * @param {unknown[]} items
+ * @param {KeyTracker} keys
+ * @returns {unknown[]}
+ */
+function maskJoinedKeys(items, keys) {
+  if (items.length < 2) return items
+  let total = 0
+  for (const item of items) {
+    if (typeof item !== 'string') return items
+    total += item.length
+    if (total > JOIN_SCAN_LIMIT) return items
+  }
+  const joined = items.join('')
+  if (!joined.includes('sk-')) return items
+  const found = findWrappedKeys(joined)
+  if (found.length === 0) return items
+
+  const offsets = []
+  let cursor = 0
+  for (const item of items) {
+    offsets.push(cursor)
+    cursor += /** @type {string} */ (item).length
+  }
+  /** @type {Array<Array<[number, number]>>} */
+  const ranges = items.map(() => [])
+  for (const key of found) {
+    keys.remember(key.value)
+    for (let i = 0; i < items.length; i += 1) {
+      const start = offsets[i]
+      const end = start + /** @type {string} */ (items[i]).length
+      const from = Math.max(key.start, start)
+      const to = Math.min(key.end, end)
+      if (from < to) ranges[i].push([from - start, to - start])
+    }
+  }
+  return items.map((item, i) => {
+    if (ranges[i].length === 0) return item
+    const text = /** @type {string} */ (item)
+    let out = ''
+    let last = 0
+    for (const [from, to] of ranges[i]) {
+      if (from < last) continue
+      out += text.slice(last, from) + '[redacted-key]'
+      last = to
+    }
+    return out + text.slice(last)
+  })
+}
 
 function isoNow() {
   return new Date().toISOString()
@@ -70,10 +298,16 @@ function eventMessage(data) {
   }
 }
 
-/** @param {string} text @param {string} secret */
-function redactString(text, secret) {
+/** @param {string} text @param {string} secret @param {KeyTracker} [keys] */
+function redactString(text, secret, keys = new KeyTracker()) {
   let value = String(text)
   if (secret.length > 0) value = value.split(secret).join('[redacted-token]')
+  // Register from the value before the shape replacements so a key that also
+  // sits in a bearer header or a query string is still tracked for later events.
+  if (value.includes('sk-') || keys.values.length > 0) {
+    value = redactWrappedKeys(value, keys)
+    value = redactKnownKeys(value, keys)
+  }
   value = value.replace(API_KEY_SHAPE, '[redacted-key]')
   value = value.replace(BEARER_SHAPE, '$1[redacted]')
   value = value.replace(SENSITIVE_QUERY, '$1[redacted]')
@@ -86,11 +320,14 @@ function redactString(text, secret) {
  * @param {string} secret
  * @param {number} [depth]
  * @param {WeakSet<object>} [seen]
+ * @param {KeyTracker} [keys]
  * @returns {unknown}
  */
-function sanitize(value, secret, depth = 0, seen = new WeakSet()) {
+function sanitize(value, secret, depth = 0, seen = new WeakSet(), keys = new KeyTracker()) {
   if (value === null || value === undefined) return value
-  if (typeof value === 'string') return redactString(truncate(value, 20_000), secret)
+  // Redact before truncating: a key that straddles the 20,000-character cut
+  // would otherwise leave an unredacted tail in the log.
+  if (typeof value === 'string') return truncate(redactString(value, secret, keys), 20_000)
   if (typeof value === 'number' || typeof value === 'boolean') return value
   if (typeof value === 'bigint') return value.toString()
   if (typeof value === 'function') return '[function]'
@@ -100,11 +337,12 @@ function sanitize(value, secret, depth = 0, seen = new WeakSet()) {
   seen.add(value)
 
   if (value instanceof Error) {
-    return sanitize({ name: value.name, message: value.message, stack: value.stack }, secret, depth + 1, seen)
+    return sanitize({ name: value.name, message: value.message, stack: value.stack }, secret, depth + 1, seen, keys)
   }
   if (Array.isArray(value)) {
     const cap = 100
-    const out = value.slice(0, cap).map(item => sanitize(item, secret, depth + 1, seen))
+    const items = maskJoinedKeys(value.slice(0, cap), keys)
+    const out = items.map(item => sanitize(item, secret, depth + 1, seen, keys))
     if (value.length > cap) out.push(`[truncated ${value.length - cap} items]`)
     return out
   }
@@ -132,7 +370,16 @@ function sanitize(value, secret, depth = 0, seen = new WeakSet()) {
       out[key] = `[base64 omitted: ${entry.length} chars]`
       continue
     }
-    out[key] = sanitize(entry, secret, depth + 1, seen)
+    if (key === 'browserEvidence' && depth <= 6) {
+      const normalized = normalizeBrowserEvidence(entry)
+      if (normalized.state === 'valid') {
+        const { steps, ...header } = normalized.evidence
+        out[key] = sanitize(header, secret, depth + 1, seen, keys)
+        if (steps) out[key].steps = steps.map(step => sanitize(step, secret, depth + 2, seen, keys))
+        continue
+      }
+    }
+    out[key] = sanitize(entry, secret, depth + 1, seen, keys)
   }
   return out
 }
@@ -143,6 +390,28 @@ function severityFor(type, source) {
   if (/warn|disconnect|timeout|quota|protected|paused|cancel/iu.test(type)) return 'warn'
   if (/start|end|ready|result|call|export|connected/iu.test(type)) return 'info'
   return 'debug'
+}
+
+/** Duration beyond which a tool result is a candidate for a SLOW_TOOL signal. */
+const SLOW_TOOL_MS = 5_000
+
+function declaredToolWaitMs(name, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return 0
+  const ms = value => Number.isSafeInteger(value) && value >= 0 ? value : 0
+  const actionWait = (op, fields) => op === 'wait_for' ? ms(fields.ms)
+    : op === 'press_key' ? ms(fields.hold_ms) || ms(fields.repeat) * 50 : 0
+  if (name !== 'browser_batch') return actionWait(String(name).replace(/^browser_/u, ''), args)
+  if (!Array.isArray(args.actions) || args.actions.length > 20) return 0
+  return args.actions.reduce((sum, action) => {
+    if (!action || typeof action !== 'object') return sum
+    const fields = action.args && typeof action.args === 'object' ? action.args : action
+    return sum + actionWait(action.op, fields) + ms((action.before ?? fields.before)?.ms) + ms((action.after ?? fields.after)?.ms)
+  }, 0)
+}
+
+export function formatTerminalMessage(message, now = new Date()) {
+  const prefix = `${now.toISOString()} [crazyagent] `
+  return `${String(message).split(/\r?\n/u).map(line => prefix + line).join('\n')}\n`
 }
 
 export class LogStore {
@@ -159,6 +428,8 @@ export class LogStore {
     this.root = options.root
     this.runId = options.runId
     this.secret = options.secret ?? ''
+    /** API keys observed in this run; their fragments are redacted everywhere after. */
+    this.keys = new KeyTracker()
     this.meta = options.meta ?? {}
     this.maxInlineBytes = options.maxInlineBytes ?? 12 * 1024 * 1024
     this.dir = join(this.root, this.runId)
@@ -198,6 +469,10 @@ export class LogStore {
     this.frameInStats = new Map()
     this.frameInPending = 0
     this.frameInBytes = 0
+    /** Pending outbound keepalive `pong` counts/bytes by `role:type`. */
+    this.frameOutStats = new Map()
+    this.frameOutPending = 0
+    this.frameOutBytes = 0
   }
 
   async init() {
@@ -226,7 +501,36 @@ export class LogStore {
   }
 
   #sanitize(value) {
-    return sanitize(value, this.secret)
+    return sanitize(value, this.secret, 0, new WeakSet(), this.keys)
+  }
+
+  /** @param {string} text */
+  #redactText(text) {
+    return redactString(text ?? '', this.secret, this.keys)
+  }
+
+  /**
+   * Deep-copy an export value with the same string redaction used for events.
+   * Arrays are joined first so a key split across sibling items is masked in
+   * every item that carries a piece of it. Nothing is truncated here, so the
+   * redactor always sees the whole key before a caller cuts the text.
+   * @param {unknown} value
+   * @param {WeakSet<object>} [seen]
+   * @returns {unknown}
+   */
+  #redactExport(value, seen = new WeakSet()) {
+    if (typeof value === 'string') return this.#redactText(value)
+    if (value === null || typeof value !== 'object') return value
+    if (seen.has(value)) return '[circular]'
+    seen.add(value)
+    if (Array.isArray(value)) {
+      return maskJoinedKeys(value, this.keys).map(item => this.#redactExport(item, seen))
+    }
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = this.#redactExport(entry, seen)
+    }
+    return out
   }
 
   /**
@@ -304,8 +608,8 @@ export class LogStore {
     this.signals.push({
       time: isoNow(),
       severity,
-      code: truncate(code, 120),
-      message: truncate(message, 500),
+      code: truncate(this.#redactText(code), 120),
+      message: truncate(this.#redactText(message), 500),
       turnId: meta.turnId ?? this.currentTurnId,
       callId: meta.callId,
     })
@@ -421,6 +725,12 @@ export class LogStore {
       this.#accumulateFrameIn(entry)
       return
     }
+    // Outbound `pong` keepalives otherwise append thousands of idle lines to
+    // events.jsonl; summarize them the same way while logging all real frames.
+    if (entry.direction === 'out' && frame.type === 'pong' && !this.fullFrames) {
+      this.#accumulateFrameOut(entry)
+      return
+    }
     this.record('bridge', `frame.${entry.direction}`, {
       role: entry.role,
       frame,
@@ -429,6 +739,50 @@ export class LogStore {
       callId: frame.callId,
       severity: frame.type === 'chat.error' ? 'error' : 'debug',
     })
+  }
+
+  /**
+   * Accumulate one outbound keepalive frame into the pending summary instead of
+   * writing a full line. Flushes every {@link FRAME_IN_SUMMARY_EVERY} frames.
+   * @param {{direction: string, role?: string, frame: Record<string, any>}} entry
+   */
+  #accumulateFrameOut(entry) {
+    const frame = entry.frame
+    const key = `${entry.role ?? '?'}:${typeof frame.type === 'string' ? frame.type : '?'}`
+    let bytes = 0
+    try {
+      bytes = Buffer.byteLength(JSON.stringify(frame))
+    } catch {
+      bytes = 0
+    }
+    const stat = this.frameOutStats.get(key) ?? { count: 0, bytes: 0 }
+    stat.count += 1
+    stat.bytes += bytes
+    this.frameOutStats.set(key, stat)
+    this.frameOutPending += 1
+    this.frameOutBytes += bytes
+    if (this.frameOutPending >= FRAME_IN_SUMMARY_EVERY) this.#flushFrameOutSummary()
+  }
+
+  /**
+   * Write pending outbound keepalive counts/bytes as one summary event and reset.
+   */
+  #flushFrameOutSummary() {
+    if (this.frameOutPending === 0) return
+    const byType = [...this.frameOutStats.entries()]
+      .map(([key, stat]) => {
+        const sep = key.indexOf(':')
+        return { role: key.slice(0, sep), type: key.slice(sep + 1), count: stat.count, bytes: stat.bytes }
+      })
+      .sort((a, b) => b.count - a.count)
+    this.record('bridge', 'frame.out.summary', {
+      frames: this.frameOutPending,
+      bytes: this.frameOutBytes,
+      byType,
+    }, { turnId: this.currentTurnId, severity: 'debug', noSignal: true })
+    this.frameOutStats.clear()
+    this.frameOutPending = 0
+    this.frameOutBytes = 0
   }
 
   /**
@@ -530,9 +884,17 @@ export class LogStore {
 
   /**
    * @param {string} turnId
-   * @param {{callId?: string, ok?: boolean, text?: string, durationMs?: number}} result
+   * @param {{callId?: string, ok?: boolean, text?: string, durationMs?: number, browserEvidence?: unknown}} result
    */
   toolResult(turnId, result) {
+    const normalized = normalizeBrowserEvidence(Object.hasOwn(result, 'browserEvidence') ? result.browserEvidence ?? null : undefined)
+    // Persist only the closed evidence schema, preserving malformed presence so
+    // log replay cannot silently revive legacy text-based progress accounting.
+    const { browserEvidence: _untrusted, ...fields } = result
+    result = normalized.state === 'absent' ? fields : {
+      ...fields,
+      browserEvidence: normalized.state === 'valid' ? normalized.evidence : { version: 1, invalid: true },
+    }
     const turn = this.#ensureTurn(turnId)
     let tool = result.callId ? turn.tools.find(item => item.callId === result.callId) : undefined
     if (!tool) {
@@ -542,6 +904,8 @@ export class LogStore {
     tool.ok = result.ok !== false
     tool.result = result.text
     tool.durationMs = result.durationMs
+    if (normalized.state !== 'absent') tool.browserEvidence = result.browserEvidence
+    else delete tool.browserEvidence
     this.record('companion', 'tool.result', result, {
       turnId,
       callId: result.callId,
@@ -551,8 +915,20 @@ export class LogStore {
     if (!tool.ok) {
       this.signal('TOOL_FAILED', `${tool.name ?? 'tool'} failed: ${truncate(result.text ?? '', 200)}`, 'warn', { turnId, callId: result.callId })
     }
-    if (Number(result.durationMs) > 5_000) {
-      this.signal('SLOW_TOOL', `${tool.name ?? 'tool'} took ${Math.round(result.durationMs)}ms`, 'info', { turnId, callId: result.callId })
+    const durationMs = Number(result.durationMs)
+    if (Number.isFinite(durationMs) && durationMs >= 0) {
+      // A declared wait or key hold is the tool doing what it was asked; only
+      // the unexplained remainder is a diagnostic signal.
+      const intentionalWaitMs = declaredToolWaitMs(tool.name, tool.args)
+      const overheadMs = Math.max(0, Math.round(durationMs) - intentionalWaitMs)
+      tool.intentionalWaitMs = intentionalWaitMs
+      tool.overheadMs = overheadMs
+      if (durationMs > SLOW_TOOL_MS && (!tool.ok || overheadMs > SLOW_TOOL_MS)) {
+        const detail = intentionalWaitMs > 0
+          ? ` (${intentionalWaitMs}ms declared wait, ${overheadMs}ms overhead)`
+          : ''
+        this.signal('SLOW_TOOL', `${tool.name ?? 'tool'} took ${Math.round(durationMs)}ms${detail}`, 'info', { turnId, callId: result.callId })
+      }
     }
   }
 
@@ -562,6 +938,7 @@ export class LogStore {
    */
   turnEnd(turnId, end = {}) {
     this.#flushFrameInSummary()
+    this.#flushFrameOutSummary()
     const turn = this.#ensureTurn(turnId)
     const aborted = end.aborted === true
     turn.endedAt = isoNow()
@@ -793,7 +1170,7 @@ export class LogStore {
   }
 
   serializeTurns() {
-    return this.turnOrder.map(id => this.turns.get(id)).filter(Boolean).map(turn => ({
+    return this.turnOrder.map(id => this.turns.get(id)).filter(Boolean).map(turn => this.#redactExport({
       turnId: turn.turnId,
       index: turn.index,
       startedAt: turn.startedAt,
@@ -824,7 +1201,7 @@ export class LogStore {
     lines.push('## Environment')
     lines.push('')
     lines.push('```json')
-    lines.push(JSON.stringify({
+    lines.push(JSON.stringify(this.#redactExport({
       provider: this.meta.provider,
       model: this.meta.model,
       reasoningEffort: this.meta.reasoningEffort,
@@ -836,7 +1213,7 @@ export class LogStore {
       arch: process.arch,
       sessionId: this.sessionId,
       extension: this.context,
-    }, null, 2))
+    }), null, 2))
     lines.push('```')
     lines.push('')
     lines.push('## Signals')
@@ -845,7 +1222,7 @@ export class LogStore {
       lines.push('No warnings or errors detected.')
     } else {
       for (const signal of this.signals.slice(-60)) {
-        lines.push(`- **${signal.severity.toUpperCase()}** \`${signal.code}\`${signal.turnId ? ` (${signal.turnId})` : ''}: ${signal.message}`)
+        lines.push(`- **${signal.severity.toUpperCase()}** \`${this.#redactText(signal.code)}\`${signal.turnId ? ` (${signal.turnId})` : ''}: ${this.#redactText(signal.message)}`)
       }
     }
     lines.push('')
@@ -857,20 +1234,23 @@ export class LogStore {
     for (const turnId of this.turnOrder) {
       const turn = this.turns.get(turnId)
       if (!turn) continue
+      // Redact the whole value before any split/truncate so a key that straddles
+      // a cut below cannot leave an unredacted tail in the markdown.
+      const userText = this.#redactText(turn.userText)
       lines.push('')
-      lines.push(`### Turn ${turn.index} — ${truncate(turn.userText.split('\n')[0] || '(no text)', 120)}`)
+      lines.push(`### Turn ${turn.index} — ${truncate(userText.split('\n')[0] || '(no text)', 120)}`)
       lines.push('')
       lines.push(`- turn: \`${turn.turnId}\``)
       lines.push(`- started: ${turn.startedAt}`)
       if (turn.endedAt) lines.push(`- ended: ${turn.endedAt}`)
       if (turn.timings) lines.push(`- timings: \`${JSON.stringify(turn.timings)}\``)
       if (turn.usage) lines.push(`- usage: \`${JSON.stringify(turn.usage)}\``)
-      if (turn.ok === false) lines.push(`- **FAILED**: ${turn.error ?? 'unknown error'}`)
+      if (turn.ok === false) lines.push(`- **FAILED**: ${this.#redactText(turn.error ?? 'unknown error')}`)
       lines.push('')
       lines.push('**User**')
       lines.push('')
       lines.push('```text')
-      lines.push(truncate(turn.userText, 2_000))
+      lines.push(truncate(userText, 2_000))
       lines.push('```')
       if (turn.browser.length > 0) {
         lines.push('')
@@ -886,7 +1266,7 @@ export class LogStore {
             action.scroll ? `scroll ${action.scroll.container ?? 'document'} y=${Math.round(action.scroll.y ?? 0)}/${Math.round(action.scroll.maxY ?? 0)}` : '',
             action.moved ? `moved ${Math.round(action.moved.dx ?? 0)},${Math.round(action.moved.dy ?? 0)}` : '',
             Number.isFinite(action.tabsCount) ? `${action.tabsCount} tabs` : '',
-            action.error?.message ? `error: ${action.error.message}` : '',
+            action.error?.message ? `error: ${this.#redactText(action.error.message)}` : '',
           ].filter(Boolean)
           lines.push(`- ${bits.join(' · ')}`)
           if (action.screenshot) lines.push(`  - screenshot: [${action.screenshot}](${action.screenshot})`)
@@ -898,8 +1278,8 @@ export class LogStore {
         lines.push('')
         for (const tool of turn.tools) {
           lines.push(`- \`${tool.name ?? 'tool'}\`${tool.callId ? ` (${tool.callId})` : ''}${tool.ok === false ? ' — FAILED' : tool.ok === true ? ' — ok' : ''}${Number.isFinite(tool.durationMs) ? ` · ${Math.round(tool.durationMs)}ms` : ''}`)
-          if (tool.args !== undefined) lines.push(`  - args: \`${truncate(JSON.stringify(tool.args), 500)}\``)
-          if (tool.result) lines.push(`  - result: ${truncate(tool.result, 800).replace(/\n/gu, ' ⏎ ')}`)
+          if (tool.args !== undefined) lines.push(`  - args: \`${truncate(JSON.stringify(this.#redactExport(tool.args)), 500)}\``)
+          if (tool.result) lines.push(`  - result: ${truncate(this.#redactText(tool.result), 800).replace(/\n/gu, ' ⏎ ')}`)
         }
       }
       if (turn.assistant.length > 0) {
@@ -908,7 +1288,7 @@ export class LogStore {
         for (const message of turn.assistant) {
           lines.push('')
           lines.push('```text')
-          lines.push(truncate(message.text, 4_000))
+          lines.push(truncate(this.#redactText(message.text), 4_000))
           lines.push('```')
         }
       }
@@ -922,7 +1302,7 @@ export class LogStore {
       }
       if (turn.ok === false) {
         lines.push('')
-        lines.push(`**Error:** ${turn.error ?? 'unknown'}`)
+        lines.push(`**Error:** ${this.#redactText(turn.error ?? 'unknown')}`)
       }
     }
     lines.push('')
@@ -956,11 +1336,11 @@ export class LogStore {
     }, { severity: 'info' })
     await this.flush()
 
-    const stats = this.stats()
+    const stats = this.#redactExport(this.stats())
     const summary = this.summary()
     const turns = this.serializeTurns()
     const events = await readFile(this.eventsPath, 'utf8').catch(() => '')
-    const environment = {
+    const environment = this.#redactExport({
       ...this.meta,
       node: process.version,
       platform: process.platform,
@@ -969,7 +1349,7 @@ export class LogStore {
       extension: this.context,
       generatedAt: isoNow(),
       redaction: 'tokens, API keys, authorization headers, secret fields, inline base64',
-    }
+    })
     const manifest = {
       format: 'crazyagent-debug-bundle',
       version: 1,
@@ -1103,6 +1483,7 @@ ${sessionNote}
   async close() {
     if (this.closed) return
     this.#flushFrameInSummary()
+    this.#flushFrameOutSummary()
     await this.flush()
     this.record('companion', 'run.stop', { at: isoNow() }, { severity: 'info' })
     await this.flush()

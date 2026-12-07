@@ -13,7 +13,7 @@ import { ClientLogger } from './logger.js'
 import { renderMarkdown } from './markdown.js'
 import { createPlanPanelModel, renderPlanPanel } from './plan-panel.js'
 import { watchNotice, watchNoticeFromOpen, watchStatus as normalizeWatchStatus, renderWatchRow, renderWatchCard, updateWatchCardTiming, watchIsActionable } from './watch-row.js'
-import { PROTOCOL_VERSION, truncate, errorMessage, formatBytes } from './protocol.js'
+import { PROTOCOL_VERSION, truncate, errorMessage, formatBytes, classifyBridgeClose } from './protocol.js'
 import { matchSlashCommands, nextSlashIndex, resolveSlashCommand, slashQuery } from './slash.js'
 import { completedUpdateNotice, settingsUpdateAction, settingsUpdateDetails, updateNotice } from './update-notice.js'
 import { formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage, resolveLifetimeCost } from './usage-meter.js'
@@ -77,6 +77,8 @@ let ws = null
 let reconnectTimer = null
 let manualDisconnect = false
 let authFailed = false
+/** @type {'auth' | 'executor' | 'replaced' | 'offline' | null} */
+let bridgeCloseKind = null
 let connected = false
 let busy = false
 let stopAvailable = false
@@ -172,6 +174,8 @@ let sawTextStream = false
 /** The current reply stream leaked tool-call markup; drop its remaining deltas. */
 let textStreamSuppressed = false
 const cancelledCommandIds = new Set()
+/** AbortControllers for browser commands still running, keyed by command id. */
+const activeCommandAborts = new Map()
 const streamBatcher = createStreamBatcher({
   schedule: cb => {
     let done = false
@@ -1756,6 +1760,7 @@ function handleModelsResult(frame) {
 /** @param {Record<string, any>} frame */
 function handleLlmConfigured(frame) {
   pendingLlmConfig = null
+  inFlightLlmConfig = null
   setBusy(false)
   if (frame.llm && typeof frame.llm === 'object') llmState = { ...llmState, ...frame.llm }
   if (frame.credentials && typeof frame.credentials === 'object') credentialState = { ...credentialState, ...frame.credentials }
@@ -1802,10 +1807,29 @@ function handleLlmConfigured(frame) {
   }
 }
 
+/**
+ * Signature of the configure request still awaiting `llm.configured`. A single
+ * toggle can ask twice (Nitro plus a model refresh), and the duplicate frame
+ * used to re-run the whole configure path (2026-12-02: two
+ * `llm.configure.request` events and two resume warnings on one Nitro toggle).
+ */
+let inFlightLlmConfig = null
+
 /** @param {{baseUrl: string, model: string, remember: boolean, apiKey?: string} | null} update */
 function sendLlmConfigure(update) {
   if (!update) {
     refreshStatus()
+    return
+  }
+  const signature = JSON.stringify([
+    update.baseUrl,
+    update.model,
+    update.remember,
+    update.reasoningEffort ?? null,
+    Boolean(update.apiKey),
+  ])
+  if (inFlightLlmConfig === signature) {
+    logger.log('llm.configure.request.deduped', { model: update.model }, 'info')
     return
   }
   if (!connected) {
@@ -1830,6 +1854,7 @@ function sendLlmConfigure(update) {
     pendingLlmConfig = update
     return
   }
+  inFlightLlmConfig = signature
   logger.log('llm.configure.request', {
     baseUrl: update.baseUrl,
     model: update.model,
@@ -2045,7 +2070,15 @@ function refreshStatus() {
     return
   }
   if (!connected) {
-    setStatus(authFailed ? 'error' : 'offline', authFailed ? 'Pairing failed' : 'Companion offline')
+    if (authFailed) {
+      setStatus('error', 'Pairing failed')
+      return
+    }
+    if (bridgeCloseKind === 'replaced') {
+      setStatus('offline', 'Replaced by another panel')
+      return
+    }
+    setStatus('offline', 'Companion offline')
     return
   }
   if (dshState === 'error') {
@@ -2258,10 +2291,13 @@ function claimExecutor() {
 function connect() {
   manualDisconnect = false
   authFailed = false
+  bridgeCloseKind = null
   logger.log('bridge.connect.start', { bridgeUrl: settings.bridgeUrl, hasToken: settings.token.length > 0 }, 'info')
   clearTimeout(reconnectTimer)
   reconnectTimer = null
   if (ws) {
+    // The old socket can no longer deliver these results; stop its work.
+    abortActiveCommandWork()
     try {
       ws.onclose = null
       ws.close()
@@ -2338,9 +2374,14 @@ function connect() {
     queueDispatchTimer = null
     setBusy(false)
     abandonLiveTurnAfterDisconnect()
+    // Stop multi-step docs/batch work before cleanup detaches: an evicted panel
+    // must not keep typing or re-attach chrome.debugger for a later step.
+    abortActiveCommandWork()
     void endDebuggerRun()
+    const closed = classifyBridgeClose(event)
+    bridgeCloseKind = closed.kind
     setActivity(false)
-    setActivityPhase('Companion offline', 'offline')
+    setActivityPhase(closed.phase, 'offline')
     finalizeStreamActivity()
     els.refreshModels.disabled = false
     if (modelsState.loading) modelsState = { ...modelsState, loading: false, error: 'Companion disconnected' }
@@ -2358,16 +2399,16 @@ function connect() {
       els.logStats.textContent = 'Companion offline. Start it with npm run dev, then reconnect to export logs.'
       els.logSignals.replaceChildren()
     }
-    if (event.code === 4001) {
+    if (closed.kind === 'auth') {
       authFailed = true
-      showBanner('Invalid pairing token. Copy the token printed by npm run dev into Settings.', 'Open settings', openSettings)
+      showBanner(closed.message, closed.actionLabel, openSettings)
       setStatus('error', 'Pairing failed')
       return
     }
     if (manualDisconnect) return
-    showBanner('Companion offline. Start it with npm run dev, then reconnect.', 'Reconnect', () => connect())
+    showBanner(closed.message, closed.actionLabel, () => connect())
     refreshStatus()
-    scheduleReconnect()
+    if (closed.reconnect) scheduleReconnect()
   }
 }
 
@@ -3879,6 +3920,7 @@ function handleFrame(frame) {
     case 'browser.cancel':
       if (typeof frame.id === 'string' && frame.id.length > 0) {
         cancelledCommandIds.add(frame.id)
+        activeCommandAborts.get(frame.id)?.abort()
         if (cancelledCommandIds.size > 200) {
           const oldest = cancelledCommandIds.values().next().value
           if (oldest !== undefined) cancelledCommandIds.delete(oldest)
@@ -4478,6 +4520,11 @@ function updateFooter() {
 /* browser commands                                                    */
 /* ------------------------------------------------------------------ */
 
+/** Stop every browser command still running after the bridge closed. */
+function abortActiveCommandWork() {
+  for (const controller of activeCommandAborts.values()) controller.abort()
+}
+
 async function handleBrowserCommand(frame) {
   const command = frame.command ?? {}
   const op = String(command.op ?? '')
@@ -4541,8 +4588,10 @@ async function handleBrowserCommand(frame) {
 
   setActivity(true)
   setStatus('busy', 'Seeing the page…')
+  const abort = new AbortController()
+  if (typeof frame.id === 'string') activeCommandAborts.set(frame.id, abort)
   try {
-    const result = await execute(op, args, settings)
+    const result = await execute(op, args, settings, { signal: abort.signal })
     stopWaitCountdown(rowKey)
     const uiMs = now() - started
     const summary = browserResultSummary(op, result, args)
@@ -4617,6 +4666,7 @@ async function handleBrowserCommand(frame) {
       ...(typeof error?.mutationPossible === 'boolean' ? { mutationPossible: error.mutationPossible } : {}),
     })
   } finally {
+    if (typeof frame.id === 'string' && activeCommandAborts.get(frame.id) === abort) activeCommandAborts.delete(frame.id)
     setActivity(false)
     if (!busy) refreshStatus()
   }

@@ -209,5 +209,48 @@ assert.equal(roleMenu.state.expanded, 'false', 'File menu collapsed after item a
 assert.equal(roleMenu.state.popupHidden, true, 'File popup closed after item activation')
 console.log('PASS click-open asynchronous ARIA menu path')
 
+const renderedName = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    document.getElementById('page-setup-dialog').hidden = true
+    const button = document.createElement('button')
+    button.id = 'rendered-name-action'
+    button.textContent = 'Start match'
+    button.style.cssText = 'position:fixed;left:20px;top:20px;z-index:10000;text-transform:uppercase'
+    button.dataset.clicks = '0'
+    button.addEventListener('click', event => {
+      button.dataset.clicks = String(Number(button.dataset.clicks) + 1)
+      button.dataset.trusted = String(event.isTrusted)
+    })
+    document.body.appendChild(button)
+  } })
+  const snapshot = await mod.execute('snapshot', {}, settings)
+  const label = snapshot.labels.find(item => item.text === 'START MATCH')
+  await mod.execute('click_role', { path: [{ role: 'button', name: 'START MATCH' }] }, settings)
+  const clicked = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    const button = document.getElementById('rendered-name-action')
+    const state = { clicks: button.dataset.clicks, trusted: button.dataset.trusted }
+    const duplicate = button.cloneNode(true)
+    duplicate.id = 'rendered-name-duplicate'
+    duplicate.style.top = '60px'
+    document.body.appendChild(duplicate)
+    return state
+  } }))[0].result
+  let refusal
+  try { await mod.execute('click_role', { path: [{ role: 'button', name: 'START MATCH' }] }, settings) }
+  catch (error) { refusal = error.code }
+  const count = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    const count = document.getElementById('rendered-name-action').dataset.clicks
+    document.getElementById('rendered-name-action').remove()
+    document.getElementById('rendered-name-duplicate').remove()
+    return count
+  } }))[0].result
+  return { labelled: Boolean(label), clicked, refusal, count }
+})()`)
+assert.equal(renderedName.labelled, true)
+assert.deepEqual(renderedName.clicked, { clicks: '1', trusted: 'true' })
+assert.equal(renderedName.refusal, 'ROLE_CLICK_AMBIGUOUS')
+assert.equal(renderedName.count, '1', 'ambiguous rendered names dispatch no further input')
+console.log('PASS rendered uppercase role/name click and duplicate refusal')
+
 console.log('\nALL ADVANCED CHECKS PASSED')
 panel.close()

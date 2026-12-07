@@ -274,6 +274,49 @@ test('dirty Docs mutation steers one final read and reconciliation', async t => 
   assert.equal(finalLogs(fixture)[0].data.reason, 'mutation-not-completed')
 })
 
+test('a pending Docs read is not forced once no Docs document tab remains', async t => {
+  const fixture = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'replace_text') {
+      return docsResult('replace_text', 'removed_text', 'find-counter', { matchCount: 0, removedText: 'yea' })
+    }
+    if (command.op === 'tabs.list') {
+      return { op: 'tabs.list', tabs: [{ id: 9, title: 'Trash', url: 'https://drive.google.com/drive/trash', active: true }] }
+    }
+    return undefined
+  })
+
+  await dirtyReplace(fixture)
+  await runTool(fixture, { tool: 'browser_tabs', args: {}, callId: 'tabs-after-trash' })
+  await stop(fixture)
+
+  assert.equal(fixture.steered.length, 0, 'no forced read when the document is gone')
+  await waitFor(() => finalLogs(fixture).length === 1)
+  assert.equal(finalLogs(fixture)[0].data.outcome, 'skipped-no-docs-tab')
+  const ended = await finish(fixture)
+  assert.equal(ended.docsVerification, 'unverified', 'the turn stays honestly unverified')
+  assert.equal(ended.docsVerificationReason, 'no-docs-tab')
+})
+
+test('a Docs document tab still open keeps the final read nudge', async t => {
+  const fixture = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'replace_text') {
+      return docsResult('replace_text', 'removed_text', 'find-counter', { matchCount: 0, removedText: 'yea' })
+    }
+    if (command.op === 'tabs.list') {
+      return { op: 'tabs.list', tabs: [{ id: 7, title: 'Fixture Docs', url: DOCS_URL, active: true }] }
+    }
+    return undefined
+  })
+
+  await dirtyReplace(fixture)
+  await runTool(fixture, { tool: 'browser_tabs', args: {}, callId: 'tabs-still-open' })
+  await stop(fixture)
+
+  assert.equal(fixture.steered.length, 1)
+  await waitFor(() => finalLogs(fixture).length === 1)
+  assert.equal(finalLogs(fixture)[0].data.outcome, 'nudged')
+})
+
 test('completed export-verified mutation does not request a redundant read', async t => {
   const fixture = await setup(t, command => {
     if (command.op === 'docs' && command.args?.action === 'write') {
@@ -776,4 +819,79 @@ test('an attached Docs upload demands final export evidence like other mutations
   assert.equal(finalLogs(fixture)[0].data.outcome, 'nudged')
   assert.equal(finalLogs(fixture)[0].data.lastMutation, 'generic:upload')
   assert.equal(finalLogs(fixture)[0].data.reason, 'generic-docs-unverified')
+})
+
+test('no-docs-tab is not shadowed by an earlier read-error, and agent_request_help skips the final read nudge', async t => {
+  // 1. Prior failed read followed by tabs.list showing no Docs tab reports no-docs-tab.
+  const noTab = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'replace_text') {
+      return docsResult('replace_text', 'removed_text', 'find-counter')
+    }
+    if (command.op === 'docs' && command.args?.action === 'read') {
+      return { failure: { code: 'DOCS_EXPORT_FAILED', message: 'export failed' } }
+    }
+    if (command.op === 'tabs.list') {
+      return { op: 'tabs.list', tabs: [{ id: 1, title: 'Google Drive', url: 'https://drive.google.com/drive/my-drive', active: true }] }
+    }
+  })
+  await dirtyReplace(noTab)
+  await runTool(noTab, { tool: 'browser_docs_read', args: { offset: 0 }, callId: 'read-err-first' })
+  await runTool(noTab, { tool: 'browser_tabs', args: {}, callId: 'tabs-no-docs' })
+  await stop(noTab)
+  assert.equal(noTab.steered.length, 0)
+  const endedNoTab = await finish(noTab)
+  assert.equal(endedNoTab.docsVerification, 'unverified')
+  assert.equal(endedNoTab.docsVerificationReason, 'no-docs-tab')
+
+  // 2. Calling agent_request_help in a dirty Docs turn skips the final-read nudge cleanly.
+  const helpTurn = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'replace_text') {
+      return docsResult('replace_text', 'removed_text', 'find-counter')
+    }
+  })
+  await dirtyReplace(helpTurn)
+  const helpRes = await runTool(helpTurn, {
+    tool: 'agent_request_help',
+    args: { category: 'ambiguous', reason: 'Which tab should I update?' },
+    callId: 'help-dirty-docs',
+  })
+  assert.equal(helpRes.error, undefined)
+  await stop(helpTurn)
+  assert.equal(helpTurn.steered.length, 0, 'must not nudge browser_docs_read after agent_request_help')
+  await waitFor(() => finalLogs(helpTurn).some(entry => entry.data?.outcome === 'skipped-awaiting-user'))
+  const endedHelp = await finish(helpTurn)
+  assert.equal(endedHelp.docsVerification, 'unverified')
+  assert.equal(endedHelp.docsVerificationReason, 'awaiting-user')
+})
+
+test('completed browser_docs_rename is verified without nudging, and Docs tab-switch treeitem clicks are not mutations', async t => {
+  // 1. Completed browser_docs_rename (status:"renamed", verifiedBy:"document-title") counts as verified.
+  const renameTurn = await setup(t, command => {
+    if (command.op === 'docs' && command.args?.action === 'rename') {
+      return docsResult('rename', 'renamed', 'document-title', { title: 'US Applications RD' })
+    }
+  })
+  const renamed = await runTool(renameTurn, { tool: 'browser_docs_rename', args: { title: 'US Applications RD' }, callId: 'rename-1' })
+  assert.equal(renamed.error, undefined)
+  await stop(renameTurn)
+  assert.equal(renameTurn.steered.length, 0, 'verified rename must not trigger final-read nudge')
+  const endedRename = await finish(renameTurn)
+  assert.equal(endedRename.docsVerification, 'verified')
+  assert.equal(endedRename.docsVerificationReason, 'document-title')
+
+  // 2. Clicking a Docs left-sidebar document tab (role:"treeitem") does not flag a generic mutation.
+  const tabSwitchTurn = await setup(t, command => {
+    if (command.op === 'click') {
+      return genericResult('click', {
+        changed: true,
+        navigated: true,
+        signals: ['url-change', 'dom-mutations:1200'],
+        clicked: { label: 56, role: 'treeitem', tag: 'div', text: 'Dartmouth College' },
+      })
+    }
+  })
+  await runTool(tabSwitchTurn, { tool: 'browser_click', args: { label: 56 }, callId: 'docs-tab-switch' })
+  await stop(tabSwitchTurn)
+  assert.equal(tabSwitchTurn.steered.length, 0, 'Docs treeitem tab-switch click must not trigger final-read nudge')
+  assert.equal(finalLogs(tabSwitchTurn).length, 0)
 })

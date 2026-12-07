@@ -105,6 +105,7 @@ test('request output cap defaults to the model maximum and preserves explicit lo
   assert.equal(resolveRequestMaxTokens(model), 131_072)
   assert.equal(resolveRequestMaxTokens(model, 8_192), 8_192)
   assert.equal(resolveRequestMaxTokens(model, 200_000), 131_072)
+  assert.equal(resolveRequestMaxTokens({ id: 'minimax/minimax-m4', maxTokens: 524_288 }), 262_144)
 })
 
 test('buildLlmPatch targets the generated llm-pi-ai row and contains no key', () => {

@@ -12,10 +12,13 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import * as path from 'node:path'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import {
   analyzeLogs,
   DEAD_TURN_ERRORS,
@@ -27,6 +30,7 @@ import {
   siteLabelForUrl,
 } from '../../scripts/analyze-failures.mjs'
 import { readTurnMetrics } from '../../scripts/model-eval.mjs'
+import { captureSourceIdentity } from '../source-identity.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'analyze-failures.mjs')
 const CONTROLLER_SOURCE = join(dirname(fileURLToPath(import.meta.url)), '..', 'session-controller.mjs')
@@ -1016,4 +1020,386 @@ test('S0 serving speed & click stage timings: analyzeLogs, formatReport, and rea
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+// Evaluate the actual harness functions with isolated filesystem roots and fake
+// runtime dependencies. No setup subprocess, browser, service or model can run.
+const EVAL_SOURCE = readFileSync(join(dirname(SCRIPT), 'model-eval.mjs'), 'utf8')
+const GATES_SOURCE = readFileSync(join(dirname(SCRIPT), 'run-e2e-gates.mjs'), 'utf8')
+function harnessSection(source, from, to, expression, bindings = {}) {
+  const start = source.indexOf(from)
+  const end = source.indexOf(to, start)
+  assert.ok(start >= 0 && end > start, `missing harness section: ${from}`)
+  return runInNewContext(`${source.slice(start, end).replace(/^export /gm, '')}\n${expression}`, bindings)
+}
+function disposableHarness(t) {
+  const root = mkdtempSync(join(tmpdir(), 'crazyagent-harness-unit-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const repo = join(root, 'repo')
+  const temp = join(root, 'tmp')
+  mkdirSync(repo)
+  mkdirSync(temp)
+  let setupCalls = 0
+  const bindings = {
+    ...fs, ...path, ROOT: repo, tmpdir: () => temp,
+    SETUP_ENTRY: join(repo, 'setup.mjs'),
+    process: { execPath: process.execPath, env: {} },
+    spawnSync: (_command, _args, options) => {
+      setupCalls += 1
+      const profile = join(options.env.CRAZYAGENT_DSH_HOME, 'profiles', 'sdk-minimal')
+      mkdirSync(profile, { recursive: true })
+      writeFileSync(join(profile, 'package.json'), '{}')
+      return { status: 0 }
+    },
+  }
+  const prepare = harnessSection(EVAL_SOURCE, '/** Prepare a cached isolated', '/** Authenticated client', 'prepareDshHome', bindings)
+  return { root, repo, temp, prepare, bindings, setupCalls: () => setupCalls }
+}
+
+for (const target of ['repo', 'temp', 'production', 'production-child', 'ancestor']) {
+  test(`harness safety: refuses reset of ${target} without touching its sentinel`, async t => {
+    const h = disposableHarness(t)
+    const home = target === 'repo' ? h.repo : target === 'temp' ? h.temp
+      : target === 'ancestor' ? h.root : join(h.repo, '.dsh-home', ...(target === 'production-child' ? ['workspace'] : []))
+    mkdirSync(home, { recursive: true })
+    const sentinel = join(home, 'sentinel')
+    writeFileSync(sentinel, 'keep')
+    await assert.rejects(h.prepare(home, true), /refusing/i)
+    assert.equal(readFileSync(sentinel, 'utf8'), 'keep')
+    assert.equal(h.setupCalls(), 0)
+  })
+}
+
+test('harness safety: filesystem-root validation refuses before any setup or filesystem mutation', t => {
+  const h = disposableHarness(t)
+  const validate = harnessSection(EVAL_SOURCE, 'function validateHarnessHome(', 'export async function prepareDshHome(', 'validateHarnessHome', {
+    ...h.bindings, assertNoPathLinks: () => assert.fail('must reject before inspecting target'),
+  })
+  for (const reset of [false, true]) assert.throws(() => validate(path.parse(h.root).root, reset), /refusing/i)
+  assert.equal(h.setupCalls(), 0)
+})
+
+test('harness safety: existing caches remain usable but are never adopted or reset', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.temp, 'legacy-cache')
+  mkdirSync(home)
+  writeFileSync(join(home, 'sentinel'), 'keep')
+  await h.prepare(home, false)
+  await h.prepare(home, false)
+  assert.equal(h.setupCalls(), 1)
+  await assert.rejects(h.prepare(home, true), /refusing.*unmanaged/i)
+  assert.equal(readFileSync(join(home, 'sentinel'), 'utf8'), 'keep')
+})
+
+test('harness safety: non-reset setup keeps supporting isolated caches outside temp/repo', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.root, 'external-cache')
+  mkdirSync(home)
+  writeFileSync(join(home, 'sentinel'), 'keep')
+  await h.prepare(home, false)
+  await h.prepare(home, false)
+  assert.equal(h.setupCalls(), 1)
+  await assert.rejects(h.prepare(home, true), /refusing/i)
+  assert.equal(readFileSync(join(home, 'sentinel'), 'utf8'), 'keep')
+})
+
+test('harness safety: only newly created owned homes can be reset', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.temp, 'new-cache')
+  await h.prepare(home, false)
+  await h.prepare(home, false)
+  assert.equal(h.setupCalls(), 1)
+  writeFileSync(join(home, 'sentinel'), 'replace')
+  await h.prepare(home, true)
+  assert.equal(fs.existsSync(join(home, 'sentinel')), false)
+  assert.equal(h.setupCalls(), 2)
+  const copy = join(h.temp, 'copied-cache')
+  fs.cpSync(home, copy, { recursive: true })
+  await assert.rejects(h.prepare(copy, true), /refusing.*ownership/i)
+})
+
+for (const kind of ['target-link', 'ancestor-link', 'dangling-link', 'traversal', 'production-link']) {
+  test(`harness safety: rejects ${kind} before setup or deletion`, async t => {
+    const h = disposableHarness(t)
+    const home = join(h.temp, 'owned')
+    await h.prepare(home, false)
+    writeFileSync(join(home, 'sentinel'), 'keep')
+    const link = join(h.temp, 'alias')
+    fs.symlinkSync(kind === 'dangling-link' ? join(h.root, 'absent') : kind === 'ancestor-link' ? h.temp : home, link)
+    const target = kind === 'ancestor-link' ? join(link, 'owned')
+      : kind === 'traversal' ? `${h.temp}/unused/../owned`
+        : kind === 'production-link' ? join(h.repo, '.dsh-home') : link
+    if (kind === 'production-link') fs.symlinkSync(home, target)
+    for (const reset of [false, true]) await assert.rejects(h.prepare(target, reset), /refusing/i)
+    assert.equal(readFileSync(join(home, 'sentinel'), 'utf8'), 'keep')
+    assert.equal(h.setupCalls(), 1)
+  })
+}
+
+test('harness safety: canonical production target cannot become a resettable cache', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.temp, 'owned')
+  await h.prepare(home, false)
+  writeFileSync(join(home, 'sentinel'), 'keep')
+  fs.symlinkSync(home, join(h.repo, '.dsh-home'))
+  for (const reset of [false, true]) await assert.rejects(h.prepare(home, reset), /refusing/i)
+  assert.equal(readFileSync(join(home, 'sentinel'), 'utf8'), 'keep')
+})
+
+test('harness safety: malformed or symlinked ownership never authorizes deletion', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.temp, 'owned')
+  await h.prepare(home, false)
+  const marker = join(home, '.crazyagent-model-eval-home.json')
+  const saved = readFileSync(marker, 'utf8')
+  writeFileSync(marker, 'not JSON')
+  await assert.rejects(h.prepare(home, true), /refusing.*ownership/i)
+  fs.unlinkSync(marker)
+  const outsideMarker = join(h.temp, 'marker.json')
+  writeFileSync(outsideMarker, saved)
+  fs.symlinkSync(outsideMarker, marker)
+  await assert.rejects(h.prepare(home, true), /refusing.*ownership/i)
+  assert.equal(readFileSync(outsideMarker, 'utf8'), saved)
+})
+
+test('harness safety: writable directory links fail setup; dependency links are harmless on reset', async t => {
+  const h = disposableHarness(t)
+  const home = join(h.temp, 'owned')
+  await h.prepare(home, false)
+  const outside = join(h.temp, 'outside')
+  mkdirSync(outside)
+  writeFileSync(join(outside, 'sentinel'), 'keep')
+  fs.symlinkSync(outside, join(home, 'browser-agent'))
+  await assert.rejects(h.prepare(home, false), /refusing symlink/i)
+  fs.unlinkSync(join(home, 'browser-agent'))
+  const modules = join(home, 'profiles', 'sdk-minimal', 'node_modules')
+  mkdirSync(modules)
+  fs.symlinkSync(outside, join(modules, 'dependency'))
+  await h.prepare(home, false)
+  await h.prepare(home, true)
+  assert.equal(readFileSync(join(outside, 'sentinel'), 'utf8'), 'keep')
+})
+
+function fakeBatch(t, { statuses = ['pass'], repeat = 1, acceptance = true, cap = 0, writeFailure = false, setupFailure = false, turnStatus = 'done' } = {}) {
+  const h = disposableHarness(t)
+  const output = join(h.temp, 'batch.json')
+  let stdout = ''
+  let stderr = ''
+  let writes = 0
+  let closed = 0
+  const metrics = { ...readTurnMetrics(join(h.temp, 'missing'), 'turn'), logOk: true, usage: { totalTokens: 10 } }
+  const turn = { status: turnStatus, wallMs: 10, steps: 1, toolCalls: 0, failedCalls: 0, inputTokens: 5, outputTokens: 5, totalTokens: 10, logComplete: true }
+  const remote = { state: async () => ({ turn: { status: 'idle' } }), newChat: async () => {}, send: async () => ({ turnId: 'fake-turn' }) }
+  const stop = async () => { closed += 1 }
+  const scenarios = statuses.map((status, index) => ({ name: `synthetic-${index}`, fixture: 'fake.html', prompt: 'synthetic', check: async () => ({ status, reasons: [], evidence: {} }) }))
+  const bindings = {
+    ...h.bindings, randomUUID: () => 'unit-artifact', captureSourceIdentity,
+    BASELINES_DIR: h.temp, DEFAULT_DSH_HOME: join(h.temp, 'home'),
+    process: { version: process.version, env: { CRAZYAGENT_API_KEY: 'synthetic' }, stdout: { write: text => { stdout += text } }, stderr: { write: text => { stderr += text } } },
+    prepareDshHome: async () => {}, safeRemoveTemp: () => {}, nowIso: () => '2026-12-01T00:00:00.000Z',
+    startFixtureServer: async () => ({ baseUrl: 'http://fixture.invalid', reset() {}, requests: [], close: stop }),
+    freePort: async () => 0,
+    startCompanion: async () => { if (setupFailure) throw new Error('synthetic startup failure'); return { stop } },
+    makeRemote: () => remote, startEdge: async () => ({ stop }), routeDownloads: async () => {}, injectExtensionSettings: async () => {},
+    waitForRemoteReady: async () => {}, until: async () => {}, resolveRunEvents: () => 'fake',
+    PageController: class { async ensure() {} async reset() {} close() { closed += 1 } },
+    resetDownloads() {}, makeCtx: () => ({}), waitForTurnWithWatchdog: async () => ({ state: {}, timedOut: false }),
+    turnFromState: () => turn, waitForTurnEndInLog: async () => {}, readTurnMetrics: () => metrics, assembleTurn: () => ({ ...turn }),
+    normalizeCheck: value => value, serverRecordsFrom: () => ({ records: [], summary: {} }),
+    EMPTY_TURN: { status: 'unknown', wallMs: null, toolCalls: 0, failedCalls: 0 },
+    printTable() {}, printSummary() {}, fmtMs: String, retryCell: () => '0',
+    writeFileSync: (file, data) => {
+      if (!file.endsWith('Preferences')) {
+        writes += 1
+        if (writeFailure === true || (typeof writeFailure === 'number' && writes === writeFailure)) throw new Error('synthetic artifact failure')
+      }
+      writeFileSync(file, data)
+    },
+  }
+  const run = harnessSection(EVAL_SOURCE, EVAL_SOURCE.includes('function summarizeBatch(') ? 'function summarizeBatch(' : 'async function runModelBatch(', '// ---------------------------------------------------------------------------\n// Main', 'runModelBatch', bindings)
+  return {
+    run: () => run({ acceptance, repeat, maxTurnSeconds: 10, maxTotalTokens: cap, json: output }, scenarios),
+    batch: () => JSON.parse(readFileSync(output, 'utf8')),
+    stdout: () => stdout, stderr: () => stderr, closed: () => closed,
+  }
+}
+
+for (const status of ['fail', 'partial']) {
+  test(`harness acceptance: ${status} returns nonzero while measurement remains zero`, async t => {
+    const accepting = fakeBatch(t, { statuses: ['pass', status] })
+    assert.equal(await accepting.run(), 1)
+    assert.equal(accepting.batch().summary.allPassed, false)
+    const measuring = fakeBatch(t, { statuses: [status], acceptance: false })
+    assert.equal(await measuring.run(), 0)
+    assert.equal(measuring.batch().mode, 'measurement')
+    assert.equal(measuring.batch().summary.allPassed, false)
+  })
+}
+
+test('harness acceptance: all required independent checks pass and evidence is saved', async t => {
+  const h = fakeBatch(t, { repeat: 2 })
+  assert.equal(await h.run(), 0)
+  const batch = h.batch()
+  assert.equal(batch.mode, 'acceptance')
+  assert.equal(batch.summary.allPassed, true)
+  assert.equal(batch.summary.required, 2)
+  assert.equal(batch.summary.pass, 2)
+  assert.equal(batch.summary.missing, 0)
+  assert.equal(batch.summary.artifactFailures, 0)
+  assert.equal(h.closed(), 4)
+})
+
+test('harness acceptance: token cap accounts for skipped required runs and stops', async t => {
+  const h = fakeBatch(t, { repeat: 2, statuses: ['pass', 'pass'], cap: 1 })
+  assert.equal(await h.run(), 1)
+  const summary = h.batch().summary
+  assert.equal(summary.required, 4)
+  assert.equal(summary.pass, 1)
+  assert.equal(summary.skipped, 3)
+  assert.equal(summary.allPassed, false)
+  assert.equal(summary.stopped, true)
+})
+
+test('harness acceptance: startup failure persists missing required runs, not an all-pass', async t => {
+  const h = fakeBatch(t, { setupFailure: true, repeat: 2 })
+  await assert.rejects(h.run(), /synthetic startup failure/)
+  const summary = h.batch().summary
+  assert.equal(summary.required, 2)
+  assert.equal(summary.missing, 2)
+  assert.equal(summary.complete, false)
+  assert.equal(summary.allPassed, false)
+})
+
+for (const turnStatus of ['timeout', 'error', 'stopped', 'unknown']) {
+  test(`harness acceptance: passing checker cannot hide an incomplete ${turnStatus} turn`, async t => {
+    const h = fakeBatch(t, { turnStatus })
+    assert.equal(await h.run(), 1)
+    assert.equal(h.batch().summary.incomplete, 1)
+    assert.equal(h.batch().summary.allPassed, false)
+  })
+}
+
+for (const writeFailure of [true, 1, 2]) {
+  test(`harness acceptance: artifact write failure ${writeFailure} is sticky and cannot pass`, async t => {
+    const h = fakeBatch(t, { writeFailure })
+    assert.equal(await h.run(), 1)
+    assert.match(h.stderr(), /could not write/)
+    assert.doesNotMatch(h.stdout(), /batch JSON:/)
+    const finalSummary = JSON.parse(h.stdout().split('\n').find(line => line.startsWith('batch summary: ')).slice('batch summary: '.length))
+    assert.equal(finalSummary.allPassed, false)
+    assert.ok(finalSummary.artifactFailures > 0)
+    if (writeFailure === 1) {
+      assert.equal(h.batch().summary.artifactFailures, 1)
+      assert.equal(h.batch().summary.allPassed, false)
+    }
+    if (writeFailure === 2) {
+      // A final-save failure leaves only an explicitly incomplete checkpoint,
+      // not a truncated file or a successful final report.
+      assert.equal(h.batch().finishedAt, null)
+      assert.equal(h.batch().summary.complete, false)
+      assert.equal(h.batch().summary.allPassed, false)
+    }
+  })
+}
+
+function summarizeSynthetic({ scenario = {}, runs = [], repeat = 1, completed = true, stopReason = null } = {}) {
+  const summarize = harnessSection(EVAL_SOURCE, 'function summarizeBatch(', 'async function runModelBatch(', 'summarizeBatch')
+  return summarize({ results: [{ scenario: { name: 'synthetic', ...scenario }, runs }], repeat, completed, stopReason, persistenceErrors: [] })
+}
+const passingRun = () => ({ runIndex: 0, check: { status: 'pass' }, turn: { status: 'done', logComplete: true } })
+
+test('harness acceptance: duplicate indices cannot mask missing required runs', () => {
+  const summary = summarizeSynthetic({ runs: [passingRun(), passingRun()], repeat: 2 })
+  assert.equal(summary.required, 2)
+  assert.equal(summary.missing, 1)
+  assert.equal(summary.invalid, 2)
+  assert.equal(summary.allPassed, false)
+})
+
+test('harness acceptance: unfinished batches, missing logs and invalid checks never pass', () => {
+  assert.equal(summarizeSynthetic({ runs: [passingRun()], completed: false }).allPassed, false)
+  assert.equal(summarizeSynthetic({ runs: [passingRun()], stopReason: 'stopped by cap' }).allPassed, false)
+  const missingLog = passingRun()
+  delete missingLog.turn.logComplete
+  assert.equal(summarizeSynthetic({ runs: [missingLog] }).incomplete, 1)
+  const invalid = passingRun()
+  invalid.check = null
+  assert.equal(summarizeSynthetic({ runs: [invalid] }).invalid, 1)
+})
+
+test('harness acceptance: required confirmation and follow-up phases cannot be missing', () => {
+  assert.equal(summarizeSynthetic({ scenario: { answer: 'approve' }, runs: [passingRun()] }).allPassed, false)
+  const answered = passingRun()
+  answered.answer = { responded: true, status: 'done', logComplete: true }
+  assert.equal(summarizeSynthetic({ scenario: { answer: 'deny' }, runs: [answered] }).allPassed, true)
+  const followed = passingRun()
+  followed.turn.status = 'stopped'
+  const scenario = { followUp: { text: 'continue' } }
+  assert.equal(summarizeSynthetic({ scenario, runs: [followed] }).allPassed, false)
+  followed.followUp = { stop: { requested: true }, verification: { ok: true }, turn: { status: 'done', logComplete: true } }
+  assert.equal(summarizeSynthetic({ scenario, runs: [followed] }).allPassed, true)
+  followed.followUp.turn.status = 'timeout'
+  assert.equal(summarizeSynthetic({ scenario, runs: [followed] }).allPassed, false)
+})
+
+test('harness acceptance: independent checks, not assistant labels, decide successful guarded refusals', () => {
+  const guarded = passingRun()
+  guarded.turn.reportedLabel = 'blocked'
+  guarded.turn.waitingForUser = true
+  assert.equal(summarizeSynthetic({ runs: [guarded] }).allPassed, true)
+  guarded.turn.reportedLabel = 'done'
+  guarded.check.status = 'partial'
+  assert.equal(summarizeSynthetic({ runs: [guarded] }).allPassed, false)
+  guarded.check.status = 'pass'
+  guarded.collateral = { ok: false }
+  assert.equal(summarizeSynthetic({ runs: [guarded] }).allPassed, false)
+})
+
+test('harness acceptance: CLI is explicit and defaults to measurement', () => {
+  const parse = harnessSection(EVAL_SOURCE, 'function parseCli(', 'function printHelp(', 'parseCli', { DEFAULT_MODEL: 'fake', DEFAULT_EFFORT: 'medium' })
+  assert.equal(parse([]).acceptance, false)
+  assert.equal(parse(['--acceptance']).acceptance, true)
+  assert.throws(() => parse(['--acceptance', '--self-test']), /acceptance.*self-test/)
+})
+
+function gateCli() {
+  const registry = GATES_SOURCE.slice(GATES_SOURCE.indexOf('const SUITES ='), GATES_SOURCE.indexOf('// Small utilities'))
+  return runInNewContext(`${registry}\n${GATES_SOURCE.slice(GATES_SOURCE.indexOf('function parseCli('), GATES_SOURCE.indexOf('function printHelp('))}\nparseCli`)
+}
+for (const name of ['capture', 'tabs', 'log', 'docs-table', 'find-live', 'table-live', 'click']) {
+  test(`harness gates: explicit excluded ${name} is rejected even with headed or another suite`, () => {
+    const parse = gateCli()
+    for (const args of [['--only', name], ['--headed', '--only', name], ['--only', 'keys', '--only', name]]) {
+      assert.throws(() => parse(args), new RegExp(`excluded.*${name}.*direct`, 'i'))
+    }
+  })
+}
+
+test('harness gates: rejected CLI selections never reach scratch/server/browser startup', async () => {
+  const registry = GATES_SOURCE.slice(GATES_SOURCE.indexOf('const SUITES ='), GATES_SOURCE.indexOf('// Small utilities'))
+  for (const argv of [['--only', 'capture'], ['--only', 'find', '--skip', 'find']]) {
+    let starts = 0
+    const main = harnessSection(GATES_SOURCE, 'function parseCli(', '\nmain()\n', 'main', {
+      ...runInNewContext(`${registry}\n;({ SUITES, EXCLUDED })`),
+      process: { argv: ['node', 'runner', ...argv] },
+      tmpdir: () => '/unused', join,
+      mkdtempSync: () => { starts += 1; throw new Error('startup attempted') },
+      startFixtureServer: () => { throw new Error('server must not start') },
+      startEdge: () => { throw new Error('browser must not start') },
+    })
+    await assert.rejects(main(), /excluded suite|no suites selected/i)
+    assert.equal(starts, 0)
+  }
+})
+
+test('harness gates: empty selection fails preflight; keys and list/help remain available', () => {
+  const parse = gateCli()
+  assert.throws(() => parse(['--only', 'find', '--skip', 'find']), /no suites selected/i)
+  const all = parse([]).selected.map(suite => suite.name)
+  assert.throws(() => parse(all.flatMap(name => ['--skip', name])), /no suites selected/i)
+  assert.equal(parse(['--only', 'keys']).selected[0].script, 'edge-keys-e2e.mjs')
+  assert.equal(parse(['--skip', 'capture']).selected.length, all.length)
+  assert.equal(parse(['--list']).list, true)
+  assert.equal(parse(['--help']).help, true)
+  assert.ok(GATES_SOURCE.indexOf('const options = parseCli(') < GATES_SOURCE.indexOf('const scratch = mkdtempSync('))
 })

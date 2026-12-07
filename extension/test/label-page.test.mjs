@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { labelPage, pageMetrics } from '../sidepanel/browser.js'
+import { extractImageForClipboard, hoverLabelled, labelPage, pageMetrics } from '../sidepanel/browser.js'
 
 function runWithMockDom(t, elements) {
   const prev = {
@@ -378,13 +378,16 @@ test('H3: labelPage tags open menu/dialog/listbox items with popup:true while ex
   const menubar = new MockElement({ tag: 'div', attrs: { role: 'menubar' }, rect: { left: 0, top: 0, right: 600, bottom: 30, width: 600, height: 30 } })
   const insertTop = new MockElement({ tag: 'div', innerText: 'Insert', attrs: { role: 'menuitem' }, parentElement: menubar, rect: { left: 100, top: 4, right: 160, bottom: 26, width: 60, height: 22 } })
   const toolbar = new MockElement({ tag: 'div', attrs: { role: 'toolbar' }, rect: { left: 0, top: 32, right: 900, bottom: 64, width: 900, height: 32 } })
-  const fontOption = new MockElement({ tag: 'div', innerText: 'Font list. Roboto selected.', attrs: { role: 'option' }, parentElement: toolbar, rect: { left: 200, top: 36, right: 320, bottom: 60, width: 120, height: 24 } })
+  const fontPicker = new MockElement({ tag: 'div', attrs: { role: 'listbox', 'aria-haspopup': 'true' }, parentElement: toolbar, rect: { left: 200, top: 36, right: 320, bottom: 60, width: 120, height: 24 } })
+  const fontOption = new MockElement({ tag: 'div', innerText: 'Font list. Roboto selected.', attrs: { role: 'option' }, parentElement: fontPicker, rect: { left: 200, top: 36, right: 320, bottom: 60, width: 120, height: 24 } })
+  const openListbox = new MockElement({ tag: 'div', attrs: { role: 'listbox' }, rect: { left: 200, top: 64, right: 340, bottom: 260, width: 140, height: 196 } })
+  const geistOption = new MockElement({ tag: 'div', innerText: 'Geist', attrs: { role: 'option' }, parentElement: openListbox, rect: { left: 204, top: 70, right: 336, bottom: 94, width: 132, height: 24 } })
   const openMenu = new MockElement({ tag: 'div', attrs: { role: 'menu' }, classes: ['goog-menu'], rect: { left: 100, top: 30, right: 340, bottom: 420, width: 240, height: 390 } })
   const pageElements = new MockElement({ tag: 'div', innerText: 'Page elements Updated ►', attrs: { role: 'menuitem' }, parentElement: openMenu, rect: { left: 104, top: 360, right: 336, bottom: 390, width: 232, height: 30 } })
   const dialog = new MockElement({ tag: 'div', attrs: { role: 'dialog' }, rect: { left: 400, top: 200, right: 700, bottom: 400, width: 300, height: 200 } })
   const dialogBtn = new MockElement({ tag: 'button', innerText: 'Apply', parentElement: dialog, rect: { left: 600, top: 350, right: 680, bottom: 382, width: 80, height: 32 } })
 
-  const items = [insertTop, fontOption, pageElements, dialogBtn]
+  const items = [insertTop, fontOption, geistOption, pageElements, dialogBtn]
   globalThis.document = {
     title: 'Test Doc',
     readyState: 'complete',
@@ -400,7 +403,75 @@ test('H3: labelPage tags open menu/dialog/listbox items with popup:true while ex
   const out = await labelPage(50)
   const byText = new Map(out.labels.map(l => [l.text, l]))
   assert.equal(byText.get('Insert').popup, undefined, 'menubar item must not be tagged popup')
-  assert.equal(byText.get('Font list. Roboto selected.').popup, undefined, 'toolbar option must not be tagged popup')
+  assert.equal(byText.get('Font list. Roboto selected.').popup, undefined, 'toolbar listbox option must not be tagged popup')
+  assert.equal(byText.get('Font list. Roboto selected.').hasPopup, true, 'toolbar picker with aria-haspopup must be tagged hasPopup')
+  assert.equal(byText.get('Geist').popup, true, 'floating listbox option outside toolbar must be tagged popup')
   assert.equal(byText.get('Page elements Updated ►').popup, true, 'open menu item must be tagged popup')
   assert.equal(byText.get('Apply').popup, true, 'button inside dialog must be tagged popup')
+})
+
+test('page-context label misses separate never-assigned, pruned, other-frame, no-labels, and plain not-found ids', async t => {
+  runWithMockDom(t, [
+    {
+      tag: 'button',
+      innerText: 'Send',
+      rect: { left: 10, top: 10, right: 200, bottom: 40, width: 190, height: 30 },
+    },
+    {
+      tag: 'input',
+      type: 'text',
+      value: 'hello',
+      rect: { left: 10, top: 50, right: 200, bottom: 80, width: 190, height: 30 },
+    },
+  ])
+  const labelled = await labelPage(50)
+  assert.deepEqual(labelled.labels.map(label => label.id), [1, 2])
+  const state = globalThis.__crazyagent
+  assert.equal(typeof globalThis.__crazyagentDescribeUnknownLabel, 'function')
+
+  // An id this page context never produced: no fresh view can ever resolve it.
+  const never = await hoverLabelled(999)
+  assert.equal(never.ok, false)
+  assert.equal(never.code, 'UNKNOWN_LABEL')
+  assert.match(never.message, /was never assigned by this page context/)
+  assert.match(never.message, /1\.\.2/)
+
+  // A subframe global id (frameId * 100000 + localId) belongs to another frame context.
+  const otherFrame = await hoverLabelled(200_001)
+  assert.equal(otherFrame.code, 'UNKNOWN_LABEL')
+  assert.match(otherFrame.message, /belongs to another frame context/)
+  assert.match(otherFrame.message, /subframe 2/)
+
+  const otherFrameImage = extractImageForClipboard(200_001)
+  assert.equal(otherFrameImage.code, 'UNKNOWN_LABEL')
+  assert.match(otherFrameImage.message, /belongs to another frame context/)
+
+  // An id this context produced whose element is gone and was pruned from byId.
+  state.byId.delete(1)
+  const pruned = await hoverLabelled(1)
+  assert.equal(pruned.code, 'UNKNOWN_LABEL')
+  assert.match(pruned.message, /was assigned by this page context/)
+  assert.match(pruned.message, /pruned/)
+  assert.match(pruned.message, /button "Send"/)
+
+  // Inside the assigned range with nothing recorded: the plain not-found wording.
+  state.byId.delete(2)
+  state.infoById.delete(2)
+  const notFound = await hoverLabelled(2)
+  assert.equal(notFound.code, 'UNKNOWN_LABEL')
+  assert.match(notFound.message, /is not in the current view/)
+
+  // A frame context that has handed out no labels at all (fresh or reloaded).
+  delete globalThis.__crazyagent
+  globalThis.document.querySelectorAll = () => []
+  await labelPage(50)
+  const fresh = await hoverLabelled(1)
+  assert.equal(fresh.code, 'UNKNOWN_LABEL')
+  assert.match(fresh.message, /has handed out no labels yet/)
+
+  // No classifier installed (state from another extension build): still honest.
+  delete globalThis.__crazyagentDescribeUnknownLabel
+  const fallback = await hoverLabelled(1)
+  assert.equal(fallback.code, 'UNKNOWN_LABEL')
+  assert.match(fallback.message, /no label state from the current labelling pass/)
 })

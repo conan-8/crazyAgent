@@ -1396,3 +1396,50 @@ test('S4b roleClickProbe matches accessible visual picker buttons/options inside
   assert.equal(leak.ok, true)
   assert.equal(leak.matches.length, 0)
 })
+
+test('roleClickProbe matches rendered text without case folding or overriding explicit names', t => {
+  const keys = ['window', 'document', 'location', 'Node', 'getComputedStyle', '__crazyagentRoleClickIdentities']
+  const previous = Object.fromEntries(keys.map(key => [key, globalThis[key]]))
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]
+      else globalThis[key] = value
+    }
+  })
+  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 }
+  globalThis.location = { href: URL }
+  const win = { innerWidth: 800, innerHeight: 600 }
+  win.top = win
+  globalThis.window = win
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+  const attributes = {}
+  const button = {
+    nodeType: 1, tagName: 'BUTTON', isConnected: true, parentElement: null,
+    childNodes: [{ nodeType: 3, textContent: 'Start match' }], children: [],
+    innerText: 'START MATCH',
+    getAttribute: key => attributes[key] ?? null,
+    hasAttribute: key => Object.hasOwn(attributes, key),
+    getRootNode: () => globalThis.document,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 30 }),
+    matches: () => false,
+  }
+  const elements = [button]
+  globalThis.document = {
+    designMode: 'off', querySelectorAll: () => elements,
+    elementFromPoint: () => button,
+  }
+  const probe = name => {
+    const result = roleClickProbe({ role: 'button', name })
+    assert.equal(result.ok, true, result.message)
+    return result.matches
+  }
+  assert.equal(probe('START MATCH').length, 1)
+  assert.equal(probe('Start match').length, 1)
+  assert.equal(probe('start match').length, 0)
+  attributes['aria-label'] = 'Begin'
+  assert.equal(probe('Begin').length, 1)
+  assert.equal(probe('START MATCH').length, 0)
+  delete attributes['aria-label']
+  elements.push({ ...button })
+  assert.equal(probe('START MATCH').length, 2, 'rendered names must not hide ambiguity')
+})

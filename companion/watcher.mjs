@@ -36,6 +36,22 @@ import { buildDigest, sanitizeWatchSteer, WALL_BLOCKERS, WALL_STEER_FALLBACK } f
 
 export const WATCH_TICK_MS = 20_000
 
+/**
+ * Non-hard signals that show real friction or no progress, and therefore may
+ * drive the deterministic Marathon stuck steer. PLAN_STALLED is deliberately
+ * absent: it measures plan cadence, not headway, and on its own it fired while
+ * every action was landing. REVISIT_HINT counts only on its mutation-revisit
+ * branch (checked against the ledger), never on the plan-flat branch.
+ */
+const DETERMINISTIC_STUCK_FRICTION_KINDS = new Set([
+  'FAIL_STREAK',
+  'SAME_ERROR',
+  'REPEAT_LOOP',
+  'NO_EFFECT',
+  'OBSERVE_ONLY',
+  'SUBGOAL_DWELL',
+])
+
 export const WATCH_ALERT_LIMITS = Object.freeze({
   reAlertMs: 15 * 60_000,
   maxAlertsPerTurn: 3,
@@ -439,7 +455,16 @@ export class Watcher {
     if (!this.turnMarathon) return
     const completedCount = state.planCompletedCount ?? 0
     const completedUp = this.#recoverySince(state).completedUp
-    if (hardKind !== null || assessment.signals.length === 0 || completedCount > this.deterministicStuckCompletedCount || completedUp) {
+    // Plan cadence alone is not a stall. PLAN_STALLED (and the plan-flat
+    // REVISIT_HINT branch) fire on healthy bulk work that simply has not
+    // revised its plan yet, so deterministic stuck steering requires at least
+    // one friction/no-progress signal. 2026-12-03: two steers plus a `stuck`
+    // alert derailed a 10-slide edit whose every action was landing, and the
+    // model marked its plan blocked with three slides unfinished.
+    const friction = assessment.signals.some(signal => DETERMINISTIC_STUCK_FRICTION_KINDS.has(signal.kind))
+      || (state.aggregates?.mutationRevisit === true
+        && assessment.signals.some(signal => signal.kind === 'REVISIT_HINT'))
+    if (hardKind !== null || assessment.signals.length === 0 || !friction || completedCount > this.deterministicStuckCompletedCount || completedUp) {
       this.deterministicStuckSinceAt = null
       this.deterministicStuckSinceWallAt = null
       this.deterministicStuckCompletedCount = completedCount

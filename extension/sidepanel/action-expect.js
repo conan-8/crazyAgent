@@ -479,10 +479,12 @@ function evaluateDialog(expected, evidence) {
   const after = dialogSnapshot(check.after)
   const pair = compareScopes(before.scope, after.scope)
   const afterKnown = after.open !== null && after.scope.usable
+  const scopeMismatch = before.scope.usable && after.scope.usable && !pair.same
   const wanted = expected === 'open'
-  const status = !afterKnown ? 'unverified' : after.open === wanted ? 'verified' : 'diverged'
-  const reason = !afterKnown ? after.scope.reason ?? 'dialog-unmeasured'
-    : status === 'verified' ? 'dialog-matched' : 'dialog-mismatch'
+  const status = !afterKnown || scopeMismatch ? 'unverified' : after.open === wanted ? 'verified' : 'diverged'
+  const reason = scopeMismatch ? 'scope-mismatch'
+    : !afterKnown ? after.scope.reason ?? 'dialog-unmeasured'
+      : status === 'verified' ? 'dialog-matched' : 'dialog-mismatch'
   const observed = pair.same && before.open !== null && after.open !== null
     ? before.open === after.open ? 'unchanged' : 'changed'
     : 'unknown'

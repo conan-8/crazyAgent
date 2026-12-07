@@ -353,7 +353,7 @@ export function roleClickProbe(request) {
       const name = accessibleName(element)
       const hasExplicitAria = Boolean(normalize(element.getAttribute('aria-label')) || normalize(element.getAttribute('aria-labelledby')))
       const menuLike = menuitemRole || inMenuOverlay
-      const visibleText = menuLike && !hasExplicitAria ? normalize(element.innerText) : ''
+      const visibleText = !hasExplicitAria ? normalize(element.innerText) : ''
       const cleanMenuText = menuLike && !hasExplicitAria ? normalize(textFor(element, new Set(), true)) : ''
       const stripMenuSuffixes = value => value
         .replace(/\s*[►▸›]+$/u, '')
@@ -361,7 +361,7 @@ export function roleClickProbe(request) {
         .trim()
       const stripMenuBadges = value => value.replace(/\s+(?:Updated|New|Premium|Beta)$/u, '').trim()
       const nameMatches = wantedName => {
-        if (name === wantedName) return true
+        if (name === wantedName || (visibleText && visibleText === wantedName)) return true
         if (!menuLike) return false
         const candidates = [name]
         if (visibleText && !candidates.includes(visibleText)) candidates.push(visibleText)

@@ -88,7 +88,7 @@ test('searchPlaces reads all default sources, preserves order, caps per source, 
   assert.deepEqual(api.calls, [
     ['shortcuts'],
     ['bookmarks.tree'],
-    ['history.search', { text: '', maxResults: 20 }],
+    ['history.search', { text: '', maxResults: 20, startTime: 0 }],
     ['sessions.getRecentlyClosed', { maxResults: 25 }],
   ])
   assert.equal(result.places[1].dateAdded, 1700000000000)
@@ -107,12 +107,22 @@ test('searchPlaces applies queries locally to shortcuts/recently_closed and thro
   assert.deepEqual(api.calls, [
     ['shortcuts'],
     ['bookmarks.search', 'PrOjEcT'],
-    ['history.search', { text: 'PrOjEcT', maxResults: 20 }],
+    ['history.search', { text: 'PrOjEcT', maxResults: 20, startTime: 0 }],
     ['sessions.getRecentlyClosed', { maxResults: 25 }],
   ])
   assert.equal(result.places[0].title, 'Project board')
   assert.equal(result.places[4].url, 'https://example.test/window-tab')
   assert.equal(result.places[4].lastClosedTime, 1700000005_000)
+})
+
+test('searchPlaces includes history older than the browser default one-day window', async () => {
+  const oldVisit = { title: 'Earlier project', url: 'https://example.test/earlier', lastVisitTime: Date.now() - 172_800_000 }
+  const api = fakeApi({ history: { search: async request => {
+    const startTime = request.startTime ?? Date.now() - 86_400_000
+    return oldVisit.lastVisitTime >= startTime ? [oldVisit] : []
+  } } })
+  const result = await searchPlaces({ query: 'project', sources: ['history'] }, api)
+  assert.deepEqual(result.places.map(place => place.url), [oldVisit.url])
 })
 
 test('searchPlaces can return an empty result without inventing a destination', async () => {

@@ -9,6 +9,7 @@
 import { spawn } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { formatTerminalMessage } from '../companion/log-store.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const UPDATE_EXIT_CODE = 75
@@ -31,10 +32,10 @@ function start() {
     if (code !== UPDATE_EXIT_CODE || stopping) process.exit(code ?? 0)
     quickRestarts = Date.now() - startedAt < MIN_RESTART_INTERVAL_MS ? quickRestarts + 1 : 0
     if (quickRestarts >= MAX_QUICK_RESTARTS) {
-      process.stderr.write('[crazyagent] the companion asked to restart too often; giving up\n')
+      process.stderr.write(formatTerminalMessage('the companion asked to restart too often; giving up'))
       process.exit(1)
     }
-    process.stderr.write('[crazyagent] restarting the companion after an update\n')
+    process.stderr.write(formatTerminalMessage('restarting the companion after an update'))
     start()
   })
 }

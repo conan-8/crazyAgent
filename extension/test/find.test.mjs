@@ -89,6 +89,7 @@ test('ambiguous or truncated reveal never scrolls or guesses a target', async ()
     assert.match(error.message, /do not claim you revealed the text/u)
     assert.match(error.message, /Report the ambiguity \(2 matches\) and stop or ask which one/u)
     assert.match(error.message, /only for an ordinal the user named/u)
+    assert.match(error.message, /Candidates: #1 p frame 0 "match 1"; #2 p frame 0 "match 2"/u)
     return true
   })
   assert.equal(duplicates.calls.length, 0)
@@ -331,6 +332,9 @@ test('findScrollScanProbe discovers unmounted virtualized rows, ignores outside 
   assert.equal(ambigRes.ok, false)
   assert.equal(ambigRes.code, 'FIND_AMBIGUOUS')
   assert.match(ambigRes.message, /Found 2 matches/)
+  assert.match(ambigRes.message, /Candidates in div.feed:/)
+  assert.match(ambigRes.message, /Row 5: DUP-ITEM/)
+  assert.match(ambigRes.message, /Row 22: DUP-ITEM/)
   assert.equal(feed.scrollTop, 100)
 
   // Missing match triggers FIND_NOT_FOUND and restores scrollTop.

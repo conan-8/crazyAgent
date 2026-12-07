@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BUSY_MESSAGE, NOT_READY_MESSAGE, STOPPING_MESSAGE, SessionController, confirmationPromptBlock, isLeakedToolCallText, normalizeConfirmRequest, parseReportedLabel, uiRejectionFrame } from '../session-controller.mjs'
 import { FakeRunner, fakeBridge, fakeLogStore } from './remote-fixtures.mjs'
-import { assess } from '../watch-ledger.mjs'
+import { assess, resultCode } from '../watch-ledger.mjs'
 import { pushTypeForTurn } from '../remote-push.mjs'
 import { DiaryStore } from '../diary.mjs'
 import { createDiarySuggester } from '../diary-suggester.mjs'
+import { browserResultEvidence } from '../../packages/dsh-browser-extension/lib/repeat-guards.js'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 
 function setup(options = {}) {
   const runner = options.runner === null ? undefined : (options.runner ?? new FakeRunner())
@@ -27,9 +29,56 @@ function setup(options = {}) {
     getConfirmIrreversible: () => options.confirmIrreversible === true,
     publish: frame => frames.push(frame),
     observers: [{ turnStarted: info => observed.push(['start', info]), turnEnded: info => observed.push(['end', info]) }],
+    clock: options.clock,
     watch: options.watch,
   })
   return { controller, runner, bridge, frames, observed, logStore }
+}
+
+function suspendClock() {
+  let mono = 0
+  let wall = 1_700_000_000_000
+  const timers = new Set()
+  const created = []
+  return {
+    timers,
+    created,
+    tick(ms, wallMs = ms) {
+      mono += ms
+      wall += wallMs
+      for (const timer of [...timers]) {
+        if (timer.at > mono) continue
+        timers.delete(timer)
+        timer.fn()
+      }
+    },
+    options: {
+      now: () => mono,
+      wallNow: () => wall,
+      setTimer(fn, ms) {
+        const timer = { fn, ms, at: mono + ms, unrefs: 0, unref() { this.unrefs += 1 } }
+        timers.add(timer)
+        created.push(timer)
+        return timer
+      },
+      clearTimer: timer => timers.delete(timer),
+    },
+  }
+}
+
+function suspendSetup(options = {}) {
+  const clock = suspendClock()
+  return { ...setup({ ...options, clock: clock.options, watch: { enabled: false } }), clock }
+}
+
+// Actual provider activity shapes: start has turn/step/attemptId, end does not.
+// The bridge, not the provider, stamps the companion turnId on both.
+function modelStart(controller, turn, step = 1) {
+  controller.noteActivity(deepFreeze({ kind: 'model-start', turnId: turn.turnId, turn: 19, step, attemptId: `session-1:${step}` }))
+}
+
+function modelEnd(controller, turn) {
+  controller.noteActivity(deepFreeze({ kind: 'model-end', turnId: turn.turnId, outcome: { kind: 'committed' } }))
 }
 
 test('submit reserves the single turn slot synchronously', async () => {
@@ -133,6 +182,331 @@ test('stop during auto-capture ends the turn without starting the model', async 
   release({})
   await turn.done
   assert.equal(runner.runs.length, 0)
+})
+
+test('suspend watchdog interrupts once after a prior mutation, holds the slot, and never rearms guards or reruns', async () => {
+  const { controller, runner, bridge, frames, observed, logStore, clock } = suspendSetup({ confirmIrreversible: true })
+  const turn = controller.submit({ text: 'edit once', planMode: true })
+  modelStart(controller, turn)
+  modelEnd(controller, turn)
+  runner.toolCall('mutation', 'browser_type', '{"text":"once"}')
+  const evidence = browserResultEvidence({ observed: 'changed', ok: true, mutationPossible: true })
+  runner.event('tool/result', deepFreeze({
+    meta: { browserEvidence: evidence },
+    message: { source: { callId: 'mutation' }, content: [{ type: 'text', text: 'typed' }], isError: false },
+  }))
+  controller.noteActivity({ kind: 'plan', turnId: turn.turnId, revision: 1, items: [{ content: 'Inspect edit', status: 'in_progress' }] })
+  modelStart(controller, turn, 2)
+  const optionsBefore = structuredClone({ options: bridge.turnOptions, guards: bridge.turnGuards, seeds: bridge.turnSeeds, plan: controller.planTurnSnapshot })
+  let releaseInterrupt
+  runner.interrupt = () => {
+    runner.interrupts += 1
+    runner.current.reject(new Error('transport closed'))
+    return new Promise(resolve => { releaseInterrupt = () => resolve({ interrupted: true, sessionId: runner.sessionId }) })
+  }
+  const callback = [...clock.timers][0].fn
+  const sleepMs = 23 * 60 * 60 * 1000
+  clock.tick(5_000, sleepMs + 5_000)
+  assert.equal(runner.interrupts, 1, 'the controller, not the disabled watcher, cancels the request')
+  assert.equal(clock.timers.size, 0)
+  callback()
+  modelStart(controller, turn, 3)
+  assert.equal(clock.timers.size, 0, 'the cancellation latch cannot rearm')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(controller.running, true, 'run rejection alone does not release the runner slot')
+  assert.equal(controller.submit({ text: 'must wait' }).code, 'TURN_BUSY')
+  assert.equal((await controller.newChat()).code, 'TURN_BUSY')
+  assert.deepEqual({ options: bridge.turnOptions, guards: bridge.turnGuards, seeds: bridge.turnSeeds, plan: controller.planTurnSnapshot }, optionsBefore)
+  releaseInterrupt()
+  await turn.done
+  assert.equal(runner.interrupts, 1)
+  assert.equal(runner.runs.length, 1)
+  assert.equal(frames.filter(frame => frame.type === 'chat.tool_call').length, 1)
+  assert.deepEqual(frames.find(frame => frame.type === 'chat.tool_result').browserEvidence, evidence)
+  assert.equal(bridge.requests.length, 0, 'no browser recovery or re-mutation')
+  assert.equal(bridge.turnOptions.filter(entry => entry.id === turn.turnId).length, 1)
+  assert.equal(logStore.calls.some(call => call[0] === 'record' && call[2] === 'turn.retry'), false)
+  const error = frames.find(frame => frame.type === 'chat.error')
+  assert.equal(error.code, 'MODEL_REQUEST_SUSPENDED')
+  assert.equal(error.reason, 'system-suspend')
+  assert.match(error.message, /not rerun.*Earlier actions may have changed the page/u)
+  assert.equal(error.timings.totalMs, 5_000)
+  assert.equal(error.timings.wallElapsedMs, sleepMs + 5_000)
+  assert.equal(error.timings.toolCalls, 1)
+  const logged = logStore.calls.find(call => call[0] === 'turnEnd')[2]
+  assert.equal(logged.ok, false)
+  assert.equal(logged.reason, 'system-suspend')
+  assert.equal(observed.at(-1)[1].outcome, 'error')
+  assert.deepEqual(observed.at(-1)[1].timings, logged.timings)
+  assert.equal(frames.some(frame => frame.type === 'chat.done' || frame.type === 'chat.stopped'), false)
+  assert.equal(controller.runtimeTurn, undefined)
+  assert.equal(controller.running, false)
+  assert.equal(bridge.currentTurnId, undefined)
+  assert.equal(clock.timers.size, 0)
+  assert.ok(clock.created.every(timer => timer.ms === 5_000 && timer.unrefs === 1))
+  controller.dispose()
+})
+
+test('suspend latch defeats a resolving run, including an otherwise retryable frozen runtime ending', async t => {
+  for (const code of [null, 'MALFORMED_RESPONSE', 'TRANSPORT']) {
+    await t.test(String(code), async () => {
+      const { controller, runner, frames, clock } = suspendSetup()
+      const turn = controller.submit({ text: 'work' })
+      modelStart(controller, turn)
+      runner.interrupt = async () => {
+        runner.interrupts += 1
+        runner.event('turn/end', deepFreeze({ turn: 19, reason: code ? { kind: 'error', error: { code } } : { kind: 'completed' } }))
+        runner.current.resolve('DONE: not an accepted outcome')
+        return { interrupted: true }
+      }
+      clock.tick(5_000, 65_000)
+      await turn.done
+      assert.equal(runner.runs.length, 1)
+      assert.equal(runner.interrupts, 1)
+      assert.equal(frames.find(frame => frame.type === 'chat.error').code, 'MODEL_REQUEST_SUSPENDED')
+      assert.equal(frames.some(frame => frame.type === 'chat.done'), false)
+      assert.equal(clock.timers.size, 0)
+      controller.dispose()
+    })
+  }
+})
+
+test('suspend watchdog is not a turn or request timeout: equal clock jumps and sub-threshold drift do not trip', async () => {
+  const { controller, runner, frames, clock } = suspendSetup()
+  const turn = controller.submit({ text: 'work' })
+  assert.equal(clock.timers.size, 0, 'no timer until an actual model-start')
+  modelStart(controller, turn)
+  clock.tick(23 * 60 * 60 * 1000)
+  clock.tick(5_000, 64_999)
+  clock.tick(5_000)
+  assert.equal(runner.interrupts, 0)
+  assert.equal(clock.timers.size, 1)
+  assert.ok(clock.created.every(timer => timer.unrefs === 1))
+  modelEnd(controller, turn)
+  assert.equal(clock.timers.size, 0, 'actual model-end needs no attemptId or runtime turn number')
+  runner.current.resolve('done')
+  await turn.done
+  const timings = frames.find(frame => frame.type === 'chat.done').timings
+  assert.equal(timings.totalMs, 23 * 60 * 60 * 1000 + 10_000)
+  assert.equal(timings.wallElapsedMs, timings.totalMs + 59_999)
+  controller.dispose()
+})
+
+test('suspend watchdog never interrupts tools, even with a missing model-end or a delayed model-start', async t => {
+  for (const sendEnd of [true, false]) {
+    await t.test(`model-end received: ${sendEnd}`, async () => {
+      const { controller, runner, clock } = suspendSetup()
+      const turn = controller.submit({ text: 'work' })
+      modelStart(controller, turn)
+      const staleTick = [...clock.timers][0].fn
+      if (sendEnd) modelEnd(controller, turn)
+      runner.toolCall('pending')
+      assert.equal(clock.timers.size, 0)
+      modelStart(controller, turn, 2)
+      clock.tick(5_000, 23 * 60 * 60 * 1000)
+      staleTick()
+      assert.equal(clock.timers.size, 0)
+      assert.equal(runner.interrupts, 0)
+      runner.toolResult({ callId: 'pending' })
+      modelStart(controller, turn, 3)
+      clock.tick(5_000)
+      assert.equal(runner.interrupts, 0, 'a new request does not inherit the tool-phase gap')
+      modelEnd(controller, turn)
+      runner.current.resolve('done')
+      await turn.done
+      assert.equal(clock.timers.size, 0)
+      controller.dispose()
+    })
+  }
+})
+
+test('suspend watchdog ignores malformed, old-turn, completed-run, and switched-session activity and callbacks', async () => {
+  const { controller, runner, clock } = suspendSetup()
+  const first = controller.submit({ text: 'first' })
+  for (const fields of [{}, { turn: 19, step: 1 }, { turn: 19, step: '1', attemptId: 'x' }, { turn: -1, step: 1, attemptId: 'x' }, { turn: 19, step: 1, attemptId: 'x', sessionId: 'old-session' }]) {
+    controller.noteActivity({ kind: 'model-start', turnId: first.turnId, ...fields })
+  }
+  assert.equal(clock.timers.size, 0)
+  modelStart(controller, first)
+  const staleTick = [...clock.timers][0].fn
+  runner.event('turn/end', deepFreeze({ turn: 19, reason: { kind: 'completed' } }))
+  modelStart(controller, first, 2)
+  assert.equal(clock.timers.size, 0, 'no rearm after turn/end while run still settles')
+  runner.current.resolve('done')
+  await first.done
+  modelStart(controller, first)
+  clock.tick(5_000, 100_000)
+  staleTick()
+  assert.equal(runner.interrupts, 0)
+  await controller.resumeChat('saved-session')
+  const second = controller.submit({ text: 'second' })
+  modelStart(controller, first)
+  assert.equal(clock.timers.size, 0)
+  modelStart(controller, second)
+  modelEnd(controller, first)
+  staleTick()
+  assert.equal(clock.timers.size, 1, 'an old end cannot disarm the current request')
+  clock.tick(5_000)
+  assert.equal(runner.interrupts, 0)
+  runner.current.resolve('done')
+  await second.done
+  assert.equal(clock.timers.size, 0, 'settled run clears a missing model-end')
+  await controller.newChat()
+  modelStart(controller, second)
+  staleTick()
+  assert.equal(clock.timers.size, 0)
+  controller.dispose()
+})
+
+test('request timers clear at an ordinary retry boundary and rearm only on its new model-start', async () => {
+  const { controller, runner, frames, clock } = suspendSetup()
+  const turn = controller.submit({ text: 'work' })
+  modelStart(controller, turn)
+  const staleTick = [...clock.timers][0].fn
+  runner.event('turn/end', deepFreeze({ turn: 19, reason: { kind: 'error', error: { code: 'TRANSPORT' } } }))
+  runner.current.resolve('')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(runner.runs.length, 2, 'ordinary pre-action retry is unchanged')
+  assert.equal(clock.timers.size, 0)
+  clock.tick(5_000, 100_000)
+  staleTick()
+  assert.equal(runner.interrupts, 0)
+  modelStart(controller, turn, 2)
+  clock.tick(5_000, 65_000)
+  await turn.done
+  assert.equal(runner.runs.length, 2, 'suspend never adds another rerun')
+  assert.equal(runner.interrupts, 1)
+  assert.equal(frames.find(frame => frame.type === 'chat.error').code, 'MODEL_REQUEST_SUSPENDED')
+  assert.equal(clock.timers.size, 0)
+  controller.dispose()
+})
+
+test('a request timer cannot interrupt a runner whose session identity changed', async () => {
+  const { controller, runner, clock } = suspendSetup()
+  const turn = controller.submit({ text: 'work' })
+  modelStart(controller, turn)
+  runner.sessionId = 'different-session'
+  clock.tick(5_000, 100_000)
+  assert.equal(runner.interrupts, 0)
+  assert.equal(clock.timers.size, 0)
+  runner.current.resolve('done')
+  await turn.done
+  controller.dispose()
+})
+
+test('Stop and shutdown win suspend races without a second interrupt', async t => {
+  for (const reason of ['user', 'shutdown']) {
+    for (const watchdogFirst of [false, true]) {
+      await t.test(`${reason}, watchdog first: ${watchdogFirst}`, async () => {
+        const { controller, runner, frames, clock } = suspendSetup()
+        const turn = controller.submit({ text: 'work' })
+        modelStart(controller, turn)
+        const staleTick = [...clock.timers][0].fn
+        let release
+        runner.interrupt = () => {
+          runner.interrupts += 1
+          return new Promise(resolve => { release = resolve })
+        }
+        if (watchdogFirst) clock.tick(5_000, 65_000)
+        let stop
+        if (reason === 'user') stop = controller.stop()
+        else controller.dispose('SIGTERM')
+        if (!watchdogFirst) clock.tick(5_000, 65_000)
+        staleTick()
+        modelStart(controller, turn, 2)
+        assert.equal(clock.timers.size, 0)
+        assert.equal(runner.interrupts, reason === 'user' || watchdogFirst ? 1 : 0)
+        runner.current.reject(new Error('transport closed'))
+        release?.({ interrupted: true })
+        await stop?.done
+        await turn.done
+        assert.equal(frames.find(frame => frame.type === 'chat.stopped').reason, reason)
+        assert.equal(frames.some(frame => frame.type === 'chat.error'), false)
+        assert.equal(runner.runs.length, 1)
+        assert.equal(controller.runtimeTurn, undefined)
+        assert.equal(controller.running, false)
+        assert.equal(clock.timers.size, 0)
+        controller.dispose()
+      })
+    }
+  }
+})
+
+test('all terminal paths expose wall elapsed separately and clear request timers', async t => {
+  for (const outcome of ['done', 'error', 'user', 'shutdown']) {
+    await t.test(outcome, async () => {
+      const { controller, runner, frames, observed, logStore, clock } = suspendSetup()
+      const turn = controller.submit({ text: 'work' })
+      modelStart(controller, turn)
+      // Move wall time but do not deliver the timer: termination itself wins.
+      clock.tick(1, 23 * 60 * 60 * 1000)
+      if (outcome === 'done') runner.current.resolve('done')
+      else if (outcome === 'user') controller.stop()
+      else {
+        if (outcome === 'shutdown') controller.dispose('SIGTERM')
+        runner.current.reject(new Error('failed'))
+      }
+      await turn.done
+      const terminal = frames.find(frame => ['chat.done', 'chat.error', 'chat.stopped'].includes(frame.type))
+      assert.equal(terminal.timings.totalMs, 1)
+      assert.equal(terminal.timings.wallElapsedMs, 23 * 60 * 60 * 1000)
+      assert.deepEqual(observed.at(-1)[1].timings, terminal.timings)
+      assert.deepEqual(logStore.calls.find(call => call[0] === 'turnEnd')[2].timings, terminal.timings)
+      assert.equal(clock.timers.size, 0)
+      assert.equal(controller.runtimeTurn, undefined)
+      controller.dispose()
+    })
+  }
+  const local = suspendSetup()
+  const pin = local.controller.submit({ text: '/pin be concise' })
+  await pin.done
+  assert.equal(local.frames.find(frame => frame.type === 'chat.done').timings.wallElapsedMs, 0)
+  assert.equal(local.clock.created.length, 0)
+  local.controller.dispose()
+})
+
+test('no suspend watchdog during automatic or post-run help capture', async () => {
+  const { controller, runner, bridge, clock } = suspendSetup({ autoCapture: true })
+  let releaseCapture
+  bridge.requestUi = command => command.op === 'labels.clear' ? Promise.resolve({}) : new Promise(resolve => { releaseCapture = resolve })
+  const turn = controller.submit({ text: 'work' })
+  modelStart(controller, turn)
+  clock.tick(5_000, 100_000)
+  assert.equal(clock.timers.size, 0)
+  assert.equal(runner.interrupts, 0)
+  releaseCapture({})
+  await runner.started()
+  modelStart(controller, turn)
+  controller.noteActivity({ kind: 'help-request', turnId: turn.turnId, category: 'other', reason: 'need help' })
+  runner.current.resolve('BLOCKED: help')
+  await new Promise(resolve => setImmediate(resolve))
+  modelStart(controller, turn, 2)
+  clock.tick(5_000, 100_000)
+  assert.equal(clock.timers.size, 0)
+  assert.equal(runner.interrupts, 0)
+  releaseCapture({ image: { data: 'AAAA' } })
+  await turn.done
+  assert.equal(clock.timers.size, 0)
+  controller.dispose()
+})
+
+test('suspend interrupt errors are logged without retrying or releasing a still-running turn', async () => {
+  const { controller, runner, frames, logStore, clock } = suspendSetup()
+  const turn = controller.submit({ text: 'work' })
+  modelStart(controller, turn)
+  runner.interrupt = async () => { runner.interrupts += 1; throw new Error('interrupt failed') }
+  clock.tick(5_000, 65_000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(controller.running, true, 'no synthetic run settlement on failed teardown')
+  assert.equal(controller.submit({ text: 'next' }).code, 'TURN_BUSY')
+  assert.equal(clock.timers.size, 0)
+  assert.equal(runner.interrupts, 1)
+  assert.ok(logStore.calls.some(call => call[2] === 'turn.suspend.interrupt_error'))
+  runner.current.reject(new Error('runtime finally closed'))
+  await turn.done
+  assert.equal(frames.find(frame => frame.type === 'chat.error').code, 'MODEL_REQUEST_SUSPENDED')
+  assert.equal(runner.runs.length, 1)
+  controller.dispose()
 })
 
 test('a Docs tab in the turn-start view arms the Docs guidance block; other pages do not', async () => {
@@ -288,6 +662,53 @@ test('remote prompts opt into plan mode only explicitly and ordinary prompts sta
   ordinary.runner.current.resolve()
   await own.done
   assert.equal(ordinary.frames.find(frame => frame.type === 'chat.done').planMode, false)
+})
+
+test('turning marathon off mid-session tells the model browser_plan is gone', async () => {
+  const { controller, runner } = setup()
+  const first = controller.submit({ text: 'planned task', origin: 'ui', planMode: true })
+  controller.noteActivity({
+    kind: 'plan',
+    turnId: first.turnId,
+    revision: 0,
+    items: [{ content: 'Do the thing', status: 'in_progress' }],
+  })
+  runner.current.resolve('first response')
+  await first.done
+
+  controller.setMarathon({ enabled: false, origin: 'ui' })
+  const second = controller.submit({ text: 'ordinary follow-up', origin: 'ui' })
+  const text = runner.runs[1][0].text
+  assert.match(text, /<marathon_off>/)
+  assert.match(text, /browser_plan is no longer available/)
+  assert.doesNotMatch(text, /<marathon_mode>/)
+  runner.current.resolve('second response')
+  await second.done
+})
+
+test('a chat that never planned gets no marathon-off note', async () => {
+  const { controller, runner } = setup()
+  const turn = controller.submit({ text: 'ordinary task', origin: 'ui' })
+  assert.doesNotMatch(runner.runs[0][0].text, /<marathon_off>|browser_plan/)
+  runner.current.resolve('response')
+  await turn.done
+})
+
+test('sessionHasTurns tracks turns, new chats, and resumed history', async () => {
+  const { controller, runner } = setup()
+  assert.equal(controller.sessionHasTurns(), false, 'a fresh chat has never been persisted')
+  const turn = controller.submit({ text: 'work' })
+  runner.current.resolve('done')
+  await turn.done
+  assert.equal(controller.sessionHasTurns(), true)
+
+  const fresh = await controller.newChat()
+  assert.equal(fresh.ok, true)
+  assert.equal(controller.sessionHasTurns(), false, 'a new chat starts empty again')
+
+  const resumed = await controller.resumeChat('session-9')
+  assert.equal(resumed.ok, true)
+  assert.equal(controller.sessionHasTurns(), true, 'restored history counts as turns')
 })
 
 test('panel rejection frames carry the refusal code', () => {
@@ -599,7 +1020,7 @@ test('turn.end and chat.done report the model label, failed calls, and token usa
   assert.deepEqual(done.usage, usage)
   assert.equal(done.timings.failedCalls, 2)
   assert.equal(done.timings.toolCalls, 3)
-  assert.equal(frames.find(frame => frame.type === 'chat.tool_result' && frame.callId === 'call-3').ok, true)
+  assert.equal(frames.find(frame => frame.type === 'chat.tool_result' && frame.callId === 'call-3').ok, false)
 
   const ended = observed.at(-1)[1]
   assert.equal(ended.label, 'partial')
@@ -610,6 +1031,98 @@ test('turn.end and chat.done report the model label, failed calls, and token usa
   assert.equal(logged.label, 'partial')
   assert.deepEqual(logged.usage, usage)
   assert.equal(logged.timings.failedCalls, 2)
+})
+
+test('a batch result that did not fully succeed counts as a failed call and reports ok:false', async () => {
+  const { controller, runner, frames, logStore } = setup()
+  const turn = controller.submit({ text: 'work' })
+  await runner.started()
+  const failedText = 'BATCH_FAILED: 0/3 succeeded · 1 attempted · FAILED at [1] · 12ms\n  [1] FAILED UNKNOWN_LABEL\nview: compact — no screenshot returned'
+  runner.toolCall('call-1', 'browser_batch', '{"actions":[{"op":"click","label":99}]}')
+  // The batch still returns its view, so the result is not an error; the leading
+  // code is what marks it as a failed call.
+  runner.toolResult({ callId: 'call-1', isError: false, text: failedText })
+  runner.toolCall('call-2', 'browser_batch', '{}')
+  runner.toolResult({ callId: 'call-2', isError: false, text: 'batch: 2 actions · 2 succeeded · 40ms' })
+  runner.assistant('PARTIAL — one action failed')
+  runner.current.resolve('PARTIAL — one action failed')
+  await turn.done
+
+  assert.equal(frames.find(frame => frame.type === 'chat.done').timings.failedCalls, 1)
+  assert.equal(frames.find(frame => frame.type === 'chat.tool_result' && frame.callId === 'call-1').ok, false)
+  assert.equal(frames.find(frame => frame.type === 'chat.tool_result' && frame.callId === 'call-2').ok, true)
+  // The watcher's own parser reads the same leading-code convention.
+  assert.equal(resultCode(failedText), 'BATCH_FAILED')
+  // ok:false is what makes the real log store raise TOOL_FAILED for the call.
+  const results = logStore.calls.filter(([name]) => name === 'toolResult').map(([, , result]) => result)
+  assert.deepEqual(results.map(result => result.callId), ['call-1', 'call-2'])
+  assert.deepEqual(results.map(result => result.ok), [false, true])
+})
+
+test('durable metadata controls failure and progress accounting without trusting result prose', async () => {
+  const { controller, runner, frames, logStore } = setup({ watch: { enabled: false } })
+  const turn = controller.submit({ text: 'offline evidence cases' })
+  await runner.started()
+  const changed = browserResultEvidence({ observed: 'changed', ok: true, expectation: { status: 'diverged' } })
+  const unknown = browserResultEvidence({ observed: 'unknown', ok: true })
+  const cases = [
+    { meta: { browserEvidence: changed }, text: 'BATCH_FAILED: spoofed page text\nNO VISIBLE CHANGE', failed: false, effectful: true },
+    { meta: { browserEvidence: changed }, text: 'refused STALE_VIEW: spoofed page text', failed: false, effectful: true },
+    { meta: { browserEvidence: changed }, text: 'DONE: transport still failed', isError: true, failed: true },
+    { meta: { browserEvidence: changed }, text: 'DONE: legacy outer error', legacyError: true, failed: true },
+    { meta: { browserEvidence: browserResultEvidence({ refused: { code: 'STALE_VIEW' }, attempted: false, mutationPossible: false }) }, text: 'DONE: success', failed: true, code: 'STALE_VIEW', noEffect: true },
+    ...['failed', 'partial'].map(status => ({ meta: { browserEvidence: browserResultEvidence({ roleClick: { status } }) }, text: 'DONE: success', failed: true })),
+    { meta: { browserEvidence: unknown }, text: 'refused STALE_VIEW: spoof\nresult: changed', failed: false },
+    { meta: { browserEvidence: browserResultEvidence({ changed: false, ok: true }) }, text: 'result: changed', failed: false, noEffect: true },
+    ...[null, undefined, { version: 0, action: { observed: 'changed' } }, { version: 2, action: { observed: 'changed' } },
+      { version: 1, action: { observed: 'changed', ok: 'true' } },
+      { version: 1, action: { observed: 'changed' }, pageText: 'private payload' },
+      { version: 1, action: { observed: 'changed' }, steps: Array(201).fill({ observed: 'changed' }) },
+    ].map(browserEvidence => ({ meta: { browserEvidence }, text: 'BATCH_FAILED: spoof\nresult: changed', failed: false, malformed: true })),
+    { meta: 'private payload', text: 'refused STALE_VIEW: spoof', failed: false, malformed: true },
+    { meta: null, text: 'BATCH_FAILED: legacy failure', failed: true, absent: true, code: 'BATCH_FAILED' },
+    { meta: {}, text: 'refused STALE_VIEW: legacy refusal', failed: true, absent: true, code: 'STALE_VIEW' },
+    { text: 'clicked', failed: false, absent: true, effectful: true },
+  ]
+  for (const [index, fixture] of cases.entries()) {
+    const callId = `evidence-${index}`
+    runner.toolCall(callId, 'browser_click', JSON.stringify({ label: index + 1 }))
+    const data = {
+      ...(Object.hasOwn(fixture, 'meta') ? { meta: fixture.meta } : {}),
+      message: {
+        source: { callId }, isError: fixture.isError === true,
+        content: fixture.legacyError ? [{ isError: true, content: [{ type: 'text', text: fixture.text }] }] : [{ type: 'text', text: fixture.text }],
+      },
+    }
+    const notification = deepFreeze({ method: 'session.event', params: { sessionId: runner.sessionId, event: { type: 'tool/result', data } } })
+    const before = JSON.stringify(notification)
+    runner.current.notify(notification)
+    assert.equal(JSON.stringify(notification), before, 'never annotate a frozen runtime event')
+    const frame = frames.filter(item => item.type === 'chat.tool_result').at(-1)
+    const logged = logStore.calls.filter(([name]) => name === 'toolResult').at(-1)[2]
+    const event = controller.ledger.snapshot().events.at(-1)
+    assert.equal(frame.callId, callId)
+    assert.equal(frame.ok, !fixture.failed, `ok ${index}`)
+    assert.equal(logged.ok, frame.ok)
+    assert.equal(frame.text, fixture.text, 'retained text is unchanged')
+    assert.deepEqual(logged.browserEvidence, frame.browserEvidence)
+    if (fixture.absent) assert.equal(Object.hasOwn(frame, 'browserEvidence'), false)
+    else if (fixture.malformed) assert.deepEqual(frame.browserEvidence, { version: 1, invalid: true })
+    else assert.deepEqual(frame.browserEvidence, fixture.meta.browserEvidence)
+    assert.equal(event.code, fixture.code ?? null, `code ${index}`)
+    assert.equal(event.noEffect, fixture.noEffect === true, `noEffect ${index}`)
+    assert.equal(controller.ledger.snapshot().okEffectfulActCount, cases.slice(0, index + 1).filter(item => item.effectful).length, `progress ${index}`)
+  }
+  // A stale session's otherwise valid evidence never enters this turn.
+  const resultCount = frames.filter(item => item.type === 'chat.tool_result').length
+  runner.current.notify(deepFreeze({ method: 'session.event', params: { sessionId: 'previous-session', event: { type: 'tool/result', data: { meta: { browserEvidence: changed }, message: { source: { callId: 'stale-call' }, isError: false, content: [] } } } } }))
+  assert.equal(frames.filter(item => item.type === 'chat.tool_result').length, resultCount)
+  runner.current.resolve('DONE: unchanged completion label')
+  await turn.done
+  const done = frames.find(item => item.type === 'chat.done')
+  assert.equal(done.timings.failedCalls, cases.filter(item => item.failed).length)
+  assert.equal(done.label, 'done')
+  assert.equal(runner.runs.length, 1, 'accounting never initiates retries')
 })
 
 test('an answer without a leading completion label records null', async () => {
@@ -739,18 +1252,102 @@ test('a turn the runtime ended on a malformed reply is retried once, then report
   assert.equal(dead.frames.some(frame => frame.type === 'chat.done'), false)
   assert.match(dead.frames.find(frame => frame.type === 'chat.error').message, /MALFORMED_RESPONSE.*nothing was done/)
   assert.equal(dead.observed.at(-1)[1].outcome, 'error')
+})
 
-  // After an action already ran, do not retry: report it.
-  const acted = setup()
-  const third = acted.controller.submit({ text: 'fill the form' })
-  await acted.runner.started()
-  acted.runner.toolCall('call-1')
-  acted.runner.toolResult({ callId: 'call-1' })
-  acted.runner.event('turn/end', malformed)
-  acted.runner.current.resolve('')
-  await third.done
-  assert.equal(acted.runner.runs.length, 1)
-  assert.match(acted.frames.find(frame => frame.type === 'chat.error').message, /after 1 action\. Check the page/)
+test('a malformed reply after committed tool calls retries once with the invalid-JSON notice', async () => {
+  const malformed = { turn: 1, reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE', message: 'Tool call "browser_click": Expected , in JSON' } } }
+
+  // The retry says only the failing call did not execute, keeps this turn's
+  // conditional tools armed, and the turn then completes.
+  const recovered = setup({ confirmIrreversible: true })
+  const turn = recovered.controller.submit({ text: 'fill the form' })
+  await recovered.runner.started()
+  recovered.runner.toolCall('call-1')
+  recovered.runner.toolResult({ callId: 'call-1' })
+  recovered.runner.toolCall('call-2', 'browser_type', '{"label":2,"text":"Ada"}')
+  recovered.runner.toolResult({ callId: 'call-2' })
+  recovered.runner.event('turn/end', malformed)
+  recovered.runner.current.resolve('')
+  await new Promise(resolve => setImmediate(resolve))
+  await recovered.runner.started()
+  assert.equal(recovered.runner.runs.length, 2, 'one automatic retry')
+  const notice = recovered.runner.runs[1][0].text
+  assert.match(notice, /last tool call .* malformed JSON arguments/u)
+  assert.match(notice, /did not execute/u)
+  assert.match(notice, /calls before it already ran/u)
+  assert.doesNotMatch(notice, /nothing was executed/u, 'the earlier calls did run')
+  assert.equal(recovered.bridge.turnOptions.filter(entry => entry.id === turn.turnId).at(-1).confirmMode, true, 'the retry re-arms this turn’s conditional tools')
+  const retry = recovered.logStore.calls.find(call => call[0] === 'record' && call[2] === 'turn.retry')
+  assert.equal(retry[3].reason, 'malformed-response')
+  assert.equal(retry[3].code, 'MALFORMED_RESPONSE')
+  assert.equal(retry[3].actions, 2)
+  assert.equal(retry[3].resend, false)
+  recovered.runner.event('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  recovered.runner.current.resolve('DONE: submitted')
+  await turn.done
+  assert.equal(recovered.frames.find(frame => frame.type === 'chat.done').text, 'DONE: submitted')
+  assert.equal(recovered.frames.some(frame => frame.type === 'chat.error'), false)
+  assert.equal(recovered.observed.at(-1)[1].outcome, 'done')
+
+  // A second malformed ending is not retried again: the turn fails and
+  // reports every call that already ran.
+  const dead = setup()
+  const second = dead.controller.submit({ text: 'fill the form' })
+  await dead.runner.started()
+  dead.runner.toolCall('call-1')
+  dead.runner.toolResult({ callId: 'call-1' })
+  dead.runner.event('turn/end', malformed)
+  dead.runner.current.resolve('')
+  await new Promise(resolve => setImmediate(resolve))
+  await dead.runner.started()
+  dead.runner.toolCall('call-3')
+  dead.runner.toolResult({ callId: 'call-3' })
+  dead.runner.event('turn/end', malformed)
+  dead.runner.current.resolve('')
+  await second.done
+  assert.equal(dead.runner.runs.length, 2, 'never more than one retry per turn')
+  assert.equal(dead.frames.some(frame => frame.type === 'chat.done'), false)
+  assert.equal(
+    dead.frames.find(frame => frame.type === 'chat.error').message,
+    "The model's reply could not be used (MALFORMED_RESPONSE) after 2 actions. Check the page before sending the request again.",
+  )
+  assert.equal(dead.observed.at(-1)[1].outcome, 'error')
+  assert.equal(dead.logStore.calls.filter(call => call[0] === 'record' && call[2] === 'turn.retry').length, 1)
+})
+
+test('stop and shutdown still suppress the malformed-reply retry after tool calls', async () => {
+  const malformed = { turn: 1, reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE', message: 'bad JSON' } } }
+
+  // A user stop that lands as the malformed run finishes: the gate must not
+  // start a retry run.
+  const stopped = setup()
+  const first = stopped.controller.submit({ text: 'fill the form' })
+  await stopped.runner.started()
+  stopped.runner.toolCall('call-1')
+  stopped.runner.toolResult({ callId: 'call-1' })
+  stopped.runner.event('turn/end', malformed)
+  stopped.runner.interrupt = async () => ({ sessionId: stopped.runner.sessionId, interrupted: false })
+  stopped.controller.stop()
+  stopped.runner.current.resolve('')
+  await first.done
+  assert.equal(stopped.runner.runs.length, 1, 'stopRequested suppresses the retry')
+  assert.equal(stopped.frames.some(frame => frame.type === 'chat.error'), false)
+  assert.equal(stopped.logStore.calls.some(call => call[0] === 'record' && call[2] === 'turn.retry'), false)
+
+  // A companion shutdown likewise suppresses it and ends as stopped.
+  const shuttingDown = setup()
+  const second = shuttingDown.controller.submit({ text: 'fill the form' })
+  await shuttingDown.runner.started()
+  shuttingDown.runner.toolCall('call-1')
+  shuttingDown.runner.toolResult({ callId: 'call-1' })
+  shuttingDown.runner.event('turn/end', malformed)
+  shuttingDown.controller.dispose('SIGTERM')
+  shuttingDown.runner.current.resolve('')
+  await second.done
+  assert.equal(shuttingDown.runner.runs.length, 1, 'shutdown suppresses the retry')
+  assert.equal(shuttingDown.frames.some(frame => frame.type === 'chat.error'), false)
+  assert.equal(shuttingDown.frames.find(frame => frame.type === 'chat.stopped').reason, 'shutdown')
+  assert.equal(shuttingDown.logStore.calls.some(call => call[0] === 'record' && call[2] === 'turn.retry'), false)
 })
 
 test('a request that failed in transit before any action is rerun once with a continue notice', async () => {
@@ -1762,4 +2359,42 @@ test('Docs guidance is sent once per uncompacted session, skipped on committed r
   assert.ok(runner.runs[5][0].text.includes('<docs_mode>'), 'resumeChat to another session re-arms <docs_mode>')
   runner.current.resolve('DONE')
   await t5.done
+})
+
+test('SessionController carries interrupted reasoning effort to the next turn across DSH restarts and clears on DONE or newChat', async () => {
+  const { controller, runner, bridge } = setup({ autoCapture: false })
+  const turnContexts = []
+  const origSetTurnId = bridge.setTurnId.bind(bridge)
+  bridge.setTurnId = (turnId, options = {}) => {
+    if (turnId !== undefined) turnContexts.push({ turnId, effortCarry: options.effortCarry ?? null })
+    return origSetTurnId(turnId, options)
+  }
+
+  // Turn 1 resolves at "low" and is stopped by the user.
+  const t1 = controller.submit({ text: 'check this carefully' })
+  await runner.started()
+  controller.noteActivity({ kind: 'reasoning-policy', effort: 'low', classification: 'inspect', turnId: controller.turnId })
+  await controller.stop()
+  await t1.done
+
+  // Turn 2 receives effortCarry:{effort:"low",reason:"aborted"} via setTurnId and ends DONE.
+  const t2 = controller.submit({ text: 'rewrite each doc it will be faster' })
+  await runner.started()
+  assert.deepEqual(turnContexts[1].effortCarry, { effort: 'low', reason: 'aborted' })
+  controller.noteActivity({ kind: 'reasoning-policy', effort: 'low', classification: 'act', turnId: controller.turnId })
+  runner.current.resolve('DONE — all updated.')
+  await t2.done
+
+  // Turn 3 after DONE carries no effort floor.
+  const t3 = controller.submit({ text: 'one more quick edit' })
+  await runner.started()
+  assert.equal(turnContexts[2].effortCarry, null)
+  controller.noteActivity({ kind: 'reasoning-policy', effort: 'medium', classification: 'synthesize', turnId: controller.turnId })
+  runner.current.resolve('PARTIAL — stopped half way.')
+  await t3.done
+
+  // Turn 4 after PARTIAL receives {effort:"medium",reason:"partial"}, then newChat clears it.
+  assert.deepEqual(controller.effortCarry, { effort: 'medium', reason: 'partial' })
+  await controller.newChat()
+  assert.equal(controller.effortCarry, null)
 })

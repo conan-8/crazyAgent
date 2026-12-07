@@ -1905,6 +1905,12 @@ test('S3a Docs table create supports after_text/before_text anchoring, verifies 
     () => docsTable({}, { action: 'create', before_text: 'InsideCell', rows: 2, columns: 2, styles: [{ row: 1, bold: true }] }, failFake.io),
     error => error.code === 'DOCS_PARAGRAPH_UNMAPPABLE' && error.mutationPossible === false && /no document mutation was sent/.test(error.message),
   )
+
+  // 4) Pre-mutation errors never duplicate "; no document mutation was sent" or produce ".;"
+  await assert.rejects(
+    () => docsTable({}, { action: 'create', after_text: 'Dup', rows: 2, columns: 2, styles: [{ row: 1, bold: true }] }, failFake.io),
+    error => (error.message.match(/no document mutation was sent/giu) ?? []).length === 1 && !/\.;/u.test(error.message),
+  )
 })
 
 test('S3c selectDocsTable enriches DOCS_TABLE_REQUIRED and DOCS_TABLE_NOT_FOUND with valid 1..N indices and previews', () => {

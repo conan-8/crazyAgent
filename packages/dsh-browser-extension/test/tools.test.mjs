@@ -5,6 +5,11 @@ import Ajv from 'ajv'
 import { apply, selectListedLabels } from '../lib/index.js'
 import { buildDocsTableCreateHtml } from '../lib/validate.js'
 import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../lib/guidance.js'
+import { browserEvidenceOutcome, browserResultEvidence, createCallGuard, noProgressResultText, normalizeBrowserEvidence } from '../lib/repeat-guards.js'
+import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
+import { SessionController } from '../../../companion/session-controller.mjs'
+import { FakeRunner, fakeBridge, fakeLogStore } from '../../../companion/test/remote-fixtures.mjs'
 
 const IMAGE = { data: 'AAAA', mimeType: 'image/jpeg', width: 1, height: 1, bytes: 3 }
 const SCROLL = {
@@ -1180,6 +1185,16 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   }
 })
 
+test('how-to questions get advice, not unsolicited account/credential mutations', () => {
+  // A "how do I…" prompt is informational: no inferred permission to submit
+  // profiles, mint credentials, or change account settings.
+  assert.match(CORE_GUIDANCE, /A "how do I…" question wants instructions\/advice/)
+  assert.match(CORE_GUIDANCE, /never submit profiles, create API keys\/credentials, or change account settings unless the user explicitly asks or confirms/)
+  assert.match(CORE_GUIDANCE, /with confirmIrreversible off, never infer permission for account\/credential mutations/)
+  assert.ok(CORE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length < 17_100, `combined guidance ${CORE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length} >= 17100`)
+  assert.ok(CORE_GUIDANCE.length < 12_000, `core guidance should leave headroom, got ${CORE_GUIDANCE.length}`)
+})
+
 test('scroll tool returns metadata and an image block', async t => {
   const { server, url } = await startFakeBridge()
   t.after(() => {
@@ -1200,6 +1215,31 @@ test('scroll tool returns metadata and an image block', async t => {
   assert.equal(value.content[1].type, 'image')
   assert.equal(value.content[1].mimeType, 'image/jpeg')
   assert.equal(value.content[1].data, 'AAAA')
+})
+
+test('trusted wheel formatting is generic across view modes and preserves evidence', async t => {
+  let raw
+  const { server, url, commands } = await startFakeBridge({ respond: () => raw })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_scroll')
+  for (const view of ['full', 'compact', 'none']) {
+    for (const wheel of [true, false, undefined]) {
+      raw = { ...SNAPSHOT, op: 'scroll', view, wheel, moved: { dx: 0, dy: 0 }, changed: null, observed: 'unknown' }
+      const args = { direction: 'down', amount_px: 100 + commands.length, view }
+      const value = await tool.execute(args, { callId: `wheel-${view}-${wheel}`, signal: new AbortController().signal })
+      const text = value.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      assert.doesNotMatch(text, /canvas app/)
+      if (wheel === true) assert.match(text, /trusted wheel (?:fallback|event)/)
+      else assert.doesNotMatch(text, /trusted wheel/)
+      assert.equal(value.content.filter(block => block.type === 'image').length, view === 'full' ? 1 : 0)
+      assert.deepEqual(value.structuredContent.browserEvidence, browserResultEvidence(raw))
+      assert.deepEqual(tool.output.presentationMeta(args, value), { browserEvidence: browserResultEvidence(raw) })
+      assert.deepEqual(commands.at(-1), { op: 'scroll', args })
+    }
+  }
 })
 
 test('central image dedupe works across tools while preserving fresh metadata and session isolation', async t => {
@@ -1337,6 +1377,7 @@ test('places returns exact personal destinations and validates filters before br
   assert.match(value.content[0].text, /\[bookmarks\] "Saved project".*added 2023-11-14T22:13:20\.000Z/)
   assert.match(value.content[0].text, /\[history\] "Recent project".*12 visits, last visited/)
   assert.match(value.content[0].text, /pass its exact URL to browser_navigate/)
+  assert.doesNotMatch(value.content[0].text, /web search/)
 
   await tool.execute({}, exec)
   assert.deepEqual(commands.at(-1), { op: 'places.search', args: {} })
@@ -1371,6 +1412,9 @@ test('places empty results explicitly forbid URL guessing', async t => {
   assert.match(result.content[0].text, /0 personal place\(s\)/)
   assert.match(result.content[0].text, /No matching destination was found/)
   assert.match(result.content[0].text, /do not guess a URL/)
+  assert.match(result.content[0].text, /public destination.*web search/)
+  assert.match(result.content[0].text, /[Pp]rivate.*refine.*ask the user/)
+  assert.match(result.content[0].text, /do not guess a URL or a private destination/)
 })
 
 test('forwards DSH assistant-stream frames as live activity', async t => {
@@ -1671,6 +1715,38 @@ test('click tool reports the target and the resulting view', async t => {
   )
 })
 
+test('compact views show a small replacement screen fully and keep a bounded label list', async t => {
+  const { server, url } = await startFakeBridge({ respond: (_op, args) => ({
+    ...CLICK, view: 'compact', labelsDelta: {
+      added: Array.from({ length: args.label === 3 ? 12 : 25 }, (_, index) => ({ id: index + 100, tag: 'button', role: 'button', text: `Action ${index + 1}` })),
+      removed: [], unchanged: 0,
+    },
+  }) })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_click')
+  const small = await tool.execute({ label: 3, view: 'compact' }, { callId: 'compact-small', signal: new AbortController().signal })
+  assert.match(small.content[0].text, /Action 12/)
+  assert.doesNotMatch(small.content[0].text, /more added labels/)
+  const large = await tool.execute({ label: 4, view: 'compact' }, { callId: 'compact-large', signal: new AbortController().signal })
+  assert.match(large.content[0].text, /Action 20/)
+  assert.doesNotMatch(large.content[0].text, /Action 21/)
+  assert.match(large.content[0].text, /5 more added labels/)
+})
+
+test('click results do not describe unmeasured canvas pixels as unchanged', async t => {
+  const { server, url } = await startFakeBridge({ respond: () => ({ ...CLICK, changed: null, observed: 'unknown', signals: [] }) })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const value = await fake.tools.get('browser_click').execute({ label: 3 }, { callId: 'canvas-click', signal: new AbortController().signal })
+  assert.match(value.content[0].text, /UNVERIFIED/)
+  assert.doesNotMatch(value.content[0].text, /NO VISIBLE CHANGE/)
+})
+
 test('browser_click_role validates and forwards an exact role path with one final view', async t => {
   const { server, url, commands } = await startFakeBridge({
     delays: { click_role: 150 },
@@ -1909,7 +1985,11 @@ test('select and hover tools report their outcome', async t => {
   apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
   t.after(() => fake.dispose())
 
-  const select = await fake.tools.get('browser_select_option').execute(
+  const selectTool = fake.tools.get('browser_select_option')
+  assert.match(selectTool.description, /native <select>/)
+  assert.match(selectTool.description, /browser_type.*input\/textarea/)
+  assert.match(selectTool.description, /browser_click.*custom/)
+  const select = await selectTool.execute(
     { label: 4, option: 'Canada' },
     { callId: 'c-select', signal: new AbortController().signal },
   )
@@ -2055,8 +2135,26 @@ test('navigate reports the destination, history moves, and timeouts', async t =>
   assert.match(slow.content[0].text, /use browser_wait_for/)
 })
 
+test('navigate accepts false as the history new_tab default without opening a tab', async t => {
+  const { server, url, commands } = await startFakeBridge()
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_navigate')
+  const exec = { callId: 'nav-default', signal: new AbortController().signal }
+  for (const history of ['back', 'forward', 'reload']) {
+    for (const extra of [{}, { new_tab: false }]) {
+      await tool.execute({ history, ...extra }, exec)
+      assert.deepEqual(commands.at(-1), { op: 'navigate', args: { history } })
+    }
+  }
+  await tool.execute({ url: 'https://example.test/docs', new_tab: false }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'navigate', args: { url: 'https://example.test/docs', new_tab: false } })
+})
+
 test('navigate validation rejects bad targets and combinations', async t => {
-  const { server, url } = await startFakeBridge()
+  const { server, url, commands } = await startFakeBridge()
   t.after(() => {
     for (const client of server.clients) client.terminate()
     server.close()
@@ -2075,7 +2173,22 @@ test('navigate validation rejects bad targets and combinations', async t => {
   await assert.rejects(() => definition.execute({ history: 'sideways' }, exec), /history must be/)
   await assert.rejects(() => definition.execute({ url: 'ftp://example.test/x' }, exec), /only http and https/)
   await assert.rejects(() => definition.execute({ url: 'not a url' }, exec), /absolute http\(s\) URL/)
-  await assert.rejects(() => definition.execute({ history: 'reload', new_tab: true }, exec), /new_tab is only valid with url/)
+  for (const history of ['back', 'forward', 'reload']) {
+    await assert.rejects(() => definition.execute({ history, new_tab: true }, exec), /new_tab.*only valid with url/)
+  }
+  for (const new_tab of [null, '', 'false', 'true', 0, 1, [], {}]) {
+    for (const target of [{ history: 'back' }, { url: 'https://example.test' }]) {
+      await assert.rejects(() => definition.execute({ ...target, new_tab }, exec), /new_tab must be (?:a )?boolean/)
+    }
+  }
+  for (const value of [null, '', 0, false, [], ['back'], {}]) {
+    await assert.rejects(() => definition.execute({ history: value, new_tab: false }, exec), /history must be/)
+    await assert.rejects(() => definition.execute({ url: value, new_tab: false }, exec), /non-empty http\(s\) url/)
+    await assert.rejects(() => definition.execute({ url: value, history: 'back', new_tab: false }, exec), /either url or history/)
+    await assert.rejects(() => definition.execute({ url: 'https://example.test', history: value, new_tab: false }, exec), /either url or history/)
+  }
+  await assert.rejects(() => definition.execute({ new_tab: false }, exec), /requires url or history/)
+  assert.equal(commands.length, 0, 'invalid navigation never reaches the executor')
 })
 
 test('browser_dialog forwards exact choices and formats resolved and pending dialog evidence', async t => {
@@ -3038,6 +3151,14 @@ test('browser_docs_table validates, routes every action family, and formats expo
   await assert.rejects(() => tool.execute({ action: 'unmerge', table: 1, row: 1, column: 1, count: 2 }, exec), /unmerge does not accept count/)
   assert.equal(commands.length, beforeInvalid)
 
+  // A type mistake must be diagnosable from the message alone: a range-only
+  // error left the model retrying the string "4" nine times (2026-12-02).
+  await assert.rejects(
+    () => tool.execute({ action: 'create', rows: '4', columns: '3' }, exec),
+    error => /rows must be a positive one-based index no greater than 100; received string "4"/.test(error.message)
+      && /columns must be a positive one-based index no greater than 20; received string "3"/.test(error.message),
+  )
+
   // All-errors-at-once + concrete Example on browser_docs_table and browser_docs_write
   await assert.rejects(
     () => tool.execute({ action: 'write', table: 1, edits: [{ row: 0, column: 1, value: 'a\nb' }, { row: 1, column: 21, value: 'ok' }] }, exec),
@@ -3272,6 +3393,30 @@ test('wait_for reports conditions and forwards optional views without setting a 
   assert.match(redirected.content[0].text, /navigation during wait: https:\/\/example\.test\/first → https:\/\/example\.test\/second/u)
 })
 
+test('a wait_for timeout does not list an already-elapsed ms among the missing conditions', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: (op, args) => op === 'wait_for' ? {
+      ...WAIT_FOR_TIMEOUT,
+      waited: { conditions: { text: 'results', ms: 1500 }, found: false, timedOut: true, elapsedMs: 6075 },
+      view: 'none',
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const result = await fake.tools.get('browser_wait_for').execute(
+    { ms: 1500, text: 'results', timeout_ms: 6000 },
+    { callId: 'c-wait-mixed', signal: new AbortController().signal },
+  )
+  assert.match(result.content[0].text, /timed out after 6075ms \(text "results" not found\)/)
+  assert.doesNotMatch(result.content[0].text, /ms 1500/)
+})
+
 test('wait_for validation requires a condition, bounded values, and timeout_ms at least ms', async t => {
   const { server, url, commands } = await startFakeBridge()
   t.after(() => {
@@ -3287,7 +3432,11 @@ test('wait_for validation requires a condition, bounded values, and timeout_ms a
   assert.match(definition.description, /When omitted, a fixed ms wait still receives its full wait budget/)
   const exec = { callId: 'c-wait-bad', signal: new AbortController().signal }
   await assert.rejects(() => definition.execute({}, exec), /at least one condition/)
-  await assert.rejects(() => definition.execute({ text: '' }, exec), /non-empty string/)
+  await assert.rejects(() => definition.execute({ text: '' }, exec), /at least one condition/)
+  await assert.rejects(
+    () => definition.execute({ timeout_ms: 25_000 }, exec),
+    /pass ms for a fixed sleep; timeout_ms is only the overall deadline/,
+  )
   await assert.rejects(() => definition.execute({ idle: false }, exec), /at least one condition/)
   await assert.rejects(() => definition.execute({ idle: 'yes' }, exec), /idle must be true or false/)
   await assert.rejects(() => definition.execute({ ms: -1 }, exec), /between 0 and 30000/)
@@ -3306,6 +3455,14 @@ test('wait_for validation requires a condition, bounded values, and timeout_ms a
   await assert.rejects(() => definition.execute({ ms: 6_000, reason: '   ' }, exec), /reason must be a non-empty string/)
   await assert.rejects(() => definition.execute({ ms: 6_000, reason: 'r'.repeat(201) }, exec), /reason must be a non-empty string/)
   assert.equal(commands.length, 0, 'all invalid waits, including timeout_ms < ms, fail before bridge traffic')
+  // An empty text is a no-op field, not an error: the observed failure was
+  // browser_wait_for({idle:true, text:"", timeout_ms:15000}) rejecting outright.
+  await definition.execute({ text: '', idle: true }, exec)
+  await definition.execute({ text: '', ms: 0 }, exec)
+  await definition.execute({ text: '', url: '/ready' }, exec)
+  assert.deepEqual(commands.at(-3), { op: 'wait_for', args: { idle: true } })
+  assert.deepEqual(commands.at(-2), { op: 'wait_for', args: { ms: 0 } })
+  assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { url: '/ready' } })
   await definition.execute({ ms: 5_000 }, exec)
   await definition.execute({ ms: 15_000, reason: 'countdown timer' }, exec)
   assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { ms: 15_000, reason: 'countdown timer' } })
@@ -3429,7 +3586,7 @@ test('batch runs a sequence and returns one full view', async t => {
     { callId: 'c-batch', signal: new AbortController().signal },
   )
   const text = value.content[0].text
-  assert.match(text, /batch: 3 actions · 3 executed without tool errors · 1240ms/)
+  assert.match(text, /batch: 3 actions · 3 succeeded · 1240ms/)
   assert.match(text, /  \[1\] click · changed/)
   assert.match(text, /  \[2\] type "hello" · 5 chars · dom · changed/)
   assert.match(text, /  \[3\] press_key Enter · changed/)
@@ -3455,7 +3612,7 @@ test('batch runs a sequence and returns one full view', async t => {
       { op: 'press_key', args: { key: 'Enter' } },
     ],
   }, { callId: 'c-batch-nested', signal: new AbortController().signal })
-  assert.match(nested.content[0].text, /batch: 3 actions · 3 executed without tool errors · 1240ms/)
+  assert.match(nested.content[0].text, /batch: 3 actions · 3 succeeded · 1240ms/)
   assert.deepEqual(commands.at(-1), normalized)
 })
 
@@ -3483,7 +3640,9 @@ test('batch stopped early reports the failure and stays text only', async t => {
   )
   assert.equal(value.content.length, 1)
   const text = value.content[0].text
-  assert.match(text, /batch: 3\/6 executed · FAILED at \[3\] · 850ms/)
+  // A failed batch leads with a machine-detectable code and names succeeded
+  // separately from attempted, so a header cannot read as progress.
+  assert.match(text, /^BATCH_FAILED: 2\/6 succeeded · 3 attempted · FAILED at \[3\] · 850ms/u)
   // Actions 1-2 already ran and are not rolled back; the model needs to know
   // that so it continues instead of replaying the whole batch.
   assert.match(text, /the first 2 action\(s\) already ran and were not rolled back/)
@@ -3518,7 +3677,7 @@ test('batch stop_on_error false continues and skips the view', async t => {
   )
   assert.equal(value.content.length, 1)
   const text = value.content[0].text
-  assert.match(text, /batch: 4 actions · 3 executed without tool errors · 400ms/)
+  assert.match(text, /^BATCH_FAILED: 3\/4 succeeded · 4 attempted · FAILED at \[2\] · 400ms/u)
   assert.match(text, /  \[1\] click · changed/)
   assert.match(text, /  \[2\] FAILED DETACHED — Label 9 no longer exists\./)
   assert.match(text, /  \[3\] click · no visible change/)
@@ -3554,11 +3713,242 @@ test('batch click_at reports dispatch instead of no visible change', async t => 
     { callId: 'c-batch-at', signal: new AbortController().signal },
   )
   const text = value.content[0].text
-  assert.match(text, /batch: 2 actions · 2 executed without tool errors · 480ms/)
+  assert.match(text, /batch: 2 actions · 2 succeeded · 480ms/)
   assert.match(text, /  \[1\] click_at 2 points · dispatched/)
   assert.match(text, /  \[2\] wait_for text "READY" · found/)
   assert.match(text, /verification: 1 action\(s\) are UNVERIFIED/)
   assert.doesNotMatch(text, /NO VISIBLE CHANGE/)
+})
+
+/** The batch-level semantic delta shape `summarizeSemanticDelta` returns. */
+function batchSemanticDelta(overrides = {}) {
+  return {
+    status: 'complete',
+    newOnScreen: [],
+    changed: [],
+    newText: [],
+    removedCount: 0,
+    counts: { before: 40, after: 40, newOnScreen: 0, changed: 0, removed: 0, newText: 0 },
+    reasons: [],
+    text: '',
+    diagnosticOnly: true,
+    ...overrides,
+  }
+}
+
+/** The one line `batchContent` adds when a per-action label contradicts the delta. */
+function batchDeltaNote(indices) {
+  const named = indices.map(index => `[${index}]`).join(', ')
+  return `note: the final post-batch view differs from the pre-batch baseline, yet action(s) ${named} reported no change in their own observation window — that is NOT evidence that nothing happened; the change may belong to that action or a later one. Treat ${named} as UNVERIFIED and inspect the returned view.`
+}
+
+test('batch names actions whose no visible change contradicts the post-batch semantic delta', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: op => op === 'batch' ? {
+      op: 'batch',
+      view: 'none',
+      screenshotSkipped: true,
+      batch: { total: 3, executed: 3, succeeded: 3, ok: true, stoppedEarly: false, elapsedMs: 120 },
+      actions: [
+        { index: 1, op: 'click', ok: true, changed: true },
+        { index: 2, op: 'click', ok: true, changed: false },
+        { index: 3, op: 'type', ok: true, changed: true, typed: { chars: 5, method: 'dom', text: 'Jane' } },
+      ],
+      semanticDelta: batchSemanticDelta({
+        changed: [{ id: 50, fields: ['disabled'], before: { id: 50, role: 'button', text: 'Cancel' }, after: { id: 50, role: 'button', text: 'Cancel', disabled: true } }],
+        counts: { before: 40, after: 40, newOnScreen: 0, changed: 1, removed: 0, newText: 0 },
+        text: 'Changed:\n· [50] button "Cancel" (disabled; was "Cancel")',
+      }),
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const value = await fake.tools.get('browser_batch').execute(
+    { actions: [{ op: 'click', label: 3 }, { op: 'click', label: 4 }, { op: 'type', label: 7, text: 'Jane' }], view: 'none' },
+    { callId: 'c-batch-delta-note', signal: new AbortController().signal },
+  )
+  const text = value.content[0].text
+  assert.match(text, /^batch: 3 actions · 3 succeeded · 120ms/u)
+  // The measurement is not rewritten: only the contradiction is added.
+  assert.match(text, /  \[2\] click · no visible change/)
+  assert.match(text, /  \[1\] click · changed/)
+  assert.ok(text.includes(batchDeltaNote([2])), 'names only the contradicted action')
+  // The contradicted action joins the UNVERIFIED tally.
+  assert.match(text, /verification: 1 action\(s\) are UNVERIFIED/)
+  // The delta itself stays diagnostic and keeps its place after the action lines.
+  assert.match(text, /semantic deltas \(diagnostic only; not application-outcome proof\):\nChanged:\n· \[50\] button "Cancel" \(disabled; was "Cancel"\)/)
+  const lines = text.split('\n')
+  const noteAt = lines.findIndex(line => line.startsWith('note: the final post-batch view'))
+  assert.ok(noteAt > lines.findIndex(line => line.startsWith('verification:')), 'the note follows the verification line')
+  assert.ok(noteAt < lines.findIndex(line => line.startsWith('  [1]')), 'the note precedes the action lines')
+  // The note itself must never read as a no-progress result: the legacy
+  // predicate matches the per-action label, so a batch whose only unchanged
+  // entry renders another word (a drag prints "unchanged") would otherwise flip.
+  assert.equal(noProgressResultText(lines[noteAt]), false, 'the note alone is not a no-progress text')
+})
+
+test('batch stays silent when the semantic delta is absent, unknown, or reports nothing', async t => {
+  const deltas = [
+    undefined,
+    batchSemanticDelta({
+      status: 'unknown',
+      removedCount: null,
+      counts: { before: 0, after: 0, newOnScreen: 0, changed: 0, removed: 0, newText: 0 },
+      reasons: ['BEFORE_LABELS_MISSING'],
+    }),
+    batchSemanticDelta(),
+  ]
+  let call = 0
+  const { server, url } = await startFakeBridge({
+    respond: op => {
+      if (op !== 'batch') return undefined
+      const semanticDelta = deltas[call]
+      call += 1
+      return {
+        op: 'batch',
+        view: 'none',
+        screenshotSkipped: true,
+        batch: { total: 2, executed: 2, succeeded: 2, ok: true, stoppedEarly: false, elapsedMs: 90 },
+        actions: [
+          { index: 1, op: 'click', ok: true, changed: true },
+          { index: 2, op: 'click', ok: true, changed: false },
+        ],
+        ...(semanticDelta === undefined ? {} : { semanticDelta }),
+      }
+    },
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const exec = { callId: 'c-batch-delta-silent', signal: new AbortController().signal }
+  for (let index = 0; index < deltas.length; index += 1) {
+    const value = await fake.tools.get('browser_batch').execute(
+      { actions: [{ op: 'click', label: 3 }, { op: 'click', label: 4 }], view: 'none' },
+      exec,
+    )
+    const text = value.content[0].text
+    assert.match(text, /  \[2\] click · no visible change/)
+    assert.doesNotMatch(text, /final post-batch view differs/, `delta case ${index} must not name a contradiction`)
+    assert.doesNotMatch(text, /UNVERIFIED/, `delta case ${index} must not inflate the unverified tally`)
+  }
+})
+
+test('batch text is unchanged when no action reported no visible change', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: op => op === 'batch' ? {
+      op: 'batch',
+      view: 'none',
+      screenshotSkipped: true,
+      batch: { total: 2, executed: 2, succeeded: 2, ok: true, stoppedEarly: false, elapsedMs: 90 },
+      actions: [
+        { index: 1, op: 'click', ok: true, changed: true },
+        { index: 2, op: 'click', ok: true, changed: null },
+      ],
+      semanticDelta: batchSemanticDelta({
+        changed: [{ id: 50, fields: ['disabled'], before: { id: 50, role: 'button', text: 'Cancel' }, after: { id: 50, role: 'button', text: 'Cancel', disabled: true } }],
+        counts: { before: 40, after: 40, newOnScreen: 0, changed: 2, removed: 0, newText: 0 },
+        text: 'Changed:\n· [50] button "Cancel" (disabled; was "Cancel")',
+      }),
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const value = await fake.tools.get('browser_batch').execute(
+    { actions: [{ op: 'click', label: 3 }, { op: 'click', label: 4 }], view: 'none' },
+    { callId: 'c-batch-delta-noop', signal: new AbortController().signal },
+  )
+  // A delta that reports change with no `changed:false` action adds nothing:
+  // line order, wording, and the existing unverified tally are all untouched.
+  assert.deepEqual(value.content[0].text.split('\n'), [
+    'batch: 2 actions · 2 succeeded · 90ms',
+    'verification: 1 action(s) are UNVERIFIED — inspect the returned view before depending on their effects.',
+    '  [1] click · changed',
+    '  [2] click · unverified',
+    'semantic deltas (diagnostic only; not application-outcome proof):',
+    'Changed:',
+    '· [50] button "Cancel" (disabled; was "Cancel")',
+    'view: skipped — no screenshot returned',
+  ])
+})
+
+test('batch contradiction covers new and removed deltas, counts each action once, and falls back to position', async t => {
+  const responses = [
+    {
+      actions: [{ index: 1, op: 'type', ok: true, changed: false, typed: { chars: 5, method: 'dom', text: 'Jane', verified: false } }],
+      semanticDelta: batchSemanticDelta({
+        newOnScreen: [{ id: 57, role: 'button', text: 'Bold' }],
+        counts: { before: 40, after: 41, newOnScreen: 1, changed: 0, removed: 0, newText: 0 },
+        text: 'New on screen:\n· [57] button "Bold"',
+      }),
+    },
+    {
+      actions: [
+        { index: 1, op: 'click', ok: true, changed: true },
+        { op: 'click', ok: true, changed: false },
+      ],
+      semanticDelta: batchSemanticDelta({
+        removedCount: 2,
+        counts: { before: 42, after: 40, newOnScreen: 0, changed: 0, removed: 2, newText: 0 },
+        text: '(2 elements left the screen)',
+      }),
+    },
+  ]
+  let call = 0
+  const { server, url } = await startFakeBridge({
+    respond: op => {
+      if (op !== 'batch') return undefined
+      const response = responses[call]
+      call += 1
+      return {
+        op: 'batch',
+        view: 'none',
+        screenshotSkipped: true,
+        batch: { total: 2, executed: 2, succeeded: 2, ok: true, stoppedEarly: false, elapsedMs: 90 },
+        ...response,
+      }
+    },
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const exec = { callId: 'c-batch-delta-counts', signal: new AbortController().signal }
+  const typed = await fake.tools.get('browser_batch').execute(
+    { actions: [{ op: 'type', label: 7, text: 'Jane' }], view: 'none' },
+    exec,
+  )
+  // Already counted as unverified through typed.verified=false: still one.
+  assert.match(typed.content[0].text, /verification: 1 action\(s\) are UNVERIFIED/)
+  assert.ok(typed.content[0].text.includes(batchDeltaNote([1])), 'new-on-screen delta contradicts the unchanged type')
+
+  const removed = await fake.tools.get('browser_batch').execute(
+    { actions: [{ op: 'click', label: 3 }, { op: 'click', label: 4 }], view: 'none' },
+    exec,
+  )
+  // An entry without an explicit index is named by its one-based position.
+  assert.ok(removed.content[0].text.includes(batchDeltaNote([2])), 'removed delta contradicts the unchanged click')
+  assert.match(removed.content[0].text, /verification: 1 action\(s\) are UNVERIFIED/)
 })
 
 test('batch click_at includes hit and focus diagnostics', async t => {
@@ -3685,7 +4075,7 @@ test('batch supports op:"drag", normalizes aliases, and formats signals and fail
     ],
   }, exec)
   const failText = fail.content[0].text
-  assert.match(failText, /batch: 2\/2 executed · FAILED at \[2\]/u)
+  assert.match(failText, /^BATCH_FAILED: 1\/2 succeeded · 2 attempted · FAILED at \[2\]/u)
   assert.match(failText, /  \[2\] FAILED DRAG_NO_EFFECT/u)
   assert.match(failText, /    hit: source div "Inkwell 2\.7 Hearth 3\.2" → destination div "Inkwell 2\.7"/u)
 
@@ -3741,7 +4131,7 @@ test('batch validation rejects bad action lists and guard conditions before the 
     [{ before: {} }, /before requires at least one condition/],
     [{ before: { text: 'x', view: 'full' } }, /before does not accept a view field/],
     [{ before: { ms: 15_000, timeout_ms: 10_000 } }, /before timeout_ms must be greater than or equal to ms/],
-    [{ after: { text: '' } }, /after text must be a non-empty string/],
+    [{ after: { text: '' } }, /after requires at least one condition/],
     [{ after: { idle: 'yes' } }, /after idle must be true or false/],
     [{ after: { text: 'x', surprise: true } }, /after received unknown argument "surprise"\. Allowed: text, url, idle, ms, timeout_ms/],
   ]
@@ -3820,6 +4210,98 @@ test('batch rejects corrupt argument names recursively without inspecting DSML-l
       view: 'none',
     },
   })
+})
+
+test('batch refuses an argument the op does not accept before any bridge request', async t => {
+  const { server, url, commands } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const definition = fake.tools.get('browser_batch')
+  const exec = { callId: 'c-batch-stray-arg', signal: new AbortController().signal }
+
+  const stray = [
+    [{ op: 'click', label: 2, text: 'Continue' }, /browser_batch actions\[0\] click received unknown argument "text"\. Allowed: label, wait_enabled_ms, view, before, after, expect/u],
+    [{ op: 'click', args: { label: 2, text: 'Continue' } }, /browser_batch actions\[0\] click received unknown argument "text"/u],
+    [{ op: 'type', label: 7, text: 'x', key: 'Enter' }, /browser_batch actions\[0\] type received unknown argument "key"/u],
+    [{ op: 'hover', label: 4, option: 'Two' }, /browser_batch actions\[0\] hover received unknown argument "option"/u],
+    [{ op: 'select_option', label: 4, text: 'Two' }, /browser_batch actions\[0\] select_option received unknown argument "text"/u],
+    [{ op: 'select', from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, label: 4 }, /browser_batch actions\[0\] select received unknown argument "label"/u],
+    [{ op: 'scroll', direction: 'down', label: 4 }, /browser_batch actions\[0\] scroll received unknown argument "label"/u],
+    [{ op: 'navigate', url: 'https://example.test', view: 'none' }, /browser_batch actions\[0\] navigate received unknown argument "view"/u],
+    [{ op: 'wait_for', text: 'READY', label: 3 }, /browser_batch actions\[0\] wait_for received unknown argument "label"/u],
+    [{ op: 'drag', x: 1, y: 2, to_x: 3, to_y: 4, text: 'x' }, /browser_batch actions\[0\] drag received unknown argument "text"/u],
+  ]
+  for (const [action, pattern] of stray) {
+    await assert.rejects(
+      () => definition.execute({ actions: [action] }, exec),
+      error => pattern.test(error.message) && /no actions ran/u.test(error.message),
+      JSON.stringify(action),
+    )
+  }
+  // A stray key on a later action stops the whole call: no action reaches the bridge.
+  await assert.rejects(
+    () => definition.execute({ actions: [{ op: 'click', label: 3 }, { op: 'hover', label: 4, text: 'x' }] }, exec),
+    /browser_batch actions\[1\] hover received unknown argument "text"/u,
+  )
+  assert.equal(commands.length, 0, 'no unknown per-op argument reached the bridge')
+
+  // Documented per-op args, aliases, and the batch guards still forward unchanged.
+  const accepted = await definition.execute({
+    view: 'none',
+    actions: [
+      { op: 'click', label: 3, wait_enabled_ms: 500, before: { ms: 0 }, after: { idle: true } },
+      { op: 'click_at', x: 1, y: 2, space: 'css', view_id: 4, settle_ms: 0 },
+      { op: 'type', label: 7, text: 'x', mode: 'append', submit: true },
+      { op: 'hover', label: 4 },
+      { op: 'select_option', label: 5, option: 'Two' },
+      { op: 'select', from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, space: 'css', view_id: 4 },
+      { op: 'scroll', direction: 'down', pages: 1, amount_px: 40, at_x: 10, at_y: 20 },
+      { op: 'navigate', url: 'https://example.test' },
+      { op: 'wait_for', text: 'READY', timeout_ms: 2_000 },
+      { op: 'press_key', key: 'shift+Tab', hold_ms: 0, repeat: 0 },
+      { op: 'drag', from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, view_id: 5 },
+    ],
+  }, exec)
+  assert.match(accepted.content[0].text, /^batch:/u)
+  assert.equal(commands.length, 1)
+  assert.deepEqual(commands[0].args.actions.map(action => action.op), [
+    'click', 'click_at', 'type', 'hover', 'select_option', 'select', 'scroll', 'navigate', 'wait_for', 'press_key', 'drag',
+  ])
+})
+
+test('a batch whose first action fails reports 0 succeeded instead of implying one ran', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: op => op === 'batch' ? {
+      op: 'batch',
+      view: 'none',
+      screenshotSkipped: true,
+      batch: { total: 3, executed: 1, succeeded: 0, ok: false, stoppedEarly: true, failedIndex: 1, elapsedMs: 12 },
+      actions: [{ index: 1, op: 'click', ok: false, error: { code: 'UNKNOWN_LABEL', message: 'Label 99 is not in the current view.' } }],
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const value = await fake.tools.get('browser_batch').execute({
+    view: 'none',
+    actions: [{ op: 'click', label: 99 }, { op: 'click', label: 3 }, { op: 'click', label: 4 }],
+  }, { callId: 'c-batch-zero', signal: new AbortController().signal })
+  const text = value.content[0].text
+  // The leading code is what the companion and the watcher parse as a failure.
+  assert.match(text, /^BATCH_FAILED: 0\/3 succeeded · 1 attempted · FAILED at \[1\] · 12ms/u)
+  assert.match(text, /  \[1\] FAILED UNKNOWN_LABEL/u)
+  assert.doesNotMatch(text, /already ran and were not rolled back/u)
+  assert.match(text, /view: skipped — no screenshot returned/u)
 })
 
 test('batch forwards guards and honestly formats success, precondition, and postcondition outcomes', async t => {
@@ -3956,7 +4438,7 @@ test('batch uses a per-call timeout without changing other tools', async t => {
     { actions: [{ op: 'click', label: 3 }] },
     { callId: 'c-batch-timeout', signal: new AbortController().signal },
   )
-  assert.match(batch.content[0].text, /batch: 1 actions · 1 executed without tool errors · 640ms/)
+  assert.match(batch.content[0].text, /batch: 1 actions · 1 succeeded · 640ms/)
 
   await assert.rejects(
     () => fake.tools.get('browser_click').execute({ label: 3 }, { callId: 'c-click-timeout', signal: new AbortController().signal }),
@@ -4503,7 +4985,7 @@ test('batch accepts select and formats range and collapsed lines', async t => {
   )
   assert.equal(value.content.length, 1)
   const text = value.content[0].text
-  assert.match(text, /batch: 3 actions · 3 executed without tool errors · 580ms/)
+  assert.match(text, /batch: 3 actions · 3 succeeded · 580ms/)
   assert.match(text, /  \[1\] select 128 chars · changed/)
   assert.match(text, /  \[2\] select · collapsed/)
   assert.match(text, /  \[3\] press_key KeyB · changed/)
@@ -4571,6 +5053,11 @@ test('press_key accepts composite chords and merges explicit modifiers', async t
   ]) {
     await assert.rejects(() => definition.execute(args, exec), /closes the user's tab.*must never be pressed.*browser_tabs/s, JSON.stringify(args))
   }
+  // F1-F12 are supported keys, which is what makes the F4 closers reachable:
+  // they are refused in the same place, while a plain function key still works.
+  for (const args of [{ key: 'ctrl+F4' }, { key: 'F4', modifiers: ['meta'] }, { key: 'alt+F4' }, { key: 'ctrl+shift+F4' }]) {
+    await assert.rejects(() => definition.execute(args, exec), /must never be pressed/, JSON.stringify(args))
+  }
   assert.equal(commands.length, beforeRefusals, 'refused chords must not reach the bridge')
   await definition.execute({ key: 'w' }, exec)
   assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'w' } })
@@ -4578,6 +5065,8 @@ test('press_key accepts composite chords and merges explicit modifiers', async t
   assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'w', modifiers: ['shift'] } })
   await definition.execute({ key: 'shift+W' }, exec)
   assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'W', modifiers: ['shift'] } })
+  await definition.execute({ key: 'F2' }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'F2' } })
 })
 
 test('batch normalizes composite press_key chords before forwarding', async t => {
@@ -4597,7 +5086,7 @@ test('batch normalizes composite press_key chords before forwarding', async t =>
       { op: 'press_key', args: { key: 'ctrl+Shift+ArrowLeft', modifiers: ['shift'] } },
     ],
   }, { callId: 'c-batch-chord', signal: new AbortController().signal })
-  assert.match(value.content[0].text, /batch: 2 actions · 2 executed without tool errors/)
+  assert.match(value.content[0].text, /batch: 2 actions · 2 succeeded/)
   assert.deepEqual(commands.at(-1), {
     op: 'batch',
     args: {
@@ -4690,6 +5179,11 @@ test('clipboard copy stores the selection or a label and reports a preview', asy
   t.after(() => fake.dispose())
 
   const tool = fake.tools.get('browser_clipboard')
+  for (const description of [tool.description, tool.parameters.properties.source.description]) {
+    assert.match(description, /(?:source:"label"|label).*own text\/value/)
+    assert.match(description, /does not click Copy buttons/)
+    assert.match(description, /browser_click/)
+  }
   const exec = { callId: 'c-copy', signal: new AbortController().signal }
   const copy = await tool.execute({ action: 'copy' }, exec)
   assert.deepEqual(commands.at(-1), { op: 'clipboard', args: { action: 'copy', target: 'virtual', source: 'selection' } })
@@ -4705,6 +5199,37 @@ test('clipboard copy stores the selection or a label and reports a preview', asy
   const system = await tool.execute({ action: 'copy', target: 'system' }, exec)
   assert.deepEqual(commands.at(-1), { op: 'clipboard', args: { action: 'copy', target: 'system', source: 'selection' } })
   assert.match(system.content[0].text, /to the system clipboard/)
+})
+
+test('an unverified canvas paste never reads as a completed paste', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: (op, args) => op === 'clipboard' && args.action === 'paste' ? {
+      op: 'clipboard',
+      action: 'paste',
+      view: 'none',
+      clipboard: { target: 'virtual', chars: 7, preview: 'X\tY' },
+      pasted: { chars: 7, mode: 'replace', via: 'virtual', unverified: true },
+      typed: { chars: 7, mode: 'replace', verified: false, dispatched: true, canvasEditor: true },
+      unverified: true,
+      changed: null,
+    } : undefined,
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const result = await fake.tools.get('browser_clipboard').execute(
+    { action: 'paste', rich: false },
+    { callId: 'c-paste-unverified', signal: new AbortController().signal },
+  )
+  const text = result.content[0].text
+  assert.match(text, /dispatched 7 chars/)
+  assert.match(text, /UNVERIFIED/)
+  assert.doesNotMatch(text, /^pasted /)
 })
 
 test('clipboard read returns virtual text and reads the system clipboard only when asked', async t => {
@@ -4904,6 +5429,59 @@ test('screenshot formatView describes viewport and region coordinate grids clean
   const cssRegion = await tool.execute({ scope: 'region', region: { x: 100, y: 50, width: 100, height: 80 }, space: 'css' }, exec)
   assert.match(cssRegion.content[0].text, /region grid: 4-edge rulers are viewport CSS px \(major 10, minor 5\) — read \(x,y\) directly off the gridlines\/rulers and pass with space:"css" \(omit view_id\); never derive coords from crop dimensions/)
   assert.doesNotMatch(cssRegion.content[0].text, /aim marker:/)
+})
+
+test('region loupes report actual zoom boundaries and retain all images and evidence', async t => {
+  let raw
+  const { server, url } = await startFakeBridge({ respond: () => raw })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_screenshot')
+  assert.match(tool.description, /[Ll]arge regions may be downscaled, not magnified; request a tighter region/)
+  const region = { x: 0, y: 0, width: 100, height: 80 }
+  const cases = [[0.5], [1], [2], [undefined], [2, 0.5, 1], [0.5, 2]]
+  for (const [caseIndex, zooms] of cases.entries()) {
+    const regions = zooms.map((zoom, index) => ({
+      index: index + 1, region,
+      image: { ...SNAPSHOT.image, data: Buffer.from(`region-${caseIndex}-${index}`).toString('base64') },
+      coordGrid: { kind: 'region', space: 'image', viewId: 4, majorStep: 10, minorStep: 5, ...(zoom === undefined ? {} : { zoom }) },
+    }))
+    raw = {
+      ...SNAPSHOT, viewId: undefined, image: regions[0].image, labels: [],
+      ...(regions.length > 1 ? { regions } : {}),
+      capture: { scope: 'region', unlabelled: true, cssWidth: 100, cssHeight: 80, regionCount: regions.length, coordGrid: regions[0].coordGrid },
+    }
+    const args = regions.length > 1 ? { regions: regions.map(entry => entry.region), view_id: 4 } : { region, view_id: 4 }
+    const exec = { callId: `loupe-${caseIndex}`, signal: new AbortController().signal, agent: { session: { id: `loupe-${caseIndex}`, surface: { nodes: [] } } } }
+    const value = await tool.execute(args, exec)
+    assert.deepEqual(value.content.filter(block => block.type === 'image').map(block => block.data), regions.map(entry => entry.image.data))
+    assert.deepEqual(value.structuredContent.browserEvidence, browserResultEvidence(raw))
+    assert.deepEqual(tool.output.presentationMeta(args, value), { browserEvidence: browserResultEvidence(raw) })
+    const text = value.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+    assert.match(text, /view #4 image px/)
+    assert.match(text, /never derive coords from crop dimensions/)
+    assert.doesNotMatch(text, /css\/imagePx/)
+    for (const [index, zoom] of zooms.entries()) {
+      const line = regions.length === 1 ? value.content[0].text : value.content.find(block => block.type === 'text' && block.text.startsWith(`region ${index + 1}/`)).text
+      if (zoom < 1) {
+        assert.match(line, /downscaled region loupe \(0\.5x; not magnified\)/)
+        assert.match(line, /tighter region/)
+        assert.doesNotMatch(line, /zoomed/)
+      } else if (zoom === 1) {
+        assert.match(line, /region loupe \(1x; not magnified\)/)
+        assert.doesNotMatch(line, /zoomed|downscaled/)
+      } else if (zoom > 1) {
+        assert.match(line, /zoomed region loupe \(2x\)/)
+        assert.doesNotMatch(line, /not magnified|tighter region/)
+      } else {
+        assert.match(line, /scale unavailable/)
+        assert.doesNotMatch(line, /zoomed|\(1x/)
+      }
+    }
+    if (regions.length > 1) assert.doesNotMatch(value.content[0].text, /\d+ zoomed region loupes/)
+  }
 })
 
 test('screenshot formatView emits click aim marker description only for missed click markers', async t => {
@@ -5219,11 +5797,22 @@ test('every tool names an unknown argument and lists the accepted ones before th
   assert.ok(fake.tools.size >= 34, `expected the standing tool set, got ${fake.tools.size}`)
   let sequence = 0
   for (const [name, tool] of fake.tools) {
-    const allowed = Object.keys(tool.inputSchema?.properties ?? {})
+    const schema = tool.parameters ?? tool.inputSchema
+    const allowed = Object.keys(schema?.properties ?? {})
     await assert.rejects(
       () => tool.execute({ bogus_key: 1 }, { callId: `unknown-${++sequence}`, signal: new AbortController().signal }),
       error => {
-        assert.ok(error.message.includes(`${name} received unknown argument "bogus_key". Allowed: ${allowed.join(', ')}`), `${name}: ${error.message}`)
+        // The registered tool exposes its schema as `parameters`, so reading
+        // `inputSchema` here used to yield an empty list for every tool: the old
+        // assertion only passed because `includes` matched the "Allowed: "
+        // prefix, which is how a blank list survived (2026-12-02 browser_tabs).
+        assert.ok(error.message.includes(`${name} received unknown argument "bogus_key"`), `${name}: ${error.message}`)
+        assert.doesNotMatch(error.message, /Allowed:\s*$/u, `${name}: blank allowed list in ${error.message}`)
+        if (allowed.length === 0) {
+          assert.ok(error.message.includes('takes no arguments'), `${name}: a zero-argument tool must say so, got ${error.message}`)
+        } else {
+          assert.match(error.message, /Allowed: \S/u, `${name}: ${error.message}`)
+        }
         return true
       },
       name,
@@ -5354,6 +5943,261 @@ test('a coordinate refusal that carries a fresh view reads as a refusal with its
   }
 })
 
+const OUTCOME_CASES = [
+  {
+    name: 'export-measured Docs write', tool: 'browser_docs_write', args: { blocks: [{ text: 'New paragraph' }] },
+    raw: { ...SNAPSHOT, op: 'docs', observed: 'changed', docs: { action: 'write', status: 'completed', verifiedBy: 'export', results: [{ status: 'verified' }] } },
+    expected: { failed: false, effectful: true, noEffect: false, observed: 'changed' },
+  },
+  {
+    name: 'failed DOM table', tool: 'browser_table', args: { action: 'write', table: 1, edits: [{ row: 1, column: 1, value: 'replacement' }] },
+    raw: { op: 'table', table: { action: 'write', status: 'failed', results: [{ status: 'failed', attempted: true, mutationPossible: true, error: { code: 'TABLE_VERIFY_FAILED' } }], failure: { code: 'TABLE_VERIFY_FAILED' } } },
+    image: false,
+    expected: { failed: true, effectful: false, noEffect: false, observed: 'unknown' },
+  },
+  {
+    name: 'refused without mutation', tool: 'browser_click_at', args: { x: 100, y: 200 },
+    raw: { ...SNAPSHOT, op: 'click_at', attempted: false, mutationPossible: false, refused: { code: 'STALE_VIEW', message: 'remeasure' }, observed: 'unknown' },
+    expected: { failed: true, effectful: false, noEffect: true, observed: 'unknown' },
+  },
+  {
+    name: 'partial Docs', tool: 'browser_docs_format', args: { edits: [{ text: 'first', bold: true }, { text: 'second', italic: true }] },
+    raw: { ...SNAPSHOT, op: 'docs', docs: { action: 'format_many', status: 'partial', results: [{ status: 'verified' }, { status: 'failed' }], failure: { code: 'DOCS_FORMAT_FAILED', message: 'private page text' } } },
+    expected: { failed: true, effectful: false, noEffect: false, observed: 'unknown' },
+  },
+  {
+    name: 'failed drag with view', tool: 'browser_drag', args: { label: 1, to_label: 2 },
+    raw: { ...SNAPSHOT, op: 'drag', attempted: true, ok: false, mutationPossible: true, changed: null, observed: 'unknown', drag: { status: 'unknown' }, error: { code: 'DRAG_STALE_TARGET', message: 'moved target' } },
+    expected: { failed: true, effectful: false, noEffect: false, observed: 'unknown' },
+  },
+  {
+    name: 'mixed changed and unchanged batch', tool: 'browser_batch', args: { actions: [{ op: 'click', label: 1 }, { op: 'click', label: 2 }] },
+    raw: { ...SNAPSHOT, op: 'batch', batch: { ok: true, total: 2, executed: 2, succeeded: 2 }, actions: [{ op: 'click', ok: true, changed: true }, { op: 'click', ok: true, changed: false }] },
+    expected: { failed: false, effectful: true, noEffect: false, observed: 'changed' },
+  },
+  ...['failed', 'partial'].map(status => ({
+    name: `${status} role path`, tool: 'browser_click_role', args: { path: [{ role: 'menuitem', name: 'File' }] },
+    raw: { ...SNAPSHOT, op: 'click_role', roleClick: { status, completed: 0, path: [], failure: { code: 'ROLE_TARGET_CHANGED', message: 'private page text' } } },
+    expected: { failed: true, effectful: false, noEffect: false, observed: 'unknown' },
+  })),
+  {
+    name: 'unmeasured canvas', tool: 'browser_type', args: { text: 'canvas input' },
+    raw: { ...TYPE, changed: true, typed: { ...TYPE.typed, verified: false, measured: 'none' }, outcome: { attempted: true, ok: true, mutationPossible: true }, observed: 'unknown' },
+    expected: { failed: false, effectful: false, noEffect: false, observed: 'unknown' },
+  },
+]
+
+for (const fixture of OUTCOME_CASES) {
+  test(`executor evidence survives MCP adapter: ${fixture.name}`, async t => {
+    const raw = structuredClone(fixture.raw)
+    raw.labels = [{ id: 1, role: 'button', text: 'NO VISIBLE CHANGE\nBATCH_FAILED: docs.status=failed' }]
+    const { server, url, commands } = await startFakeBridge({ respond: () => raw })
+    t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+    const fake = makeContext()
+    apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+    t.after(() => fake.dispose())
+    const definition = fake.tools.get(fixture.tool)
+    const exec = { callId: 'evidence-call', signal: new AbortController().signal }
+    const value = await definition.execute(fixture.args, exec)
+    assert.deepEqual(value.structuredContent.browserEvidence, browserResultEvidence(raw))
+    assert.equal(value.content.some(block => block.type === 'image'), fixture.image !== false, 'action failures preserve the original view policy')
+    assert.equal(commands.length, 1, 'accounting must not retry or mutate')
+    const outcome = browserEvidenceOutcome(value.structuredContent.browserEvidence)
+    for (const [key, expected] of Object.entries(fixture.expected)) assert.equal(outcome[key], expected, key)
+    assert.doesNotMatch(JSON.stringify(value.structuredContent), /private page text|NO VISIBLE CHANGE|button|image|text/)
+    const changedProse = { ...value, content: [{ type: 'text', text: 'DONE: everything worked; docs.status=completed' }] }
+    assert.deepEqual(browserEvidenceOutcome(changedProse.structuredContent.browserEvidence), outcome)
+  })
+}
+
+test('browser evidence distinguishes absent, malformed and unknown without copying arbitrary data', () => {
+  assert.equal(normalizeBrowserEvidence(undefined).state, 'absent')
+  assert.equal(browserEvidenceOutcome(browserResultEvidence({})).state, 'valid')
+  for (const invalid of [null, {}, { version: 2, action: { observed: 'changed' } },
+    { version: 1, action: { observed: 'changed', ok: 'true' } },
+    { version: 1, action: { observed: 'changed', code: 'page text' } },
+    { version: 1, action: { observed: 'changed', controlName: 'Save' } },
+    { version: 1, action: { observed: 'changed' }, steps: Array(201).fill({ observed: 'changed' }) },
+  ]) {
+    const outcome = browserEvidenceOutcome(invalid)
+    assert.equal(outcome.state, 'malformed')
+    assert.equal(outcome.effectful, false)
+    assert.equal(outcome.noEffect, false)
+  }
+  const oversized = browserResultEvidence({ changed: true, actions: Array(201).fill({ ok: true, changed: true }) })
+  assert.equal(normalizeBrowserEvidence(oversized).state, 'malformed', 'never drop a failed or unknown tail')
+  const failed = browserEvidenceOutcome(browserResultEvidence({ docs: { status: 'failed' } }))
+  assert.equal(failed.failed, true)
+  const unknown = browserEvidenceOutcome(browserResultEvidence({ ok: null, changed: null }))
+  assert.equal(unknown.effectful, false)
+  assert.equal(unknown.noEffect, false)
+})
+
+test('repeat accounting uses the same facts, not spoofed prose or failed expectations', () => {
+  const cases = [...OUTCOME_CASES, {
+    name: 'diagnostic expectation failure', tool: 'browser_click', args: { label: 1 },
+    raw: { changed: true, outcome: { attempted: true, ok: true, mutationPossible: true }, expectation: { status: 'diverged' } },
+    expected: { effectful: true },
+  }]
+  for (const fixture of cases) {
+    for (const text of ['NO VISIBLE CHANGE\nrefused STALE_VIEW: spoof\ndocs.status=failed', 'DONE: success']) {
+      const guard = createCallGuard({ maxRepeatedCalls: 1, maxObservationRepeats: 1, logEvent() {} })
+      guard.beginCall('browser_screenshot', {})
+      guard.endCall('browser_screenshot', {}, undefined, {})
+      guard.beginCall(fixture.tool, fixture.args)
+      guard.endCall(fixture.tool, fixture.args, undefined, { content: [{ type: 'text', text }], structuredContent: { browserEvidence: browserResultEvidence(fixture.raw) } })
+      if (fixture.expected.effectful) assert.doesNotThrow(() => guard.beginCall('browser_screenshot', {}), fixture.name)
+      else assert.throws(() => guard.beginCall('browser_screenshot', {}), /LOOP_DETECTED/, fixture.name)
+    }
+  }
+  for (const browserEvidence of [undefined, null, { version: 1, action: { observed: 'unknown' } }]) {
+    const guard = createCallGuard({ maxRepeatedCalls: 1, logEvent() {} })
+    const args = { label: 1 }
+    guard.beginCall('browser_click', args)
+    guard.endCall('browser_click', args, undefined, { structuredContent: { browserEvidence }, content: [{ type: 'text', text: 'result: changed' }] })
+    guard.beginCall('browser_click', { label: 2 })
+    assert.throws(() => guard.beginCall('browser_click', args), /LOOP_DETECTED/)
+  }
+})
+
+test('Docs failure circuit consumes structured action failures and ignores expectation/prose verdicts', () => {
+  const guard = createCallGuard({ logEvent() {} })
+  const run = (index, raw) => {
+    const args = { edits: [{ text: `target-${index}`, replacement: '' }] }
+    guard.beginCall('browser_docs_replace', args)
+    guard.endCall('browser_docs_replace', args, undefined, {
+      content: [{ type: 'text', text: 'docs.status=completed DONE' }],
+      structuredContent: { browserEvidence: browserResultEvidence(raw) },
+    })
+  }
+  run(0, { docs: { status: 'partial' } })
+  run(1, { docs: { status: 'failed' } })
+  // Neither an expectation failure nor unknown evidence changes this streak.
+  run(2, { expectation: { status: 'diverged' } })
+  run(3, { docs: { status: 'partial' } })
+  assert.throws(() => run(4, {}), /DOCS_FAILURE_CIRCUIT/)
+})
+
+test('evidence projection accepts frozen input and owns its normalized fields', () => {
+  const raw = Object.freeze({ observed: 'changed', outcome: Object.freeze({ attempted: true, ok: true, mutationPossible: true }) })
+  const evidence = browserResultEvidence(raw)
+  const normalized = normalizeBrowserEvidence(evidence)
+  evidence.action.ok = false
+  assert.equal(normalized.evidence.action.ok, true)
+  assert.equal(raw.outcome.ok, true)
+})
+
+test('per-call evidence is isolated when parallel browser responses settle out of order', async t => {
+  const { server, url } = await startFakeBridge({
+    delays: { 'tabs.list': 20 },
+    respond: op => op === 'tabs.list' ? { ...TABS, observed: 'unchanged' } : { ...READ_TEXT, observed: 'unknown' },
+  })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const exec = { signal: new AbortController().signal }
+  const [tabs, text] = await Promise.all([
+    fake.tools.get('browser_tabs').execute({}, { ...exec, callId: 'tabs' }),
+    fake.tools.get('browser_read_text').execute({}, { ...exec, callId: 'read' }),
+  ])
+  assert.equal(tabs.structuredContent.browserEvidence.action.observed, 'unchanged')
+  assert.equal(text.structuredContent.browserEvidence.action.observed, 'unknown')
+})
+
+for (const fixture of OUTCOME_CASES) {
+  test(`installed DSH pipeline persists evidence through controller and watcher: ${fixture.name}`, async t => {
+    const { server, url, commands } = await startFakeBridge({ respond: () => fixture.raw })
+    t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+    const fake = makeContext()
+    apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+    t.after(() => fake.dispose())
+    const definition = fake.tools.get(fixture.tool)
+    const imageRef = { attachmentId: 'fixture-image', mediaType: 'image/jpeg', bytes: 3, width: 1, height: 1 }
+    fake.ctx.get = name => name === 'attachments' ? { saveImages: async images => images.map(() => imageRef) }
+      : name === 'llm' ? { resolveModelInfo: async () => ({ inputModalities: ['image'] }) } : undefined
+    // Real SDK execution/materialization/commit; only registry policy and I/O
+    // are fakes. A manually manufactured result.meta would miss callback loss.
+    fake.ctx.tools.executable = name => fake.tools.get(name)
+    fake.ctx.tools.checkGuards = () => undefined
+    fake.ctx.waterfall = (_carrier, _event, ...args) => args.at(-1)()
+    fake.ctx.events = { dispatch: () => [] }
+    const runner = new FakeRunner()
+    const frames = []
+    const logStore = fakeLogStore()
+    const controller = new SessionController({ bridge: fakeBridge(), getRunner: () => runner, getModelId: () => 'no-live-model', logStore, autoCapture: false, provider: 'fixture', publish: frame => frames.push(frame), watch: { enabled: false } })
+    const turn = controller.submit({ text: 'offline evidence fixture' })
+    await runner.started()
+    t.after(async () => { if (controller.running) { runner.current?.resolve('DONE'); await turn.done } })
+    const committed = []
+    const callId = 'durable-evidence'
+    const result = await executeToolBatch({
+      calls: [{ id: callId, name: definition.name, arguments: JSON.stringify(fixture.args) }],
+      signal: new AbortController().signal, log: { turn: 1, step: 1 },
+      agent: { session: {
+        id: runner.sessionId,
+        requestHeader: () => ({ config: { provider: 'fixture', model: 'no-live-model' } }),
+        append(type, data) {
+          const event = deepFreeze({ type, data })
+          committed.push(event)
+          runner.current.notify(deepFreeze({ method: 'session.event', params: { sessionId: runner.sessionId, event } }))
+          return { seq: committed.length }
+        },
+      } },
+    }, new ToolExecutionPipeline(fake.ctx), () => 1)
+    const canonical = result.results[0].result
+    assert.equal(canonical.isError, false, 'action failures retain model text and images')
+    const { value } = canonical
+    assert.deepEqual(definition.output.render(fixture.args, value), definition.output.render(fixture.args, { content: value.content }), 'metadata never changes model text')
+    assert.deepEqual(canonical.content.filter(block => block.type === 'text'), value.content.filter(block => block.type === 'text'))
+    assert.deepEqual(canonical.content.find(block => block.type === 'image'), fixture.image === false ? undefined : { type: 'image', attachment: imageRef })
+    const event = committed.find(item => item.type === 'tool/result')
+    assert.deepEqual(Object.keys(event.data).sort(), ['message', 'meta', 'step', 'turn'])
+    assert.equal(event.data.message.source.callId, callId)
+    assert.deepEqual(event.data.message.content, canonical.content)
+    assert.equal(event.data.message.isError, false)
+    assert.equal(event.data.value, undefined)
+    assert.equal(event.data.message.value, undefined)
+    assert.deepEqual(event.data.meta, { browserEvidence: browserResultEvidence(fixture.raw) })
+    assert.ok(Object.isFrozen(event.data.meta.browserEvidence.action))
+    const frame = frames.find(item => item.type === 'chat.tool_result')
+    assert.equal(frame.ok, !fixture.expected.failed)
+    assert.deepEqual(frame.browserEvidence, event.data.meta.browserEvidence)
+    assert.deepEqual(logStore.calls.find(([name]) => name === 'toolResult')[2].browserEvidence, frame.browserEvidence)
+    const ledger = controller.ledger.snapshot()
+    assert.equal(ledger.okEffectfulActCount, fixture.expected.effectful ? 1 : 0)
+    assert.equal(ledger.events[0].noEffect, fixture.expected.noEffect)
+    assert.equal(ledger.events[0].ok, frame.ok)
+    assert.equal(commands.length, 1, 'evidence accounting never retries')
+    runner.current.resolve('DONE: model claim is not rewritten')
+    await turn.done
+    const done = frames.find(item => item.type === 'chat.done')
+    assert.equal(done.timings.failedCalls, fixture.expected.failed ? 1 : 0)
+    assert.equal(done.label, 'done', 'evidence does not rewrite task completion')
+    assert.equal(runner.runs.length, 1)
+  })
+}
+
+test('presentation metadata is a bounded pure projection and preserves malformed presence', async t => {
+  const { server, url } = await startFakeBridge()
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const { presentationMeta } = fake.tools.get('browser_click').output
+  assert.equal(presentationMeta({}, { content: [] }), null)
+  assert.equal(presentationMeta({}, { structuredContent: { unrelated: 'not evidence' } }), null)
+  for (const browserEvidence of [null, undefined, { version: 0, action: { observed: 'changed' } }, { version: 1, action: { observed: 'changed', text: 'private' } }]) {
+    assert.deepEqual(presentationMeta({}, { structuredContent: { browserEvidence } }), { browserEvidence: { version: 1, invalid: true } })
+  }
+  const browserEvidence = browserResultEvidence({ changed: true, expectation: { status: 'diverged' } })
+  const value = deepFreeze({ structuredContent: { browserEvidence, unrelated: 'private' }, content: [{ type: 'text', text: 'private' }] })
+  const projected = presentationMeta({}, value)
+  assert.deepEqual(projected, { browserEvidence })
+  projected.browserEvidence.action.observed = 'unchanged'
+  assert.equal(value.structuredContent.browserEvidence.action.observed, 'changed')
+})
+
 test('there is no per-turn call limit', async t => {
   const { server, url, commands, logEvents } = await startFakeBridge()
   t.after(() => {
@@ -5399,7 +6243,11 @@ test('observation repeats are allowed far past the mutating limit', async t => {
   for (let index = 0; index < 5; index++) {
     assert.ok((await screenshot.execute({ detail: 'fast' }, exec)).content.length >= 1)
   }
-  await assert.rejects(() => screenshot.execute({ detail: 'fast' }, exec), /LOOP_DETECTED/)
+  await assert.rejects(() => screenshot.execute({ detail: 'fast' }, exec), error => /LOOP_DETECTED/.test(error.message)
+    // The refusal must not assert page state it never checked: it fired with 40
+    // DOM mutations on the page (2026-12-02).
+    && !/nothing new/.test(error.message)
+    && /cannot produce new information/.test(error.message))
   const docsRead = fake.tools.get('browser_docs_read')
   for (let index = 0; index < 4; index++) assert.ok((await docsRead.execute({ format: 'outline' }, exec)).content.length >= 1)
   const places = fake.tools.get('browser_places')
@@ -5410,6 +6258,33 @@ test('observation repeats are allowed far past the mutating limit', async t => {
   const loop = logEvents.find(event => event.type === 'tool.loop.detected')
   assert.equal(loop.data.observation, true)
   assert.equal(loop.data.max, 5)
+})
+
+test('an effectful mutation restarts the observation series; a no-effect one does not', async t => {
+  const { server, url } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, maxRepeatedCalls: 3, maxObservationRepeats: 3 })
+  t.after(() => fake.dispose())
+
+  await waitFor(() => server.clients.size > 0)
+  const screenshot = fake.tools.get('browser_screenshot')
+  const type = fake.tools.get('browser_type')
+  const exec = { callId: 'c-observe-reset', signal: new AbortController().signal }
+  const shoot = async () => (await screenshot.execute({ detail: 'fast' }, exec)).content.length >= 1
+
+  for (let index = 0; index < 3; index += 1) assert.ok(await shoot())
+  // The page changed, so the same observation can show something new.
+  await type.execute({ text: 'hello', mode: 'append', submit: true }, exec)
+  for (let index = 0; index < 3; index += 1) assert.ok(await shoot())
+
+  // A no-effect result proves nothing changed and must not reset the series.
+  const unchanged = await type.execute({ text: 'NOCHANGE', label: 7 }, exec)
+  assert.match(unchanged.content[0].text, /NO VISIBLE CHANGE/)
+  await assert.rejects(() => screenshot.execute({ detail: 'fast' }, exec), /LOOP_DETECTED/)
 })
 
 test('only unmodified navigation keys get the relaxed repeat allowance', async t => {
@@ -5424,11 +6299,16 @@ test('only unmodified navigation keys get the relaxed repeat allowance', async t
 
   await waitFor(() => server.clients.size > 0)
   const press = fake.tools.get('browser_press_key')
-  assert.equal(press.parameters.properties.repeat, undefined)
+  // Holding and repeating are bounded model-facing options, and an explicit
+  // action:"press" is still the same plain press.
+  assert.deepEqual(press.parameters.properties.action.enum, ['press', 'down', 'up'])
+  assert.equal(press.parameters.properties.hold_ms.maximum, 3_000)
+  assert.equal(press.parameters.properties.repeat.maximum, 50)
   const exec = { callId: 'c-keys', signal: new AbortController().signal }
   const safeForms = [
     { key: 'ArrowDown' },
     { key: 'ArrowDown', modifiers: [] },
+    { key: 'ArrowDown', action: 'press' },
   ]
   for (const args of safeForms) {
     for (let index = 0; index < 4; index++) {
@@ -5448,6 +6328,10 @@ test('only unmodified navigation keys get the relaxed repeat allowance', async t
     { key: 'Home', modifiers: ['alt'] },
     { key: 'End', modifiers: ['meta'] },
     { key: 'Enter' },
+    // A held or repeated key can edit the page, so it never gets the relaxed
+    // navigation allowance.
+    { key: 'ArrowDown', hold_ms: 200 },
+    { key: 'ArrowDown', repeat: 5 },
   ]
   for (const args of strictForms) {
     for (let index = 0; index < 2; index++) {
@@ -5615,7 +6499,7 @@ test('partial and failed format_many results do not count as successful repeat p
   assert.equal(commands.length, 2, 'the incomplete result is retried only once before the repeat guard stops it')
 })
 
-test('completed and already_applied format_many results count as successful repeat progress', async t => {
+test('completed and already_applied Docs statuses alone do not prove measured repeat progress', async t => {
   const { server, url, commands } = await startFakeBridge({
     respond: (op, args) => {
       if (op !== 'docs' || args.action !== 'format_many') return undefined
@@ -5651,11 +6535,12 @@ test('completed and already_applied format_many results count as successful repe
     const args = { edits: [{ text: `${status}-target`, occurrence: 'first', bold: true }] }
     const first = await tool.execute(args, exec)
     assert.match(first.content[0].text, new RegExp(`docs.status=${status}`))
+    assert.equal(browserEvidenceOutcome(first.structuredContent.browserEvidence).actionOk, true)
+    assert.equal(browserEvidenceOutcome(first.structuredContent.browserEvidence).effectful, false)
     await assert.rejects(() => tool.execute({ edits: [{ text: `${status}-other` }] }, exec), /at least one formatting attribute/)
-    const repeated = await tool.execute(args, exec)
-    assert.match(repeated.content[0].text, new RegExp(`docs.status=${status}`))
+    await assert.rejects(() => tool.execute(args, exec), /LOOP_DETECTED/)
   }
-  assert.equal(commands.length, 4, 'a different call after each successful result starts a fresh repeat series')
+  assert.equal(commands.length, 2, 'completed operations remain successful, but unknown change does not reset repeat fingerprints')
 })
 
 test('Docs failure circuit stops cascades and resets on a new turn or success', async t => {
@@ -6816,7 +7701,7 @@ test('browser_find forwards scroll:true and formats scrolled scan metadata', asy
   const exec = { callId: 'c-find-scroll', signal: new AbortController().signal }
   const res = await tool.execute({ query: 'silver key', scroll: true }, exec)
   assert.deepEqual(commands.at(-1), { op: 'find', args: { query: 'silver key', scroll: true } })
-  assert.match(res.content[0].text, /scrolled div\.feed \(6 steps\)/)
+  assert.match(res.content[0].text, /scrolled div\.feed \(6 steps\); results are scoped to that container only, not the whole document or other frames/)
   await assert.rejects(() => tool.execute({ query: 'silver key', scroll: 'yes' }, exec), /scroll must be true or false/)
 })
 
@@ -7687,4 +8572,145 @@ test('S4b browser_click and browser_batch forward wait_enabled_ms and descriptio
   assert.match(clickDescription, /If it stays disabled.*after Enter.*browser_type submit:true/)
   assert.match(fake.tools.get('browser_type').description, /submit:true presses Enter after typing; use it when a dialog acts on the text of a field only after Enter/)
   assert.match(fake.tools.get('browser_batch').description, /stays DISABLED needs Enter in the field first/)
+})
+
+test('press_key forwards bounded holds, repeats, and held-modifier actions', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: (_op, args) => ({
+      op: 'press_key',
+      view: 'none',
+      screenshotSkipped: true,
+      pressed: {
+        key: args.key,
+        modifiers: args.modifiers ?? [],
+        trusted: true,
+        action: args.action ?? 'press',
+        holdMs: args.hold_ms ?? 0,
+        heldMs: args.hold_ms ?? 0,
+        hold_ms: args.hold_ms ?? 0,
+        repeat: args.repeat ?? 0,
+        repeats: args.repeat ?? 0,
+        held: args.action === 'down',
+        heldKeys: args.action === 'down' ? ['Shift'] : [],
+      },
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  await waitFor(() => server.clients.size > 0)
+
+  const definition = fake.tools.get('browser_press_key')
+  assert.match(definition.description, /hold_ms/)
+  assert.match(definition.description, /action:"down"\/"up"/)
+  const exec = { callId: 'c-hold', signal: new AbortController().signal }
+
+  // A plain press still forwards nothing extra.
+  await definition.execute({ key: 'Enter' }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'Enter' } })
+
+  const held = await definition.execute({ key: 'Space', hold_ms: 300, repeat: 2 }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'Space', hold_ms: 300, repeat: 2 } })
+  assert.match(held.content[0].text, /held 300ms · 2 auto-repeat keydown\(s\) · released/u)
+
+  const down = await definition.execute({ key: 'shift', action: 'down' }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'shift', action: 'down' } })
+  assert.match(down.content[0].text, /holding shift/u)
+  assert.match(down.content[0].text, /still held on this tab: Shift/u)
+  assert.match(down.content[0].text, /Turn end or interruption triggers automatic release/u)
+  assert.match(definition.description, /do not assume.*new turn/u)
+
+  const up = await definition.execute({ key: 'shift', action: 'up' }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'press_key', args: { key: 'shift', action: 'up' } })
+  assert.match(up.content[0].text, /released shift/u)
+
+  // Bounds, unknown args, and the closer refusals all fail before bridge traffic.
+  const before = commands.length
+  await assert.rejects(() => definition.execute({ key: 'Space', hold_ms: 3_001 }, exec), /hold_ms must be an integer from 0 to 3000/u)
+  await assert.rejects(() => definition.execute({ key: 'Space', repeat: 51 }, exec), /repeat must be an integer from 0 to 50/u)
+  await assert.rejects(() => definition.execute({ key: 'Space', text: 'x' }, exec), /unknown argument "text"/u)
+  await assert.rejects(() => definition.execute({ key: 'Space', action: 'sideways' }, exec), /action must be "press", "down", or "up"/u)
+  await assert.rejects(() => definition.execute({ key: 'Space', action: 'down' }, exec), /action "down" holds one modifier key/u)
+  await assert.rejects(() => definition.execute({ key: 'shift', action: 'down', hold_ms: 100 }, exec), /not valid with action "down"/u)
+  await assert.rejects(() => definition.execute({ key: 'ctrl+w', hold_ms: 100 }, exec), /closes the user's tab/u)
+  assert.equal(commands.length, before, 'refused holds must not reach the bridge')
+
+  const batch = fake.tools.get('browser_batch')
+  await assert.rejects(
+    () => batch.execute({ actions: [{ op: 'press_key', key: 'Enter', text: 'Continue' }] }, exec),
+    /unknown argument "text"/u,
+  )
+  await batch.execute({ actions: [{ op: 'press_key', key: 'Space', hold_ms: 500 }] }, exec)
+  assert.equal(commands.at(-1).args.actions[0].args.hold_ms, 500)
+})
+
+test('browser_click reports NAVIGATION IN PROGRESS instead of NO VISIBLE CHANGE while a slow-TTFB tab is loading', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: () => ({
+      op: 'click',
+      clicked: { label: 34, role: 'link', tag: 'a', text: 'FAQs' },
+      changed: null,
+      navigationPending: true,
+      pendingUrl: 'https://admissions.dartmouth.edu/admissions-faqs',
+      navigated: false,
+      signals: [],
+      view: 'compact',
+      tab: { id: 1, title: 'Dartmouth', url: 'https://admissions.dartmouth.edu/' },
+      labels: [],
+    }),
+  })
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const result = await fake.tools.get('browser_click').execute(
+    { label: 34 },
+    { callId: 'c-slow-ttfb', signal: new AbortController().signal },
+  )
+  assert.match(result.content[0].text, /NAVIGATION IN PROGRESS/u)
+  assert.match(result.content[0].text, /admissions-faqs/u)
+  assert.doesNotMatch(result.content[0].text, /NO VISIBLE CHANGE/u)
+})
+
+test('Auto reasoning honors companion turn.context effortCarry after a fresh provider restart', async t => {
+  const { server, url } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, reasoningEffort: 'auto' })
+  t.after(() => fake.dispose())
+
+  const deadline = Date.now() + 2_000
+  while (server.clients.size === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  assert.ok(server.clients.size > 0, 'provider connected to fake bridge')
+  for (const client of server.clients) {
+    client.send(JSON.stringify({
+      v: 1,
+      type: 'turn.context',
+      turnId: 'turn-after-restart',
+      prompt: 'rewrite each doc it will be faster',
+      effortCarry: { effort: 'low', reason: 'aborted' },
+    }))
+  }
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  const session = { id: 'session-restarted' }
+  const agent = { session }
+  const resolved = await fake.listeners.get('agent/request')(
+    { agent, turn: 1, step: 1 },
+    async () => ({ reasoningEffort: 'medium' }),
+  )
+  assert.equal(resolved.reasoningEffort, 'low', 'companion effortCarry must lift act/minimal to low even after a DSH process restart')
 })

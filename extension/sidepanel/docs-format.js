@@ -184,6 +184,14 @@ export function docsDescribeRegions(counts) {
     .join(', ')
 }
 
+const OUTLINE_LIST_MARKER_PREFIX = /^\s*(?:\d+[.)]|[•◦▪☐☑-])\s+/u
+
+function formatNoMatchHint(text) {
+  return OUTLINE_LIST_MARKER_PREFIX.test(text)
+    ? ' (outline list markers like "1. ", "• ", "☐ " are structural prefixes, not literal document text — omit the leading marker)'
+    : ''
+}
+
 export function planDocsFormatEdits(blocks, edits, options = {}) {
   const normalizedEdits = validateDocsFormatEdits(edits, options.maxEdits ?? 50)
   validateComparableBlocks(blocks)
@@ -201,11 +209,11 @@ export function planDocsFormatEdits(blocks, edits, options = {}) {
     const matchCount = matches.length
     let occurrence
     if (edit.occurrence === undefined) {
-      if (matchCount === 0) throw editError('DOCS_FORMAT_MATCH_NOT_FOUND', index, `found no literal case-insensitive matches for ${JSON.stringify(edit.text)}`, { matchCount })
+      if (matchCount === 0) throw editError('DOCS_FORMAT_MATCH_NOT_FOUND', index, `found no literal case-insensitive matches for ${JSON.stringify(edit.text)}${formatNoMatchHint(edit.text)}`, { matchCount })
       if (matchCount !== 1) throw editError('DOCS_FORMAT_MATCH_NOT_UNIQUE', index, `omitted occurrence requires exactly one match; found ${matchCount}`, { matchCount })
       occurrence = 1
     } else {
-      if (matchCount === 0) throw editError('DOCS_FORMAT_MATCH_NOT_FOUND', index, `found no literal case-insensitive matches for ${JSON.stringify(edit.text)}`, { matchCount })
+      if (matchCount === 0) throw editError('DOCS_FORMAT_MATCH_NOT_FOUND', index, `found no literal case-insensitive matches for ${JSON.stringify(edit.text)}${formatNoMatchHint(edit.text)}`, { matchCount })
       occurrence = edit.occurrence === 'first' ? 1 : edit.occurrence === 'last' ? matchCount : edit.occurrence
       if (occurrence > matchCount) {
         throw editError('DOCS_FORMAT_OCCURRENCE_OUT_OF_RANGE', index, `occurrence ${occurrence} exceeds match count ${matchCount}`, { occurrence, matchCount })

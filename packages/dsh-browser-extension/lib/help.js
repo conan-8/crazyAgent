@@ -67,6 +67,11 @@ export function parseHelpRequest(args) {
  * }}} options
  */
 export function createHelpRuntime({ bridge }) {
+  /** @type {Map<string, {category: string}>} */
+  const requestedBySession = new Map()
+
+  const keyFor = sessionId => (sessionId === undefined || sessionId === null ? undefined : String(sessionId))
+
   return {
     /**
      * Tool body. Requires a calling session, so a request always belongs to a
@@ -80,12 +85,19 @@ export function createHelpRuntime({ bridge }) {
       if (sessionId === undefined || sessionId === null) {
         throw helpError('HELP_NO_ACTIVE_TURN', 'agent_request_help can only be called from a running turn')
       }
+      const key = String(sessionId)
       const delivered = bridge.activity({ kind: 'help-request', category: request.category, reason: request.reason }) === true
       // The reason is user-facing chat content, not diagnostics: log its size only.
-      bridge.logEvent('help.requested', { sessionId: String(sessionId), category: request.category, reasonChars: request.reason.length, delivered }, delivered ? 'info' : 'warn')
+      bridge.logEvent('help.requested', { sessionId: key, category: request.category, reasonChars: request.reason.length, delivered }, delivered ? 'info' : 'warn')
       if (!delivered) {
         // Never claim the user will be notified when the signal did not leave.
         throw helpError('HELP_NOT_DELIVERED', 'the help request could not be sent to the companion; tell the user what you need in your final message instead')
+      }
+      requestedBySession.delete(key)
+      requestedBySession.set(key, { category: request.category })
+      if (requestedBySession.size > 50) {
+        const oldest = requestedBySession.keys().next().value
+        if (oldest !== undefined) requestedBySession.delete(oldest)
       }
       return {
         content: [{
@@ -94,6 +106,18 @@ export function createHelpRuntime({ bridge }) {
         }],
         structuredContent: { recorded: true, category: request.category },
       }
+    },
+    requestedForSession(sessionId) {
+      const key = keyFor(sessionId)
+      return key === undefined ? undefined : requestedBySession.get(key)
+    },
+    clearSession(sessionId) {
+      const key = keyFor(sessionId)
+      if (key !== undefined) requestedBySession.delete(key)
+    },
+    endTurn(session) {
+      const key = keyFor(session?.id)
+      if (key !== undefined) requestedBySession.delete(key)
     },
   }
 }

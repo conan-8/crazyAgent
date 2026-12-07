@@ -11,6 +11,42 @@
 /** Layout drift (CSS px) that makes a previous view's coordinates stale. */
 const LAYOUT_SHIFT_THRESHOLD_PX = 8
 
+const INTERACTIVE_LAYOUT_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary'])
+const INTERACTIVE_LAYOUT_ROLES = new Set([
+  'button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+  'tab', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'textbox',
+  'searchbox', 'spinbutton', 'slider', 'treeitem',
+])
+const PASSIVE_LAYOUT_ROLES = new Set([
+  'status', 'timer', 'progressbar', 'alert', 'log', 'marquee', 'region',
+  'banner', 'main', 'navigation', 'complementary', 'document', 'presentation',
+  'none', 'img', 'heading', 'tooltip',
+])
+// Pure clock/timer/percentage readouts with no alphabetic action verb (e.g. "00:41", "01:23.4", "85%").
+const PURE_CLOCK_OR_COUNTER = /^\s*\d+(?::\d{1,2})+(?:\.\d+)?\s*$|^\s*\d+(?:\.\d+)?\s*(?:%|ms|s|m|h|fps)\s*$/iu
+// Save/sync status pills (e.g. Google Docs' top-bar status indicator and last-edit pill).
+const SAVE_STATUS_TEXT = /^\s*(?:document\s+status:\s*)?(?:saving|saved(?:\s+to\s+\S+)?|all\s+changes\s+saved|unsaved|syncing|synced|last\s+edit\s+was|reconnecting|offline|loading)\b/iu
+
+function isActionableLayoutItem(item) {
+  if (typeof item?.actionable === 'boolean') return item.actionable
+  const role = String(item?.role ?? '').trim().toLowerCase()
+  if (role.length > 0) {
+    if (INTERACTIVE_LAYOUT_ROLES.has(role)) return true
+    if (PASSIVE_LAYOUT_ROLES.has(role)) return false
+  }
+  const tag = String(item?.tag ?? '').trim().toLowerCase()
+  return INTERACTIVE_LAYOUT_TAGS.has(tag)
+}
+
+function isBenignInPlaceStatusPair(beforeText, afterText) {
+  const a = String(beforeText ?? '').trim()
+  const b = String(afterText ?? '').trim()
+  if (a.length === 0 || b.length === 0) return false
+  if (PURE_CLOCK_OR_COUNTER.test(a) && PURE_CLOCK_OR_COUNTER.test(b)) return true
+  if (SAVE_STATUS_TEXT.test(a) && SAVE_STATUS_TEXT.test(b)) return true
+  return false
+}
+
 /**
  * Compare layout signatures from two views. A row expanding moves every control
  * below it, so the previous view's pixel coordinates aim at different controls
@@ -19,13 +55,13 @@ const LAYOUT_SHIFT_THRESHOLD_PX = 8
  * control; changed/added/removed text is structural change and is deliberately
  * not reported as drift (that would warn on every normal page change). Pure, so
  * the "warn, but do not cry wolf" rule is testable without Chrome.
- * @param {Array<{tag?: string, text?: string, x?: number, y?: number, w?: number, h?: number}>} [before]
- * @param {Array<{tag?: string, text?: string, x?: number, y?: number, w?: number, h?: number}>} [after]
+ * @param {Array<{tag?: string, role?: string, actionable?: boolean, text?: string, x?: number, y?: number, w?: number, h?: number}>} [before]
+ * @param {Array<{tag?: string, role?: string, actionable?: boolean, text?: string, x?: number, y?: number, w?: number, h?: number}>} [after]
  * @param {number} [threshold] px of movement that counts as a shift
- * @returns {{layoutChanged: boolean, movedCount: number, maxDx: number, maxDy: number, structural: boolean, geometryChanged: boolean, moved: Array<{tag: string, text: string, dx: number, dy: number}>}}
+ * @returns {{layoutChanged: boolean, movedCount: number, maxDx: number, maxDy: number, structural: boolean, geometryChanged: boolean, actionableChanged: boolean, moved: Array<{tag: string, text: string, dx: number, dy: number}>}}
  */
 export function compareLayoutFingerprints(before, after, threshold = LAYOUT_SHIFT_THRESHOLD_PX) {
-  const unchanged = { layoutChanged: false, movedCount: 0, maxDx: 0, maxDy: 0, structural: false, geometryChanged: false, moved: [] }
+  const unchanged = { layoutChanged: false, movedCount: 0, maxDx: 0, maxDy: 0, structural: false, geometryChanged: false, actionableChanged: false, moved: [] }
   if (!Array.isArray(before) || !Array.isArray(after)) return unchanged
   const limit = Math.max(1, Number(threshold) || LAYOUT_SHIFT_THRESHOLD_PX)
   const keyOf = item => `${String(item?.tag ?? '')}\u0000${String(item?.text ?? '')}`
@@ -73,25 +109,37 @@ export function compareLayoutFingerprints(before, after, threshold = LAYOUT_SHIF
   const structural = before.length !== after.length
     || beforeGroups.size !== afterGroups.size
     || [...beforeGroups].some(([key, fromItems]) => (afterGroups.get(key)?.length ?? 0) !== fromItems.length)
-  const geometryChanged = structural ? hasControlGeometryChange(before, after, beforeGroups, afterGroups, limit) : false
-  return { layoutChanged: movedCount > 0, movedCount, maxDx, maxDy, structural, geometryChanged, moved }
+  const diff = structural
+    ? analyzeStructuralLayoutDiff(before, after, beforeGroups, afterGroups, limit)
+    : { geometryChanged: false, actionableChanged: false }
+  return {
+    layoutChanged: movedCount > 0,
+    movedCount,
+    maxDx,
+    maxDy,
+    structural,
+    geometryChanged: diff.geometryChanged,
+    actionableChanged: diff.actionableChanged,
+    moved,
+  }
 }
 
 /**
  * Determine whether a structural fingerprint difference reflects controls added,
- * removed, moved, tag-changed, or vertically resized rather than an in-place
- * label text/width update (e.g. Google Docs' top-bar status pill).
+ * removed, moved, tag-changed, or vertically resized (`geometryChanged`), or an
+ * in-place actionable control identity rename such as Cancel -> Delete
+ * (`actionableChanged`), versus a harmless passive status/clock text update.
  * @param {Array<Record<string, any>>} before
  * @param {Array<Record<string, any>>} after
  * @param {Map<string, Array<Record<string, any>>>} beforeGroups
  * @param {Map<string, Array<Record<string, any>>>} afterGroups
  * @param {number} limit
- * @returns {boolean}
+ * @returns {{geometryChanged: boolean, actionableChanged: boolean}}
  */
-function hasControlGeometryChange(before, after, beforeGroups, afterGroups, limit) {
+function analyzeStructuralLayoutDiff(before, after, beforeGroups, afterGroups, limit) {
   const validBefore = before.filter(item => item && typeof item === 'object')
   const validAfter = after.filter(item => item && typeof item === 'object')
-  if (validBefore.length !== validAfter.length) return true
+  if (validBefore.length !== validAfter.length) return { geometryChanged: true, actionableChanged: false }
 
   const unmatchedBefore = []
   const unmatchedAfter = []
@@ -128,8 +176,9 @@ function hasControlGeometryChange(before, after, beforeGroups, afterGroups, limi
     if (!beforeGroups.has(key)) unmatchedAfter.push(...toItems)
   }
 
-  if (unmatchedBefore.length !== unmatchedAfter.length) return true
+  if (unmatchedBefore.length !== unmatchedAfter.length) return { geometryChanged: true, actionableChanged: false }
   const pairedAfter = new Set()
+  let actionableChanged = false
   for (const u of unmatchedBefore) {
     const uTag = String(u?.tag ?? '')
     const ux = Number(u?.x) || 0
@@ -151,10 +200,18 @@ function hasControlGeometryChange(before, after, beforeGroups, afterGroups, limi
         bestIdx = i
       }
     }
-    if (bestIdx === -1) return true
+    if (bestIdx === -1) return { geometryChanged: true, actionableChanged: false }
     pairedAfter.add(bestIdx)
+    const v = unmatchedAfter[bestIdx]
+    const uRole = String(u?.role ?? '').trim().toLowerCase()
+    const vRole = String(v?.role ?? '').trim().toLowerCase()
+    if (uRole !== vRole) {
+      actionableChanged = true
+    } else if ((isActionableLayoutItem(u) || isActionableLayoutItem(v)) && !isBenignInPlaceStatusPair(u?.text, v?.text)) {
+      actionableChanged = true
+    }
   }
-  return false
+  return { geometryChanged: false, actionableChanged }
 }
 
 /**
@@ -199,7 +256,7 @@ export function canvasBasisError(basis, metrics, scroll) {
     return stale('The page scrolled since the canvas view was captured.')
   }
   const layout = compareLayoutFingerprints(basis.fingerprint?.layout, metrics.fingerprint?.layout)
-  if (layout.layoutChanged || layout.geometryChanged) return stale('The page controls or layout changed since the canvas view was captured.')
+  if (layout.layoutChanged || layout.geometryChanged || layout.actionableChanged) return stale('The page controls or layout changed since the canvas view was captured.')
   return undefined
 }
 

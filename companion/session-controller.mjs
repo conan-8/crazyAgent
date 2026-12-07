@@ -20,11 +20,17 @@ import { DiaryTurnCollector } from './diary-suggester.mjs'
 import { buildPromptBlocks, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from './prompt.mjs'
 import { SESSION_RULES_MAX, SessionRules, formatSessionRulesBlock, parsePinCommand } from './session-rules.mjs'
 import { PROTOCOL_VERSION, errorMessage, isRecord } from './protocol.mjs'
+import { browserEvidenceOutcome, normalizeBrowserEvidence } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
 
 export const BUSY_MESSAGE = 'A turn is already running. Wait for it to finish.'
 export const STOPPING_MESSAGE = 'A turn is still stopping. Wait a moment, then send your message again.'
 export const SNAPSHOT_TIMEOUT_MS = 15_000
 export const NOT_READY_MESSAGE = 'OpenRouter is not ready. Open Settings, enter your API key, choose an image-capable model, and Save.'
+/** Leading code browser_batch puts on a result whose actions did not all succeed. */
+const BATCH_FAILED_RESULT = /^BATCH_FAILED:/u
+const MODEL_SUSPEND_POLL_MS = 5_000
+const MODEL_SUSPEND_DRIFT_MS = 60_000
+const MODEL_SUSPEND_MESSAGE = 'The outstanding model request was interrupted after a system suspend or wall-clock jump (MODEL_REQUEST_SUSPENDED). This turn failed and was not rerun. Earlier actions may have changed the page; inspect it before continuing.'
 
 /**
  * @typedef {{
@@ -47,6 +53,7 @@ export class SessionController {
    *   getConfirmIrreversible?: () => boolean,
    *   publish: (frame: Record<string, any>) => void,
    *   observers?: TurnObserver[],
+   *   clock?: {now?: () => number, wallNow?: () => number, setTimer?: Function, clearTimer?: Function},
    *   watch?: {now?: () => number, wallNow?: () => number, setTimer?: Function, clearTimer?: Function, tickMs?: number, push?: Function, limits?: Record<string, number>, enabled?: boolean},
    * }} options
    */
@@ -87,8 +94,42 @@ export class SessionController {
     this.running = false
     this.stopRequested = false
     this.sessionChanging = false
+    // Controller-owned request watchdog, deliberately separate from the advisory
+    // watcher. Injection is for tests, not a user setting or a turn time limit.
+    this.clock = {
+      now: options.clock?.now ?? (() => performance.now()),
+      wallNow: options.clock?.wallNow ?? (() => Date.now()),
+      setTimer: options.clock?.setTimer ?? setTimeout,
+      clearTimer: options.clock?.clearTimer ?? clearTimeout,
+    }
+    this.runtimeTurn = undefined
     /** @type {string | null} */
     this.docsGuidanceSentSessionId = null
+    /**
+     * Previous turn's interrupted/incomplete reasoning effort carried across
+     * DSH restarts (which wipe provider-local memory on user stop/steer).
+     * @type {{effort: string, reason: 'aborted'|'partial'|'blocked'} | null}
+     */
+    this.effortCarry = null
+    /** Resolved reasoning effort of the running turn (from reasoning-policy activity). */
+    this.turnResolvedEffort = undefined
+    /**
+     * Whether a browser_plan call has been observed in this chat. Marathon can
+     * be switched off mid-session while the conversation keeps the old plan
+     * calls, so without a turn note the model calls a tool that is no longer
+     * registered. Cleared by a new chat and by a resume to another session; a
+     * resumed chat's saved history is not inspected, so its first turn can
+     * still hit the old error once.
+     * @type {boolean}
+     */
+    this.planToolSeenInChat = false
+    /**
+     * Model turns started in this chat, and whether the chat was opened by
+     * resuming saved history. A chat with neither was never persisted, so
+     * reconfiguring the model must not try to resume its session.
+     */
+    this.turnsStartedInSession = 0
+    this.sessionResumed = false
     /**
      * The one companion-owned marathon switch (MARATHON-PLAN.md §3.1). Both
      * transports change it only through setMarathon(); a fresh controller
@@ -269,6 +310,14 @@ export class SessionController {
     // on type); unknown kinds only bump lastEventAt. Tool events still flow via
     // publish, so there is no double feed.
     this.ledger.noteFrame({ ...frame, type: 'chat.activity' })
+    if (frame.kind === 'model-start' || frame.kind === 'model-end') {
+      this.#noteModelActivity(frame)
+      return
+    }
+    if (frame.kind === 'reasoning-policy') {
+      if (typeof frame.effort === 'string' && frame.effort.length > 0) this.turnResolvedEffort = frame.effort
+      return
+    }
     if (frame.kind === 'help-request') {
       const help = normalizeHelpRequest(frame)
       if (help !== undefined) this.helpTurnRequest = help
@@ -295,12 +344,83 @@ export class SessionController {
       if (seed !== null) {
         this.planTurnSnapshot = { ...seed, updatedAt: new Date().toISOString(), turnId: this.turnId }
       }
+      // Any plan activity puts browser_plan in this chat's history, which stays
+      // visible to the model after the switch is turned off.
+      this.planToolSeenInChat = true
       return
     }
     if (frame.kind !== 'turn-outcome' || !Number.isSafeInteger(frame.turn)) return
     const sessionId = this.getRunner()?.sessionId
     if (typeof frame.sessionId === 'string' && typeof sessionId === 'string' && frame.sessionId !== sessionId) return
     this.noteOutcome(frame)
+  }
+
+  #clearModelRequest(state = this.runtimeTurn) {
+    if (state === undefined) return
+    if (state.timer !== undefined) this.clock.clearTimer(state.timer)
+    state.timer = undefined
+    state.request = undefined
+  }
+
+  #noteModelActivity(frame) {
+    const state = this.runtimeTurn
+    if (state === undefined || state.turnId !== frame.turnId) return
+    // The provider's end activity has only {kind, outcome}; turnId is stamped
+    // by the bridge. Do not require the start-only turn/step/attemptId fields.
+    if (frame.kind === 'model-end') {
+      this.#clearModelRequest(state)
+      return
+    }
+    if (!state.acceptingModel || this.stopRequested || this.shutdownSignal !== undefined || state.suspend !== undefined
+      || state.runner !== this.getRunner() || state.toolStarts.size > 0) return
+    if (!Number.isSafeInteger(frame.turn) || frame.turn < 1 || !Number.isSafeInteger(frame.step) || frame.step < 1
+      || typeof frame.attemptId !== 'string' || frame.attemptId.length === 0) return
+    if (typeof frame.sessionId === 'string' && frame.sessionId !== state.runner.sessionId) return
+    if (state.request?.attemptId === frame.attemptId) return
+    this.#clearModelRequest(state)
+    const request = { turn: frame.turn, step: frame.step, attemptId: frame.attemptId, sessionId: state.runner.sessionId, mono: this.clock.now(), wall: this.clock.wallNow() }
+    state.request = request
+    const tick = () => {
+      // A cleared/queued callback must never affect a later request or session.
+      if (this.runtimeTurn !== state || state.request !== request) return
+      if (!state.acceptingModel || !this.running || this.turnId !== state.turnId || this.stopRequested
+        || this.shutdownSignal !== undefined || state.runner !== this.getRunner() || state.runner.sessionId !== request.sessionId || state.toolStarts.size > 0) {
+        this.#clearModelRequest(state)
+        return
+      }
+      const mono = this.clock.now()
+      const wall = this.clock.wallNow()
+      const driftMs = wall - request.wall - (mono - request.mono)
+      if (driftMs >= MODEL_SUSPEND_DRIFT_MS) {
+        // Latch before interrupt(): even a resolving run or a concurrent Stop
+        // must neither rerun nor release the single slot during teardown.
+        state.suspend = { code: 'MODEL_REQUEST_SUSPENDED', reason: 'system-suspend' }
+        this.#clearModelRequest(state)
+        this.logStore.record('companion', 'turn.suspend', {
+          ...state.suspend, driftMs: Math.round(driftMs), turn: request.turn, step: request.step, attemptId: request.attemptId,
+        }, { turnId: state.turnId, severity: 'warn' })
+        this.#interruptRuntime(state).catch(error => {
+          this.logStore.record('companion', 'turn.suspend.interrupt_error', { message: errorMessage(error) }, { turnId: state.turnId, severity: 'warn' })
+        })
+        return
+      }
+      request.mono = mono
+      request.wall = wall
+      state.timer = this.clock.setTimer(tick, MODEL_SUSPEND_POLL_MS)
+      state.timer?.unref?.()
+    }
+    state.timer = this.clock.setTimer(tick, MODEL_SUSPEND_POLL_MS)
+    state.timer?.unref?.()
+  }
+
+  #interruptRuntime(state) {
+    if (state.interrupt !== undefined) return state.interrupt
+    // Reserve the interrupt before invoking the runner, including synchronous
+    // notification/reentrancy from test runners. Stop shares this same promise.
+    let resolve, reject
+    state.interrupt = new Promise((res, rej) => { resolve = res; reject = rej })
+    try { resolve(state.runner.interrupt()) } catch (error) { reject(error) }
+    return state.interrupt
   }
 
   /** @param {Record<string, any>} frame */
@@ -353,6 +473,15 @@ export class SessionController {
   /** The current switch state as a plain snapshot (chat.hello, diagnostics). */
   marathonState() {
     return this.marathon.snapshot()
+  }
+
+  /**
+   * Whether the current chat has any model turn or restored history. A chat
+   * with neither was never persisted, so a model reconfigure must skip
+   * `runner.resume()` instead of logging a resume error for it.
+   */
+  sessionHasTurns() {
+    return this.turnsStartedInSession > 0 || this.sessionResumed
   }
 
   /** Publish the authoritative state to the panel and the remote hub. */
@@ -429,6 +558,7 @@ export class SessionController {
    */
   dispose(signal) {
     if (this.running && this.shutdownSignal === undefined) this.shutdownSignal = signal ?? 'shutdown'
+    this.#clearModelRequest()
     this.#abortDiarySuggestion()
     this.watcher.stop()
   }
@@ -694,6 +824,7 @@ export class SessionController {
 
     const timings = {
       totalMs: 0,
+      wallElapsedMs: 0,
       autoCaptureMs: 0,
       firstEventMs: 0,
       toolCalls: 0,
@@ -859,6 +990,7 @@ export class SessionController {
   #begin({ turnId, prompt, displayText, images, input, runner, confirmApproved = false }) {
     const shownText = displayText ?? prompt
     this.running = true
+    this.turnsStartedInSession += 1
     this.docsTurnVerification = undefined
     this.planTurnOutcome = undefined
     this.planTurnSnapshot = undefined
@@ -977,6 +1109,7 @@ export class SessionController {
       return { state: 'already-stopping', turnId, done: Promise.resolve() }
     }
     this.stopRequested = true
+    this.#clearModelRequest()
     const runner = this.getRunner()
     this.logStore.record('companion', 'turn.stop.request', {
       turnId,
@@ -985,7 +1118,7 @@ export class SessionController {
     this.publish({ v: PROTOCOL_VERSION, type: 'chat.stopping', turnId, message: 'Stopping…' })
     const done = (async () => {
       try {
-        const result = await runner?.interrupt()
+        const result = await (this.runtimeTurn === undefined ? runner?.interrupt() : this.#interruptRuntime(this.runtimeTurn))
         this.logStore.record('companion', 'turn.stop.interrupted', {
           turnId,
           sessionId: result?.sessionId,
@@ -1038,6 +1171,11 @@ export class SessionController {
       this.#resetMarathon()
       this.#resetSessionRules('new_chat')
       this.docsGuidanceSentSessionId = null
+      this.effortCarry = null
+      this.turnResolvedEffort = undefined
+      this.planToolSeenInChat = false
+      this.turnsStartedInSession = 0
+      this.sessionResumed = false
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId })
       this.sendStatus('idle')
       return { ok: true, sessionId }
@@ -1088,6 +1226,11 @@ export class SessionController {
       this.#resetMarathon()
       this.#resetSessionRules('resume_chat')
       this.docsGuidanceSentSessionId = null
+      this.effortCarry = null
+      this.turnResolvedEffort = undefined
+      this.planToolSeenInChat = false
+      this.turnsStartedInSession = 0
+      this.sessionResumed = true
       this.publish({ v: PROTOCOL_VERSION, type: 'chat.session', sessionId: resumed, resumed: true })
       this.sendStatus('idle')
       return { ok: true, sessionId: resumed }
@@ -1102,7 +1245,12 @@ export class SessionController {
   async #runTurn({ turnId, runner, prompt, shownText = prompt, images, autoCaptureFlag, planMode, confirmMode, confirmGuard = false, planSeed = null }) {
     const logStore = this.logStore
     const bridge = this.bridge
-    const turnStart = performance.now()
+    const turnStart = this.clock.now()
+    const wallStart = this.clock.wallNow()
+    const elapsed = () => ({
+      totalMs: Math.round(this.clock.now() - turnStart),
+      wallElapsedMs: Math.max(0, Math.round(this.clock.wallNow() - wallStart)),
+    })
     const wantAutoCapture = this.autoCapture && autoCaptureFlag !== false
     let autoCaptureMs = 0
     let imageBytes = 0
@@ -1110,6 +1258,8 @@ export class SessionController {
     let firstEventMs = null
     const toolCalls = new Set()
     const toolStarts = new Map()
+    const runtimeTurn = { turnId, runner, toolStarts, inFlight: false, acceptingModel: false, request: undefined, timer: undefined, interrupt: undefined, suspend: undefined }
+    this.runtimeTurn = runtimeTurn
     // Incremental per-turn stats: they also survive an aborted run, where the
     // runner rejects and never returns its collected event list.
     const turnStats = { failedCalls: 0, usage: emptyUsageTotals() }
@@ -1117,33 +1267,35 @@ export class SessionController {
     let ending = { outcome: 'error', error: 'turn ended unexpectedly', marathon: planMode, endedIncomplete: this.watchEndedIncomplete }
     let diaryFinalizeArgs = { outcome: 'error' }
 
-    bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed, userPrompt: prompt })
-    logStore.turnStart(turnId, prompt, {
-      autoCapture: wantAutoCapture,
-      planMode,
-      marathon: planMode,
-      planSeedRevision: planSeed?.revision ?? null,
-      confirmMode,
-      provider: this.provider,
-      model: this.getModelId(),
-      sessionId: runner.sessionId,
-    })
-
+    const turnEffortCarry = this.effortCarry
+    this.effortCarry = null
+    this.turnResolvedEffort = undefined
     try {
+      bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}) })
+      logStore.turnStart(turnId, prompt, {
+        autoCapture: wantAutoCapture,
+        planMode,
+        marathon: planMode,
+        planSeedRevision: planSeed?.revision ?? null,
+        confirmMode,
+        provider: this.provider,
+        model: this.getModelId(),
+        sessionId: runner.sessionId,
+      })
       // A capture requested just before this turn finishes first (bounded).
       if (this.snapshotInFlight !== undefined) await this.snapshotInFlight
       this.sendStatus(wantAutoCapture ? 'capturing' : 'thinking')
       let view = null
       if (wantAutoCapture) {
         logStore.record('companion', 'autoCapture.start', { detail: 'normal' }, { turnId, severity: 'info' })
-        const captureStart = performance.now()
+        const captureStart = this.clock.now()
         try {
           view = await bridge.requestUi({ op: 'auto_view', args: {} }, 'auto', 5_000)
         } catch (error) {
           logStore.record('companion', 'autoCapture.error', { message: errorMessage(error) }, { turnId, severity: 'warn' })
           this.log(`auto-capture: ${errorMessage(error)}`)
         }
-        autoCaptureMs = performance.now() - captureStart
+        autoCaptureMs = this.clock.now() - captureStart
         logStore.record('companion', 'autoCapture.end', {
           ok: view !== null,
           autoCaptureMs: Math.round(autoCaptureMs),
@@ -1216,7 +1368,7 @@ export class SessionController {
           chars: sessionRulesBlock.length,
         }, { turnId, severity: 'info' })
       }
-      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, confirmMode, docsMode: sendDocsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
+      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, docsMode: sendDocsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
       const stats = promptStats(blocks)
       promptTextBytes = stats.textBytes
       imageBytes = stats.imageBytes
@@ -1231,22 +1383,43 @@ export class SessionController {
       }, { turnId, severity: 'debug' })
 
       this.sendStatus('thinking')
-      const run = runBlocks => runner.run(runBlocks, notification => {
-        if (firstEventMs === null) firstEventMs = Math.round(performance.now() - turnStart)
-        logStore.recordDshNotification(notification, turnId)
-        this.forwardNotification(notification, turnId, toolCalls, toolStarts, turnStats)
-      })
+      const run = async runBlocks => {
+        runtimeTurn.inFlight = true
+        runtimeTurn.acceptingModel = true
+        let result
+        try {
+          result = await runner.run(runBlocks, notification => {
+            if (firstEventMs === null) firstEventMs = Math.round(this.clock.now() - turnStart)
+            logStore.recordDshNotification(notification, turnId)
+            this.forwardNotification(notification, turnId, toolCalls, toolStarts, turnStats)
+          })
+        } finally {
+          runtimeTurn.inFlight = false
+          runtimeTurn.acceptingModel = false
+          this.#clearModelRequest(runtimeTurn)
+          // The transport may settle run() before the subprocess has exited.
+          // Keep the slot until the existing interrupt teardown has settled.
+          if (runtimeTurn.interrupt !== undefined) await runtimeTurn.interrupt.catch(() => {})
+        }
+        if (runtimeTurn.suspend !== undefined) throw new Error(MODEL_SUSPEND_MESSAGE)
+        if (this.stopRequested || this.shutdownSignal !== undefined) throw new Error('turn interrupted')
+        return result
+      }
       turnStats.userMessageSeen = false
       turnStats.docsModeSentInPrompt = sendDocsMode
       let result = await run(blocks)
-      // The runtime ended the turn on an error before any browser action: a
-      // reply that could not be parsed (typically a tool call with broken JSON
-      // arguments), a request that still failed in transit after the
-      // provider's own retries, or a model switch whose context compaction
-      // failed. Run once more in the same companion turn, re-arming this
-      // turn's conditional tools, instead of ending on an empty answer.
+      // The runtime ended the turn on an error: a reply that could not be
+      // parsed (typically a tool call with broken JSON arguments), a request
+      // that still failed in transit after the provider's own retries, or a
+      // model switch whose context compaction failed. Run once more in the
+      // same companion turn, re-arming this turn's conditional tools, instead
+      // of ending on an empty answer. Transport and compaction failures are
+      // rerun only before any browser action. A malformed reply is also safe
+      // to rerun after earlier calls: the tool call whose JSON broke never
+      // executed, and the calls before it are already committed results.
       const rerunCode = turnStats.endError?.code
-      if (ZERO_ACTION_RERUN_CODES.has(rerunCode) && toolCalls.size === 0 && !this.stopRequested && this.shutdownSignal === undefined) {
+      const midRunMalformed = rerunCode === 'MALFORMED_RESPONSE' && toolCalls.size > 0
+      if (ZERO_ACTION_RERUN_CODES.has(rerunCode) && (toolCalls.size === 0 || midRunMalformed) && !this.stopRequested && this.shutdownSignal === undefined) {
         // DSH commits the user message only after it prepares the request, and
         // a model-switch compaction failure happens while preparing it: then the
         // prompt never reached the session and is sent again as it was.
@@ -1257,6 +1430,7 @@ export class SessionController {
           reason: rerunCode === 'MALFORMED_RESPONSE' ? 'malformed-response' : 'request-failed',
           code: rerunCode,
           resend,
+          actions: toolCalls.size,
           ...(turnStats.endError.message === undefined ? {} : { message: turnStats.endError.message }),
         }, { turnId, severity: 'warn' })
         turnStats.endError = undefined
@@ -1264,9 +1438,11 @@ export class SessionController {
         turnStats.docsModeSentInPrompt = resend ? sendDocsMode : retryDocsMode
         // M2: re-arm with the CURRENT plan snapshot, not the turn-start one.
         const currentSeed = this.#currentPlanSeed()
-        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed: currentSeed, userPrompt: prompt, ...(diaryContext ? { diaryContext } : {}) })
-        const notice = rerunCode === 'MALFORMED_RESPONSE' ? MALFORMED_RETRY_NOTICE : REQUEST_RETRY_NOTICE
-        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, confirmMode, docsMode: retryDocsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
+        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed: currentSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}), ...(diaryContext ? { diaryContext } : {}) })
+        const notice = rerunCode === 'MALFORMED_RESPONSE'
+          ? (midRunMalformed ? MALFORMED_TOOL_RETRY_NOTICE : MALFORMED_RETRY_NOTICE)
+          : REQUEST_RETRY_NOTICE
+        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, docsMode: retryDocsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
       }
       // A run that still ended in a runtime error is a failed turn, never an
       // empty successful one.
@@ -1328,7 +1504,7 @@ export class SessionController {
       const finalText = deadTurn ? DEAD_TURN_TEXT : result.finalResponse
       const label = parseReportedLabel(finalText)
       const timings = {
-        totalMs: Math.round(performance.now() - turnStart),
+        ...elapsed(),
         autoCaptureMs: Math.round(autoCaptureMs),
         firstEventMs,
         toolCalls: toolCalls.size,
@@ -1390,12 +1566,17 @@ export class SessionController {
         // any kind clears this; only an answer while it is set may decide.
         this.pendingConfirmation = { action: confirm.action, target: confirm.target, turnId, sessionId: result.sessionId }
       }
+      if (this.turnResolvedEffort !== undefined && (label === 'partial' || label === 'blocked')) {
+        this.effortCarry = { effort: this.turnResolvedEffort, reason: label }
+      } else {
+        this.effortCarry = null
+      }
       ending = { outcome: 'done', sessionId: result.sessionId, label, usage, timings, marathon: planMode, planOutcome: plan?.outcome ?? null, deadTurn, endedIncomplete: this.watchEndedIncomplete, ...(help === undefined ? {} : { help }), ...(confirm === undefined ? {} : { confirm }) }
       diaryFinalizeArgs = { outcome: 'done', finalText, help, confirm, deadTurn }
     } catch (error) {
-      const message = errorMessage(error)
+      const message = runtimeTurn.suspend === undefined ? errorMessage(error) : MODEL_SUSPEND_MESSAGE
       const timings = {
-        totalMs: Math.round(performance.now() - turnStart),
+        ...elapsed(),
         autoCaptureMs: Math.round(autoCaptureMs),
         firstEventMs,
         toolCalls: toolCalls.size,
@@ -1413,7 +1594,7 @@ export class SessionController {
         logStore.record('companion', 'turn.stop.done', {
           turnId,
           sessionId: current?.resumeSessionId ?? current?.sessionId,
-          elapsedMs: Math.round(performance.now() - turnStart),
+          elapsedMs: Math.round(this.clock.now() - turnStart),
         }, { turnId, severity: 'info' })
         // log-store.turnEnd() records the TURN_STOPPED signal for aborted turns.
         const watch = this.#finishWatch({ outcome: 'stopped', label })
@@ -1431,6 +1612,9 @@ export class SessionController {
           watch,
         })
         this.sendStatus('idle')
+        if (this.turnResolvedEffort !== undefined) {
+          this.effortCarry = { effort: this.turnResolvedEffort, reason: 'aborted' }
+        }
         ending = { outcome: 'stopped', sessionId: sessionId ?? null, label, usage, timings, marathon: planMode, endedIncomplete: this.watchEndedIncomplete }
       } else if (this.shutdownSignal !== undefined) {
         // The companion is shutting down: the runtime exit is expected.
@@ -1441,14 +1625,19 @@ export class SessionController {
         this.publish({ v: PROTOCOL_VERSION, type: 'chat.stopped', turnId, reason: 'shutdown', message: shutdownMessage, timings, usage, watch })
         ending = { outcome: 'stopped', sessionId: current?.sessionId ?? current?.resumeSessionId ?? null, label, usage, timings, marathon: planMode, endedIncomplete: this.watchEndedIncomplete }
       } else {
-        logStore.error(message, { turnId, code: 'TURN_ERROR' })
+        const suspend = runtimeTurn.suspend ?? {}
+        logStore.error(message, { turnId, code: suspend.code ?? 'TURN_ERROR' })
         const watch = this.#finishWatch({ outcome: 'error', label })
-        logStore.turnEnd(turnId, { ok: false, error: message, timings, usage, label, watch })
-        this.publish({ v: PROTOCOL_VERSION, type: 'chat.error', message, recoverable: true, watch })
+        logStore.turnEnd(turnId, { ok: false, ...suspend, error: message, timings, usage, label, watch })
+        this.publish({ v: PROTOCOL_VERSION, type: 'chat.error', ...suspend, message, recoverable: true, timings, watch })
         this.sendStatus('error')
-        ending = { outcome: 'error', error: message, label, usage, timings, marathon: planMode, endedIncomplete: this.watchEndedIncomplete }
+        ending = { outcome: 'error', ...suspend, error: message, label, usage, timings, marathon: planMode, endedIncomplete: this.watchEndedIncomplete }
       }
     } finally {
+      runtimeTurn.acceptingModel = false
+      this.#clearModelRequest(runtimeTurn)
+      if (runtimeTurn.interrupt !== undefined) await runtimeTurn.interrupt.catch(() => {})
+      this.runtimeTurn = undefined
       this.#notify('turnEnded', { turnId, ...ending })
       this.running = false
       this.stopRequested = false
@@ -1513,6 +1702,12 @@ export class SessionController {
     const event = params.event
     if (!isRecord(event)) return
     const data = isRecord(event.data) ? event.data : {}
+    const runtimeTurn = this.runtimeTurn?.turnId === turnId ? this.runtimeTurn : undefined
+    if (runtimeTurn !== undefined) {
+      if (event.type === 'turn/start' && runtimeTurn.inFlight) runtimeTurn.acceptingModel = true
+      if (event.type === 'turn/end' || event.type === 'tool/call') this.#clearModelRequest(runtimeTurn)
+      if (event.type === 'turn/end') runtimeTurn.acceptingModel = false
+    }
 
     if (event.type === 'turn/end') {
       this.noteOutcome(data)
@@ -1530,6 +1725,7 @@ export class SessionController {
     }
     if (event.type === 'compaction/summary') {
       this.docsGuidanceSentSessionId = null
+      this.effortCarry = null
       return
     }
     if (event.type === 'user/message') {
@@ -1562,7 +1758,7 @@ export class SessionController {
       const callId = typeof data.callId === 'string' ? data.callId : undefined
       if (callId !== undefined) {
         toolCalls.add(callId)
-        toolStarts.set(callId, performance.now())
+        toolStarts.set(callId, this.clock.now())
       }
       let args = data.arguments
       if (typeof args === 'string') {
@@ -1595,21 +1791,37 @@ export class SessionController {
           : isRecord(raw[0]) && typeof raw[0].toolCallId === 'string' ? raw[0].toolCallId : undefined
       const text = extractToolResultText(blocks)
       const isError = message.isError === true || (isRecord(raw[0]) && raw[0].isError === true)
+      // Durable executor facts outrank page/model prose. Null meta is the SDK
+      // projection for no evidence; a present malformed envelope must not fall
+      // back to text or turn into positive progress downstream.
+      const evidenceValue = isRecord(data.meta)
+        ? Object.hasOwn(data.meta, 'browserEvidence') ? data.meta.browserEvidence ?? null : undefined
+        : data.meta == null ? undefined : null
+      const normalized = normalizeBrowserEvidence(evidenceValue)
+      const outcome = browserEvidenceOutcome(evidenceValue)
+      const evidenceFields = normalized.state === 'absent' ? {} : {
+        browserEvidence: normalized.state === 'valid' ? normalized.evidence : { version: 1, invalid: true },
+      }
+      const failed = isError || (outcome.state === 'absent'
+        ? BATCH_FAILED_RESULT.test(text) || /^refused [A-Z_]+:/u.test(text)
+        : outcome.failed)
       if (text.includes('<docs_mode>') && typeof rootSessionId === 'string' && rootSessionId.length > 0) {
         this.docsGuidanceSentSessionId = rootSessionId
       }
-      if (isError || /^refused [A-Z_]+:/u.test(text)) turnStats.failedCalls += 1
+      if (failed) turnStats.failedCalls += 1
+      const ok = !failed
       const started = callId ? toolStarts.get(callId) : undefined
-      const durationMs = started === undefined ? undefined : Math.round(performance.now() - started)
+      const durationMs = started === undefined ? undefined : Math.round(this.clock.now() - started)
       if (callId) toolStarts.delete(callId)
-      this.logStore.toolResult(turnId, { callId, ok: !isError, text, durationMs })
-      this.diaryCollector.noteToolResult({ ok: !isError, text })
+      this.logStore.toolResult(turnId, { callId, ok, text, durationMs, ...evidenceFields })
+      this.diaryCollector.noteToolResult({ ok, text })
       this.publish({
         v: PROTOCOL_VERSION,
         type: 'chat.tool_result',
         callId,
-        ok: !isError,
+        ok,
         text,
+        ...evidenceFields,
       })
       this.sendStatus('thinking')
     }
@@ -1761,13 +1973,18 @@ function extractReasoningText(data) {
 
 const MALFORMED_RETRY_NOTICE = 'Automatic notice, not a new request: your previous reply could not be parsed (a tool call with malformed JSON arguments), so nothing was executed and the browser is unchanged. Continue the request above now, and send every tool call with valid JSON arguments.'
 
+const MALFORMED_TOOL_RETRY_NOTICE = 'Automatic notice, not a new request: the last tool call in your previous reply had malformed JSON arguments, so that call did not execute and the browser is unchanged by it. The calls before it already ran and their results are above; do not repeat them. Continue the request above from where it stopped, and send every tool call with valid JSON arguments.'
+
 const REQUEST_RETRY_NOTICE = 'Automatic notice, not a new request: the model request for the request above failed before any reply, so nothing was executed and the browser is unchanged. Continue the request above now.'
 
 /**
- * Runtime turn errors that are rerun once when no browser action ran: an
- * unparseable reply, a request that still failed in transit after the
- * provider retry policy, and a model switch whose context compaction failed
- * (the user resending the same prompt recovered it in the field).
+ * Runtime turn errors that are rerun once in the same turn: an unparseable
+ * reply, a request that still failed in transit after the provider retry
+ * policy, and a model switch whose context compaction failed (the user
+ * resending the same prompt recovered it in the field). Transport and
+ * compaction failures are retried before any browser action; a malformed
+ * reply is also retried after earlier calls, because the tool call whose JSON
+ * broke never executed and the calls before it are already committed.
  */
 export const ZERO_ACTION_RERUN_CODES = new Set(['MALFORMED_RESPONSE', 'TRANSPORT', 'MODEL_SWITCH_COMPACTION_FAILED'])
 

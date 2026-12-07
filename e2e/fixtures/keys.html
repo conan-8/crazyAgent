@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Keys fixture</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; }
+  #pad { width: 320px; height: 80px; font-size: 16px; }
+  #target { margin-top: 12px; padding: 8px 16px; font-size: 16px; }
+  #log { margin-top: 16px; font-family: ui-monospace, monospace; font-size: 13px; white-space: pre; }
+</style>
+</head>
+<body>
+<h1>Keys fixture</h1>
+<p>Records trusted keydown/keyup and click modifier state for the key-hold gate.</p>
+<textarea id="pad" aria-label="Key pad"></textarea>
+<div>
+  <button id="target" type="button">Target</button>
+</div>
+<div id="log" aria-live="off"></div>
+<script>
+  window.__keyLog = []
+  window.__clickLog = []
+  window.__pressedCodes = new Set()
+  window.__gameState = { moves: 0, intakeMoves: 0 }
+
+  const push = (event, type) => {
+    if (type === 'keydown') window.__pressedCodes.add(event.code)
+    else window.__pressedCodes.delete(event.code)
+    // A game-style consumer uses actual key transitions, not event.shiftKey.
+    // A modifiers mask without Shift keydown must not activate intake.
+    if (type === 'keydown' && event.code === 'KeyA') {
+      window.__gameState.moves += 1
+      if (window.__pressedCodes.has('ShiftLeft')) window.__gameState.intakeMoves += 1
+    }
+    window.__keyLog.push({
+      type,
+      key: event.key,
+      code: event.code,
+      isTrusted: event.isTrusted,
+      downCodes: [...window.__pressedCodes],
+      repeat: event.repeat === true,
+      t: event.timeStamp,
+      shift: event.shiftKey === true,
+      ctrl: event.ctrlKey === true,
+      alt: event.altKey === true,
+      meta: event.metaKey === true,
+    })
+  }
+
+  window.addEventListener('keydown', event => push(event, 'keydown'), true)
+  window.addEventListener('keyup', event => push(event, 'keyup'), true)
+
+  document.getElementById('target').addEventListener('click', event => {
+    window.__clickLog.push({
+      t: event.timeStamp,
+      isTrusted: event.isTrusted,
+      shift: event.shiftKey === true,
+      ctrl: event.ctrlKey === true,
+      alt: event.altKey === true,
+      meta: event.metaKey === true,
+    })
+    document.getElementById('log').textContent = `clicks: ${window.__clickLog.length}`
+  })
+
+  window.__resetKeyLog = () => {
+    if (window.__pressedCodes.size > 0) throw new Error(`Keys still down: ${[...window.__pressedCodes].join(', ')}`)
+    window.__keyLog = []
+    window.__clickLog = []
+    window.__gameState = { moves: 0, intakeMoves: 0 }
+    document.getElementById('pad').value = ''
+    document.getElementById('log').textContent = ''
+    return true
+  }
+
+  document.getElementById('pad').focus()
+</script>
+</body>
+</html>

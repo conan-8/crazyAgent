@@ -45,6 +45,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { connectCdp, listTargets, startEdge } from './model-eval.mjs'
+import { captureSourceIdentity } from '../companion/source-identity.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const FIXTURES_DIR = join(ROOT, 'e2e', 'fixtures')
@@ -69,6 +70,7 @@ const nowIso = () => new Date().toISOString()
 const SUITES = [
   { name: 'find', script: 'edge-find-e2e.mjs', class: 'attach', timeoutS: 180, note: 'RESOLVED 2026-11-16: window-size dependent, not a race — headless default 800x600 gives a 516px viewport and the labelled control sits at top 520 (below the fold; viewport-scoped labelling skips it by design). Suite now pins a 1280x900 page viewport via CDP Emulation; green at 800x600/1280x720/1280x900. Evidence: e2e/baselines/2026-11-16T09-40-02-000Z-q5-find-label-diagnosis.json' },
   { name: 'expect', script: 'edge-expect-e2e.mjs', class: 'attach', timeoutS: 180 },
+  { name: 'keys', script: 'edge-keys-e2e.mjs', class: 'attach', timeoutS: 180, needsTab: 'keys.html' },
   { name: 'table', script: 'edge-table-e2e.mjs', class: 'attach', timeoutS: 180 },
   { name: 'work', script: 'edge-work-e2e.mjs', class: 'attach', timeoutS: 240 },
   { name: 'chat', script: 'edge-chat-e2e.mjs', class: 'attach', timeoutS: 180 },
@@ -78,6 +80,7 @@ const SUITES = [
   { name: 'advanced', script: 'edge-advanced-e2e.mjs', class: 'attach', timeoutS: 180, fixedFixturePort: 17872, needsTab: 'advanced.html' },
   { name: 'clipboard', script: 'edge-clipboard-e2e.mjs', class: 'attach', timeoutS: 240, experimental: true, note: 'system-clipboard paths need a real panel; suite SKIPs them when unavailable' },
   { name: 'background', script: 'edge-background-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180 },
+  { name: 'panel-eviction', script: 'edge-panel-eviction-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180, note: 'two real app tabs, owned Bridge; page-observed cancellation during trusted input, not native sidebar/model acceptance' },
   { name: 'drag', script: 'edge-drag-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 300, env: { HEADLESS: '1' } },
   { name: 'cursor', script: 'edge-cursor-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180 },
   { name: 'region', script: 'edge-region-e2e.mjs', class: 'self', mode: 'headless', timeoutS: 180, env: { HEADLESS: '1' }, note: 'fixture evidence for region-capture pixels on a Docs-like canvas; not Google Docs acceptance' },
@@ -321,6 +324,17 @@ function parseCli(argv) {
   for (const name of [...options.only, ...options.skip]) {
     if (!known.has(name)) throw new Error(`unknown suite: ${name} (see --list)`)
   }
+  for (const name of options.only) {
+    const excluded = EXCLUDED.find(suite => suite.name === name)
+    if (excluded) {
+      throw new Error(`excluded suite ${name}: run scripts/edge-${name}-e2e.mjs directly after reviewing its requirements; --headed does not enable excluded suites. ${excluded.reason}`)
+    }
+  }
+  options.selected = SUITES.filter(suite =>
+    (options.only.length === 0 || options.only.includes(suite.name)) && !options.skip.includes(suite.name))
+  if (!options.help && !options.list && options.selected.length === 0) {
+    throw new Error('no suites selected; review --only/--skip (see --list)')
+  }
   return options
 }
 
@@ -334,6 +348,9 @@ Runs the headless-capable edge-*-e2e suites against one isolated Edge and a
 fixture server (17872 when free, else a free port). Self-launching suites get
 their own free CDP ports. Prints one table; exit 1 on any non-experimental
 failure. Never touches the running service, port 9233, or the docs profile.
+Explicit excluded suites and empty selections are errors before startup.
+Excluded suites require a direct invocation after reviewing their requirements;
+--headed only changes the window mode of supported suites.
 `)
 }
 
@@ -366,6 +383,7 @@ async function main() {
   let edge = null
   let cdpPort = null
   const startedAt = nowIso()
+  const sourceIdentity = captureSourceIdentity(ROOT) // start snapshot, not loaded-extension identity
 
   try {
     fixtureServer = await startFixtureServer()
@@ -400,9 +418,7 @@ async function main() {
     await edge.browser.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadsDir, eventsEnabled: false })
     process.stdout.write(`isolated Edge: CDP http://127.0.0.1:${cdpPort} (pid ${edge.child.pid}, ${options.headed ? 'headed' : 'headless'})\n\n`)
 
-    const selected = SUITES.filter(suite =>
-      (options.only.length === 0 || options.only.includes(suite.name)) && !options.skip.includes(suite.name))
-    for (const spec of selected) {
+    for (const spec of options.selected) {
       if (spec.fixedFixturePort && fixtureServer.port !== spec.fixedFixturePort) {
         const reason = `hardcodes fixture port ${spec.fixedFixturePort}, which is held by another server (runner used ${fixtureServer.port})`
         results.push({ name: spec.name, class: spec.class, mode: spec.class === 'attach' ? (options.headed ? 'headed' : 'headless') : (spec.mode ?? 'headless'), result: 'SKIP', cases: 0, wallMs: 0, note: reason })
@@ -475,6 +491,9 @@ async function main() {
     writeFileSync(options.json, `${JSON.stringify({
       startedAt,
       finishedAt: nowIso(),
+      sourceIdentity,
+      node: process.version,
+      browser: edge?.version?.Browser ?? null,
       headless: !options.headed,
       fixturePort: fixtureServer?.port ?? null,
       cdpPort,

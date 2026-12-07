@@ -31,6 +31,18 @@ After real work, replace the COMPLETE list with the latest returned revision. Up
 If genuinely blocked after real attempts, mark the affected item blocked with the reason. If user input is needed, call browser_plan with the unchanged complete list and user_input_needed:true, then ask the user. Finish only when every item is completed or blocked, or report remaining work honestly after the bounded harness nudges.
 </marathon_mode>`
 
+/**
+ * B10: sent only on a non-marathon turn in a chat whose history already holds
+ * browser_plan calls, because the switch was turned off mid-session. The
+ * conversation keeps the old plan calls, so without this note the model calls a
+ * tool that is no longer registered (`unknown tool "browser_plan"`, 2026-12-03
+ * Turn 8). Conditional per-turn text outside the 17,100-character core+Docs
+ * ceiling, with its own 400-character ceiling.
+ */
+export const MARATHON_OFF_NOTE = `<marathon_off>
+Marathon mode is off for this chat: browser_plan is no longer available, even though earlier turns in this conversation used it. Do not call browser_plan; continue with the ordinary browser tools and answer normally.
+</marathon_off>`
+
 const PLAN_ITEM_STATUSES = new Set(['pending', 'in_progress', 'completed', 'blocked'])
 
 /**
@@ -149,12 +161,15 @@ export function formatViewText(view) {
   const tab = view.tab
   const viewport = view.viewport ?? {}
   const scroll = view.scroll ?? {}
-  const image = view.image ?? {}
+  const image = view.image
+  const hasImageSize = Number.isFinite(image?.width) && image.width > 0
+    && Number.isFinite(image?.height) && image.height > 0
   const lines = [
     '<current_view>',
     `tab ${tab.id ?? '?'} ${JSON.stringify(tab.title ?? '')} ${tab.url ?? ''}`,
-    `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css; image ${image.width ?? '?'}x${image.height ?? '?'} px`
-      + (Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : ''),
+    `viewport ${viewport.width ?? '?'}x${viewport.height ?? '?'} css`
+      + (hasImageSize ? `; image ${image.width}x${image.height} px` : '')
+      + (hasImageSize && Number.isFinite(image.cssPerImagePixel) ? `; css/imagePx ${Number(image.cssPerImagePixel).toFixed(3)}` : ''),
     `scroll ${scroll.container ?? 'document'} y=${Math.round(Number(scroll.y) || 0)}/${Math.round(Number(scroll.maxY) || 0)}; at_top=${Boolean(scroll.atTop)} at_bottom=${Boolean(scroll.atBottom)}`,
   ]
   const surfaces = Array.isArray(view.surfaces) ? view.surfaces : []
@@ -202,7 +217,7 @@ export const AUTO_CAPTURE_NOTE = '[Automatic screenshot of the current tab, take
  * @param {string} text
  * @param {Date} now
  * @param {Array<{mimeType: string, data: string}>} images
- * @param {{planMode?: boolean, confirmMode?: boolean, docsMode?: boolean, diaryBlock?: string, sessionRulesBlock?: string, marathon?: {seed?: unknown}}} [options]
+ * @param {{planMode?: boolean, marathonOff?: boolean, confirmMode?: boolean, docsMode?: boolean, diaryBlock?: string, sessionRulesBlock?: string, marathon?: {seed?: unknown}}} [options]
  * @returns {Array<Record<string, unknown>>}
  */
 export function buildPromptBlocks(view, text, now = new Date(), images = [], options = {}) {
@@ -210,12 +225,13 @@ export function buildPromptBlocks(view, text, now = new Date(), images = [], opt
     ? `${formatViewText(view)}\n(No screenshot is attached for this turn. Use browser_screenshot if you need to see the page.)`
     : formatViewText(view)
   const planGuidance = options.planMode === true ? `\n\n${marathonModeBlock(options.marathon?.seed)}` : ''
+  const marathonOffGuidance = options.planMode !== true && options.marathonOff === true ? `\n\n${MARATHON_OFF_NOTE}` : ''
   const confirmGuidance = options.confirmMode === true ? `\n\n${CONFIRM_MODE_GUIDANCE}` : ''
   const docsGuidance = options.docsMode === true ? `\n\n${DOCS_MODE_GUIDANCE}` : ''
   const diaryGuidance = typeof options.diaryBlock === 'string' && options.diaryBlock.length > 0 ? `\n\n${options.diaryBlock}` : ''
   const sessionRulesGuidance = typeof options.sessionRulesBlock === 'string' && options.sessionRulesBlock.length > 0 ? `\n\n${options.sessionRulesBlock}` : ''
   /** @type {Array<Record<string, unknown>>} */
-  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
+  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${marathonOffGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
   for (const image of images) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
   if (typeof view?.image?.data === 'string' && view.image.data.length > 0 && typeof view.image.mimeType === 'string') {
     blocks.push({ type: 'text', text: AUTO_CAPTURE_NOTE })

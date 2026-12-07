@@ -7,12 +7,118 @@
  * maxNavigationRepeats; three consecutive failed Docs replacement attempts
  * open the DOCS_FAILURE_CIRCUIT for the rest of the turn. Fingerprints reset
  * with the session/user-message turn; internal continuation notices never
- * reset them. toolResultText flattens a durable tool result for the circuit's
- * docs.status readback; noProgressResultText is the shared NO VISIBLE CHANGE
- * marker the watch ledger uses for its NO_EFFECT signal.
+ * reset them. An effectful mutation also restarts the observation series, so a
+ * long turn can keep watching a page that keeps changing. Browser accounting
+ * uses bounded executor evidence, never model-facing prose. toolResultText and
+ * noProgressResultText remain for existing consumers without that evidence.
  */
 
 import { isRecord, normalizeKeyChord } from './validate.js'
+
+const EVIDENCE_STATES = new Set(['changed', 'unchanged', 'unknown'])
+const ACTION_STATUSES = new Set([
+  'changed', 'unchanged', 'unknown', 'completed', 'already_applied', 'applied',
+  'verified', 'unverified', 'unattempted', 'partial', 'failed', 'font_missing',
+  'replaced_text', 'removed_text', 'renamed', 'selected',
+])
+const FAILED_STATUSES = new Set(['partial', 'failed', 'font_missing'])
+const OK_STATUSES = new Set(['completed', 'already_applied', 'applied', 'verified', 'replaced_text', 'removed_text', 'renamed', 'selected'])
+const FACT_KEYS = new Set(['attempted', 'ok', 'mutationPossible', 'observed', 'status', 'code', 'moved'])
+const EVIDENCE_MAX_STEPS = 200
+
+/** Validate a closed, text-free evidence shape. Missing is not malformed/unknown. */
+export function normalizeBrowserEvidence(value) {
+  if (value === undefined) return { state: 'absent' }
+  const malformed = { state: 'malformed' }
+  if (!isRecord(value) || value.version !== 1
+    || Object.keys(value).some(key => !['version', 'action', 'steps'].includes(key))) return malformed
+  const facts = input => {
+    if (!isRecord(input) || Object.keys(input).some(key => !FACT_KEYS.has(key))
+      || !EVIDENCE_STATES.has(input.observed)) return undefined
+    const out = { observed: input.observed }
+    for (const key of ['attempted', 'ok', 'mutationPossible', 'moved']) {
+      if (!Object.hasOwn(input, key)) continue
+      if (typeof input[key] !== 'boolean' && input[key] !== null) return undefined
+      out[key] = input[key]
+    }
+    if (Object.hasOwn(input, 'status')) {
+      if (!ACTION_STATUSES.has(input.status)) return undefined
+      out.status = input.status
+    }
+    if (Object.hasOwn(input, 'code')) {
+      if (typeof input.code !== 'string' || !/^[A-Z][A-Z0-9_]{1,79}$/u.test(input.code)) return undefined
+      out.code = input.code
+    }
+    return out
+  }
+  const action = facts(value.action)
+  if (!action) return malformed
+  const evidence = { version: 1, action }
+  if (Object.hasOwn(value, 'steps')) {
+    if (!Array.isArray(value.steps) || value.steps.length === 0 || value.steps.length > EVIDENCE_MAX_STEPS) return malformed
+    const steps = value.steps.map(facts)
+    if (steps.some(step => !step)) return malformed
+    evidence.steps = steps
+  }
+  return { state: 'valid', evidence }
+}
+
+/** Pick executor facts only: no labels, page text, expectation verdicts or images. */
+export function browserResultEvidence(result) {
+  const facts = raw => {
+    if (!isRecord(raw)) return null
+    const outcome = isRecord(raw.outcome) ? raw.outcome : {}
+    const out = { observed: 'unknown' }
+    for (const key of ['attempted', 'ok', 'mutationPossible']) {
+      if (Object.hasOwn(outcome, key)) out[key] = outcome[key]
+      else if (Object.hasOwn(raw, key)) out[key] = raw[key]
+    }
+    const status = raw.docs?.status ?? raw.table?.status ?? raw.drag?.status ?? raw.roleClick?.status ?? outcome.status ?? raw.status
+    if (status !== undefined) out.status = status
+    const code = raw.refused?.code ?? raw.error?.code ?? outcome.error?.code ?? raw.docs?.failure?.code ?? raw.table?.failure?.code ?? raw.roleClick?.failure?.code ?? raw.code
+    if (code !== undefined) out.code = code
+    if (raw.refused !== undefined) out.ok = false
+    if (raw.batch?.ok !== undefined) out.ok = raw.batch.ok
+    if (Object.hasOwn(raw, 'observed')) out.observed = raw.observed
+    else if (raw.typed?.verified === false || raw.typed?.measured === 'none' || raw.drag?.status === 'unknown') out.observed = 'unknown'
+    else if (typeof raw.changed === 'boolean') out.observed = raw.changed ? 'changed' : 'unchanged'
+    // Scroll displacement is measured independently of screenshot/page text.
+    if (raw.op === 'scroll' && Number.isFinite(raw.moved?.dx) && Number.isFinite(raw.moved?.dy)) {
+      out.moved = Math.abs(raw.moved.dx) >= 1 || Math.abs(raw.moved.dy) >= 1
+      if (!Object.hasOwn(raw, 'observed')) out.observed = out.moved ? 'changed' : 'unchanged'
+    }
+    return out
+  }
+  const evidence = { version: 1, action: facts(result) }
+  const steps = result?.actions ?? result?.docs?.results ?? result?.table?.results ?? result?.points
+  if (steps !== undefined) {
+    // Do not truncate: dropping a failed/unknown tail could manufacture progress.
+    evidence.steps = Array.isArray(steps) && steps.length <= EVIDENCE_MAX_STEPS ? steps.map(facts) : null
+  }
+  const normalized = normalizeBrowserEvidence(evidence)
+  // A present invalid envelope must never fall back to prose or look absent.
+  return normalized.state === 'valid' ? normalized.evidence : { version: 1, invalid: true }
+}
+
+/** Process evidence, not task success. Failure and measured change are independent. */
+export function browserEvidenceOutcome(value) {
+  const normalized = normalizeBrowserEvidence(value)
+  if (normalized.state !== 'valid') return { state: normalized.state, failed: false, effectful: false, noEffect: false, observed: 'unknown' }
+  const { action, steps = [] } = normalized.evidence
+  const failed = [action, ...steps].some(item => item.ok === false || item.code !== undefined || FAILED_STATUSES.has(item.status))
+  const observed = action.observed !== 'unknown' ? action.observed
+    : steps.length > 0 && steps.some(item => item.observed === 'changed') ? 'changed'
+      : steps.length > 0 && steps.every(item => item.observed === 'unchanged') ? 'unchanged' : 'unknown'
+  const blocked = action.attempted === false || action.mutationPossible === false
+  return {
+    state: 'valid', failed, observed,
+    actionOk: failed ? false : action.ok === true || OK_STATUSES.has(action.status) ? true : null,
+    effectful: !failed && !blocked && observed === 'changed',
+    noEffect: blocked || observed === 'unchanged',
+    moved: action.moved === true,
+    code: action.code ?? steps.find(item => item.code !== undefined)?.code,
+  }
+}
 
 /**
  * Canonical JSON for a tool-call fingerprint. Object keys are sorted so
@@ -71,6 +177,10 @@ function isObservationCall(toolName, args) {
  */
 function isNavigationKeyCall(toolName, args) {
   if (toolName !== 'browser_press_key' || !isRecord(args)) return false
+  // A held, repeated, or explicitly down/up key is not plain caret movement:
+  // it can edit the page, so it keeps the strict repeat allowance.
+  if (args.hold_ms !== undefined || args.repeat !== undefined) return false
+  if (args.action !== undefined && args.action !== 'press') return false
   try {
     const normalized = normalizeKeyChord(args.key, args.modifiers)
     return NAVIGATION_KEYS.has(normalized.key)
@@ -176,7 +286,7 @@ function createCallGuard(options) {
         throw new Error(`LOOP_DETECTED — the same Google Docs replacement was already attempted ${limit} times this turn without progress. Do not switch replacement tools, batching modes, or targets. Stop and report the requested edit as blocked.`)
       }
       throw new Error(observation
-        ? `LOOP_DETECTED — ${toolName} was already called ${limit} times this turn with identical arguments and the page still shows nothing new. Change what you are looking for: pass different arguments (a different detail, offset, or wait condition), scroll or switch to the right tab first, or act on the page instead of observing it again.`
+        ? `LOOP_DETECTED — ${toolName} was already called ${limit} times this turn with identical arguments. Repeating the same observation cannot produce new information: pass different arguments (a different detail, offset, or wait condition), scroll or switch to the right tab first, or act on the page instead of observing it again.`
         : `LOOP_DETECTED — ${toolName} was already called ${limit} times this turn with identical arguments, and repeating it did not help. Change the arguments or approach (different label/point/strategy), read the page, or answer with what you have.`)
     }
     if (docsReplacementCall(toolName, args) && docsFailures >= 3) {
@@ -186,29 +296,21 @@ function createCallGuard(options) {
   }
 
   const endCall = (toolName, args, error, result) => {
-    const record = isRecord(args) ? args : {}
-    const edits = Array.isArray(record.edits) ? record.edits : []
-    const manyAction = toolName === 'browser_docs_replace' && edits.length > 1 ? 'replace_many'
-      : toolName === 'browser_docs_format' && (edits.length > 1 || edits.some(edit => isRecord(edit)
-        && (edit.occurrence !== undefined || edit.color !== undefined || edit.highlight !== undefined))) ? 'format_many' : undefined
-    const docsAction = result?.docs?.action ?? manyAction
-    const docsStatus = result?.docs?.status ?? /(?:^|\n)docs\.status=([^\s]+)/u.exec(toolResultText(result))?.[1]
-    const incompleteBatch = (docsAction === 'replace_many' && docsStatus !== 'completed')
-      || (docsAction === 'format_many' && docsStatus !== 'completed' && docsStatus !== 'already_applied')
-    if (!isObservationCall(toolName, args)) lastMutationSucceeded = !error && !incompleteBatch
-    if (toolName === 'browser_scroll' && !error) {
-      const movedMatch = /moved dx=(-?\d+) dy=(-?\d+)/u.exec(toolResultText(result))
-      if (movedMatch && (Math.abs(Number(movedMatch[1])) >= 1 || Math.abs(Number(movedMatch[2])) >= 1)) {
-        const semantic = semanticCall(toolName, args)
-        mutationFingerprints.delete(`${semantic.toolName}\u0000${canonicalJson(semantic.args)}`)
-      }
+    const evidence = browserEvidenceOutcome(result?.structuredContent?.browserEvidence)
+    const browser = toolName.startsWith('browser_')
+    // No metadata on an older/fake browser result is not evidence of progress.
+    // Nonbrowser controls retain their existing success handling.
+    const effectful = !error && (browser ? evidence.effectful : true)
+    if (!isObservationCall(toolName, args)) lastMutationSucceeded = effectful
+    if (!isObservationCall(toolName, args) && effectful) observationFingerprints = new Map()
+    if (toolName === 'browser_scroll' && effectful && evidence.moved) {
+      const semantic = semanticCall(toolName, args)
+      mutationFingerprints.delete(`${semantic.toolName}\u0000${canonicalJson(semantic.args)}`)
     }
     if (!docsReplacementCall(toolName, args)) return
-    if (!error && !incompleteBatch) {
-      docsFailures = 0
-      return
-    }
-    docsFailures += 1
+    if (error || evidence.failed) docsFailures += 1
+    else if (evidence.actionOk === true) docsFailures = 0
+    // Unknown/malformed evidence neither increments nor clears the circuit.
   }
 
   return { setTurn, beginCall, endCall }
@@ -234,11 +336,9 @@ function toolResultText(message) {
 }
 
 /**
- * V2 (§3.3): the shared no-progress marker test on a result's plain text. An ok
- * action whose text matches `NO VISIBLE CHANGE` made no effect on the page. The
- * watch ledger uses it for the NO_EFFECT signal and effectful recovery;
- * re-exported from lib/index.js so the companion and the package agree by
- * construction.
+ * Legacy watch-ledger no-progress marker. This is not executor evidence: page
+ * text and mixed batches can contain the marker. Keep existing consumers until
+ * DSH exposes canonical MCP evidence durably; repeat guards never use it.
  * @param {unknown} text
  * @returns {boolean}
  */

@@ -1,0 +1,238 @@
+{
+  "startedAt": "2026-12-07T13:35:43.114Z",
+  "finishedAt": "2026-12-07T13:40:54.784Z",
+  "sourceIdentity": {
+    "kind": "source-tree",
+    "scope": "crazyagent-source-v1",
+    "algorithm": "sha256",
+    "capturedAt": "2026-12-07T13:35:43.114Z",
+    "state": "complete",
+    "fingerprint": "d6acd3d0e408f81de335b8b38766ab8087a18765d7108b53b3c70fa5e6a81e45",
+    "reason": null,
+    "files": 455,
+    "symlinks": 0,
+    "bytes": 8049236,
+    "node": "v24.18.0",
+    "git": {
+      "state": "complete",
+      "commit": "5c6ee155477b00f9d49cb1ddacf66cc6f4bf5d53",
+      "dirty": true
+    }
+  },
+  "node": "v24.18.0",
+  "browser": "Edg/157.0.4341.46",
+  "headless": true,
+  "fixturePort": 17872,
+  "cdpPort": 41293,
+  "results": [
+    {
+      "name": "find",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 8,
+      "wallMs": 8407,
+      "exitCode": 0,
+      "note": "RESOLVED 2026-11-16: window-size dependent, not a race — headless default 800x600 gives a 516px viewport and the labelled control sits at top 520 (below the fold; viewport-scoped labelling skips it by design). Suite now pins a 1280x900 page viewport via CDP Emulation; green at 800x600/1280x720/1280x900. Evidence: e2e/baselines/2026-11-16T09-40-02-000Z-q5-find-label-diagnosis.json",
+      "stdoutTail": "PASS S4b virtualized DOM-recycling feed scroll+reveal lands with needle visible in viewport | PASS canvas auto-view retains a full labelled screenshot | ALL FIND AND AUTO-VIEW CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "expect",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 16,
+      "wallMs": 12953,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS click text_landed pre-existing stays unverified | PASS click text_landed unknown after navigating away (independent URL read) | ALL EXPECT CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "keys",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 8,
+      "wallMs": 9273,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS a held ctrl cannot close the tab with a later plain w | PASS ending the turn releases a key that was still held (page-observed) | ALL KEY HOLD CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "table",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 3,
+      "wallMs": 3410,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS read-only target rejects the complete write before input | PASS 14-cell trusted write — all values and formulas committed; all 7 names preserved | ALL TABLE CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "work",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 31,
+      "wallMs": 40658,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS named punctuation keys — Period and Colon | PASS destroyed-frame click — result (clean result), no null-scroll crash | ALL WORK CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "chat",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 6,
+      "wallMs": 10153,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS synthetic image paste observes one insertion and never doubles through drop | PASS stale region error names the source view that fits the coordinates | PASS beforeinput-driven rich-text composer types multiline via trusted input, hides placeholder, and sends cleanly",
+      "mode": "headless"
+    },
+    {
+      "name": "dialog",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 6,
+      "wallMs": 10996,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS unintended beforeunload fails closed and dismissal stays on the page | PASS intended navigate auto-accepts beforeunload and completes | ALL DIALOG CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "files",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 14,
+      "wallMs": 9818,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS exact-name upload reached an iframe input | PASS cross-origin frame 23 (http://localhost:36133/frame-files.html) fails closed with UPLOAD_FRAME_UNSUPPORTED; tab-level CDP DOM saw 0 marked nodes and the page assigned nothing | ALL FILE TRANSFER CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "canvas",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 14,
+      "wallMs": 11463,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS canvas-only click and batch effects remain unknown to DOM-only measurements | PASS dominant-canvas auto view captures while ordinary DOM stays text-only | ALL CANVAS CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "advanced",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 10,
+      "wallMs": 10851,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "PASS click-open asynchronous ARIA menu path | PASS rendered uppercase role/name click and duplicate refusal | ALL ADVANCED CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "clipboard",
+      "class": "attach",
+      "result": "PASS",
+      "cases": 11,
+      "wallMs": 5355,
+      "exitCode": 0,
+      "note": "system-clipboard paths need a real panel; suite SKIPs them when unavailable",
+      "stdoutTail": "PASS system rich paste — trusted Ctrl+V inserted \"BASE-SYSTEM-PASTE-MARKER\" | PASS system rich:false paste — typed \"TEXT-BASE-SYSTEM-TEXT-PASTE\" | ALL CLIPBOARD CHECKS PASSED",
+      "mode": "headless"
+    },
+    {
+      "name": "background",
+      "class": "self",
+      "result": "PASS",
+      "cases": 13,
+      "wallMs": 70185,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "ok - closing the panel hands back to the worker in 0.4 s | ok - a panel closed mid-turn leaves no busy debugger behind for the worker | 13 checks passed",
+      "mode": "headless"
+    },
+    {
+      "name": "panel-eviction",
+      "class": "self",
+      "result": "PASS",
+      "cases": 5,
+      "wallMs": 18514,
+      "exitCode": 0,
+      "note": "two real app tabs, owned Bridge; page-observed cancellation during trusted input, not native sidebar/model acceptance",
+      "stdoutTail": "PASS replacement real app executes its own trusted multi-step batch without reviving A | PASS intentional failure path removes owned profile, exits owned Edge and releases all three ports | 5 panel eviction checks passed (two real app tabs; no model/native sidebar UI acceptance)",
+      "mode": "headless"
+    },
+    {
+      "name": "drag",
+      "class": "self",
+      "result": "PASS",
+      "cases": 0,
+      "wallMs": 49478,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "",
+      "mode": "headless"
+    },
+    {
+      "name": "cursor",
+      "class": "self",
+      "result": "PASS",
+      "cases": 11,
+      "wallMs": 32620,
+      "exitCode": 0,
+      "note": "",
+      "stdoutTail": "ok - the cursor leaves when the turn ends | ok - an orphaned cursor removes itself after 16 s | 11 checks passed",
+      "mode": "headless"
+    },
+    {
+      "name": "region",
+      "class": "self",
+      "result": "PASS",
+      "cases": 1,
+      "wallMs": 5523,
+      "exitCode": 0,
+      "note": "fixture evidence for region-capture pixels on a Docs-like canvas; not Google Docs acceptance",
+      "stdoutTail": "blue marker again: 160x100 | red and blue row again: 460x100 | multi-region[red,blue]: 160x100 + 160x100",
+      "mode": "headless"
+    }
+  ],
+  "cannotHeadless": [
+    {
+      "name": "click",
+      "reason": "stalls in its own setup without a visible window (2026-11-11 log); also hardcodes fixture port 17872"
+    },
+    {
+      "name": "capture",
+      "reason": "headed by design (minimizes a real OS window); on an idle/locked desktop the window never gains focus and its baseline assertion fails: image 2336x1282 != viewport 1168x688 x dpr 2 (debugger-infobar viewport accounting needs a painted, focused window). Bridge config is env-isolated (BRIDGE_URL/BRIDGE_TOKEN); rerun headed on an active desktop"
+    },
+    {
+      "name": "tabs",
+      "reason": "points the extension at the RUNNING service bridge (ws://127.0.0.1:17871) with the service token; cannot run isolated without touching the service"
+    },
+    {
+      "name": "log",
+      "reason": "same as tabs: drives the running service bridge with the service token"
+    },
+    {
+      "name": "docs-table",
+      "reason": "live Google Docs: needs the signed-in profile ~/.cache/crazyagent/docs-profile on port 9233 (docs-fixer owns both)"
+    },
+    {
+      "name": "find-live",
+      "reason": "live Google Docs: needs the signed-in profile and the service bridge port"
+    },
+    {
+      "name": "table-live",
+      "reason": "live Google Docs: needs the signed-in profile"
+    }
+  ],
+  "passed": 16,
+  "failed": 0,
+  "skipped": 7
+}

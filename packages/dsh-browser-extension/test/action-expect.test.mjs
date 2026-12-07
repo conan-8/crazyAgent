@@ -389,6 +389,21 @@ test('dialog mismatch and unknown states remain distinct', () => {
   assert.equal(unknown.expectation.checks[0].actual.after.open, null)
 })
 
+test('dialog expectations cannot verify a different tab scope', () => {
+  for (const open of [false, true]) {
+    const result = evaluateActionExpect({ dialog: 'closed' }, {
+      dialog: {
+        before: { scope: { ...DIALOG, id: 7 }, open: true },
+        after: { scope: { ...DIALOG, id: 8 }, open },
+      },
+    }, { attempted: true, ok: true, mutationPossible: true })
+    assert.equal(result.expectation.status, 'unverified')
+    assert.equal(result.observed, 'unknown')
+    assert.equal(result.expectation.checks[0].reason, 'scope-mismatch')
+    assert.deepEqual(result.action, { attempted: true, ok: true, mutationPossible: true })
+  }
+})
+
 test('pixel change is measured but explicitly diagnostic-only', () => {
   const action = { attempted: true, ok: false, mutationPossible: true }
   const result = evaluateActionExpect({ pixel_changed: true }, { pixel_changed: pixelEvidence(true) }, action)

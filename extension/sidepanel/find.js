@@ -171,7 +171,8 @@ export async function executeFind(args, io) {
     throw findFailure('FIND_REFINE_QUERY', 'The search was truncated, so uniqueness is unknown; refine the query or pass an explicit occurrence. Nothing was scrolled.')
   }
   if (request.reveal && request.occurrence === undefined && collected.matches.length !== 1) {
-    throw findFailure('FIND_AMBIGUOUS', `Found ${collected.matches.length} matches for ${JSON.stringify(request.query)}; nothing was scrolled or changed. The user gave no ordinal: do not pick, reveal, or scroll to an occurrence, and do not claim you revealed the text. Report the ambiguity (${collected.matches.length} matches) and stop or ask which one. occurrence:"first", "last", or a one-based integer is only for an ordinal the user named.`)
+    const candidates = collected.matches.slice(0, 5).map(item => `#${item.occurrence} ${String(item.role || item.tag || 'text').slice(0, 32)} frame ${item.frameId} ${JSON.stringify(String(item.snippet ?? '').slice(0, 140))}`).join('; ')
+    throw findFailure('FIND_AMBIGUOUS', `Found ${collected.matches.length} matches for ${JSON.stringify(request.query)}; nothing was scrolled or changed. The user gave no ordinal: do not pick, reveal, or scroll to an occurrence, and do not claim you revealed the text. Report the ambiguity (${collected.matches.length} matches) and stop or ask which one. occurrence:"first", "last", or a one-based integer is only for an ordinal the user named. You may refine the query using these candidates without choosing an occurrence. Candidates: ${candidates}`)
   }
   const target = request.reveal ? collected.matches[request.occurrence === undefined ? 0 : selectedIndex] : undefined
   const selected = target ?? (selectedIndex === undefined ? undefined : collected.matches[selectedIndex])
@@ -943,11 +944,12 @@ export async function findScrollScanProbe(request) {
     return { ok: false, code: 'FIND_REFINE_QUERY', restored: restore(), message: 'The search was truncated, so uniqueness is unknown; refine the query or pass an explicit occurrence. Nothing was scrolled.' }
   }
   if (reveal && occurrence === undefined && ordered.length !== 1) {
+    const candidates = ordered.slice(0, 5).map((item, index) => `#${index + 1} ${String(item.role || item.tag || 'text').slice(0, 32)} ${JSON.stringify(String(item.snippet ?? '').slice(0, 140))}`).join('; ')
     return {
       ok: false,
       code: 'FIND_AMBIGUOUS',
       restored: restore(),
-      message: `Found ${ordered.length} matches for ${JSON.stringify(query)}; nothing was scrolled or changed. The user gave no ordinal: do not pick, reveal, or scroll to an occurrence, and do not claim you revealed the text. Report the ambiguity (${ordered.length} matches) and stop or ask which one. occurrence:"first", "last", or a one-based integer is only for an ordinal the user named.`,
+      message: `Found ${ordered.length} matches for ${JSON.stringify(query)}; nothing was scrolled or changed. The user gave no ordinal: do not pick, reveal, or scroll to an occurrence, and do not claim you revealed the text. Report the ambiguity (${ordered.length} matches) and stop or ask which one. occurrence:"first", "last", or a one-based integer is only for an ordinal the user named. You may refine the query using these candidates without choosing an occurrence. Candidates in ${scrollContainer}: ${candidates}`,
     }
   }
   if (!reveal) {

@@ -92,8 +92,13 @@ export function createConfirmRuntime({ ctx, bridge }) {
     bridge.logEvent(type, data, severity)
   }
 
+  /** @type {Map<string, {action: string}>} */
+  const requestedBySession = new Map()
+  const keyFor = sessionId => (sessionId === undefined || sessionId === null ? undefined : String(sessionId))
+
   function cleanup(entry, reason) {
     if (active === entry) active = null
+    requestedBySession.delete(entry.sessionId)
     if (!entry.unregister) return
     try {
       entry.unregister()
@@ -129,12 +134,19 @@ export function createConfirmRuntime({ ctx, bridge }) {
     if (sessionId === undefined || sessionId === null) {
       throw confirmError('CONFIRM_NO_ACTIVE_TURN', 'agent_request_confirmation can only be called from a running turn')
     }
+    const key = String(sessionId)
     const delivered = bridge.activity({ kind: 'confirm-request', action: request.action, target: request.target }) === true
     // Action and target are user-facing chat content, not diagnostics: log sizes only.
-    bridge.logEvent('confirm.requested', { sessionId: String(sessionId), actionChars: request.action.length, targetChars: request.target.length, delivered }, delivered ? 'info' : 'warn')
+    bridge.logEvent('confirm.requested', { sessionId: key, actionChars: request.action.length, targetChars: request.target.length, delivered }, delivered ? 'info' : 'warn')
     if (!delivered) {
       // Never claim the user will be asked when the signal did not leave.
       throw confirmError('CONFIRM_NOT_DELIVERED', 'the confirmation request could not be sent to the companion; tell the user what you were about to do in your final message instead, and do not perform the action')
+    }
+    requestedBySession.delete(key)
+    requestedBySession.set(key, { action: request.action })
+    if (requestedBySession.size > 50) {
+      const oldest = requestedBySession.keys().next().value
+      if (oldest !== undefined) requestedBySession.delete(oldest)
     }
     return {
       content: [{
@@ -143,6 +155,16 @@ export function createConfirmRuntime({ ctx, bridge }) {
       }],
       structuredContent: { recorded: true },
     }
+  }
+
+  function requestedForSession(sessionId) {
+    const key = keyFor(sessionId)
+    return key === undefined ? undefined : requestedBySession.get(key)
+  }
+
+  function clearSession(sessionId) {
+    const key = keyFor(sessionId)
+    if (key !== undefined) requestedBySession.delete(key)
   }
 
   function claim(agent, turn) {
@@ -175,6 +197,7 @@ export function createConfirmRuntime({ ctx, bridge }) {
   }
 
   function endTurn(session, turn) {
+    clearSession(session?.id)
     if (active?.key !== turnKey(session?.id, turn)) return
     cleanup(active)
   }
@@ -182,8 +205,9 @@ export function createConfirmRuntime({ ctx, bridge }) {
   function dispose() {
     disposed = true
     pendingTurnId = null
+    requestedBySession.clear()
     if (active) cleanup(active)
   }
 
-  return Object.freeze({ setMode, claim, endTurn, dispose })
+  return Object.freeze({ setMode, claim, endTurn, dispose, requestedForSession, clearSession })
 }

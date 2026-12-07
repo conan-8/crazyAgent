@@ -91,8 +91,15 @@ export class DialogManager {
     this.attachments.delete(tabId)
     this.navigationIntent.delete(tabId)
     const active = this.states.get(tabId)?.active
+    const dialogOpen = active !== undefined && active.resolved !== true
     if (!active || active.resolved || active.automatic) this.states.delete(tabId)
-    this.rejectWaiters(tabId, dialogError('DIALOG_DETACHED', 'The debugger detached while waiting for a JavaScript dialog'))
+    // Blame a JavaScript dialog only when one was actually open. A detach with
+    // no dialog comes from the page navigating into a PDF/extension viewer, a
+    // tab close, or a turn stop, and used to surface as "waiting for a
+    // JavaScript dialog" on an unrelated browser_click (2026-12-02).
+    this.rejectWaiters(tabId, dialogOpen
+      ? dialogError('DIALOG_DETACHED', 'The debugger detached while waiting for a JavaScript dialog')
+      : dialogError('DEBUGGER_DETACHED', 'The debugger detached from the tab before any JavaScript dialog appeared (the page navigated into a PDF or extension viewer, the tab closed, or the turn stopped). No dialog was involved; take a fresh view of the current tab before acting again.'))
     this.unwatch()
   }
 

@@ -27,7 +27,7 @@
  * Flags: --scenario <name> (repeatable), --repeat <n>, --self-test, --list,
  *        --max-turn-seconds <n>, --max-total-tokens <n>, --json <path>,
  *        --label <name>, --headed, --keep, --dsh-home <path>, --reset-dsh-home,
- *        --model <id>, --effort <level>, --plan, --marathon, --verbose, --help
+ *        --model <id>, --effort <level>, --plan, --marathon, --acceptance, --verbose, --help
  *
  * Scenario contract (e2e/scenarios/<name>.mjs):
  *   export const name; export const fixture; export const prompt;
@@ -57,10 +57,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -72,6 +75,7 @@ import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import { DEAD_TURN_ERRORS } from './analyze-failures.mjs'
+import { captureSourceIdentity } from '../companion/source-identity.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const FIXTURES_DIR = join(ROOT, 'e2e', 'fixtures')
@@ -178,6 +182,7 @@ function parseCli(argv) {
     scenarios: [],
     repeat: 1,
     selfTest: false,
+    acceptance: false,
     list: false,
     maxTurnSeconds: 120,
     maxTotalTokens: 0,
@@ -205,6 +210,7 @@ function parseCli(argv) {
     if (token === '--scenario') options.scenarios.push(value())
     else if (token === '--repeat') options.repeat = Number(value())
     else if (token === '--self-test') options.selfTest = true
+    else if (token === '--acceptance') options.acceptance = true
     else if (token === '--list') options.list = true
     else if (token === '--max-turn-seconds') options.maxTurnSeconds = Number(value())
     else if (token === '--max-total-tokens') options.maxTotalTokens = Number(value())
@@ -227,6 +233,7 @@ function parseCli(argv) {
   if (!Number.isFinite(options.maxTurnSeconds) || options.maxTurnSeconds < 5) throw new Error('--max-turn-seconds must be >= 5')
   if (!Number.isFinite(options.maxTotalTokens) || options.maxTotalTokens < 0) throw new Error('--max-total-tokens must be >= 0')
   if (options.plan && options.marathon) throw new Error('--plan and --marathon are mutually exclusive: one arming path per batch')
+  if (options.acceptance && options.selfTest) throw new Error('--acceptance cannot be combined with --self-test (checker testing is not model acceptance)')
   return options
 }
 
@@ -240,6 +247,9 @@ function printHelp() {
   --scenario <name>       scenario id (repeatable) or "all"; default all
   --repeat <n>            runs per scenario (default 1)
   --self-test             mutation-check every checker without a model
+  --acceptance            exit 1 unless every required run passes, the batch
+                          completes, and every artifact save succeeds;
+                          default measurement mode does not gate check results
   --list                  list available scenarios
   --max-turn-seconds <n>  per-run cap before /stop (default 120)
   --max-total-tokens <n>  stop the batch after this many tokens (0 = no cap)
@@ -248,7 +258,8 @@ function printHelp() {
   --headed                show the Edge window
   --keep                  keep the temporary Edge profile/log directory
   --dsh-home <path>       isolated harness home (default: ${DEFAULT_DSH_HOME})
-  --reset-dsh-home        delete and re-run setup for the isolated harness home
+  --reset-dsh-home        reset only a home created/marked by this harness;
+                          unmanaged existing caches are reusable but not deleted
   --model <id>            default ${DEFAULT_MODEL}
   --effort <level>        default ${DEFAULT_EFFORT} (kept fixed for comparisons)
   --confirm-irreversible  arm the opt-in confirmation setting on the isolated
@@ -297,11 +308,11 @@ function printTable(rows) {
   for (const row of rows) process.stdout.write(`${line(row)}\n`)
 }
 
-function printSummary(results) {
+function printSummary(results, repeat) {
   for (const group of results) {
     const { scenario, runs } = group
-    const counts = { pass: 0, partial: 0, fail: 0 }
-    for (const run of runs) counts[run.check.status] += 1
+    const counts = { pass: 0, partial: 0, fail: 0, skipped: 0 }
+    for (const run of runs) counts[run.skipped ? 'skipped' : run.check.status] += 1
     const walls = runs.map(run => run.turn.wallMs).filter(value => typeof value === 'number' && value > 0).sort((a, b) => a - b)
     const median = walls.length === 0 ? null : walls[Math.floor(walls.length / 2)]
     const calls = runs.reduce((sum, run) => sum + run.turn.toolCalls, 0)
@@ -324,7 +335,7 @@ function printSummary(results) {
     const decs = allTurns.map(turn => turn.stepDecodeTokPerSec).filter(value => typeof value === 'number').sort((a, b) => a - b)
     const decMed = decs.length > 0 ? decs[Math.floor(decs.length / 2)] : null
     process.stdout.write(
-      `${pad(scenario.name, 22)} pass ${counts.pass}/${runs.length}  partial ${counts.partial}  fail ${counts.fail}  `
+      `${pad(scenario.name, 22)} check pass ${counts.pass}/${repeat}  partial ${counts.partial}  fail ${counts.fail}  skipped ${counts.skipped}  missing ${Math.max(0, repeat - runs.length)}  `
       + `median ${fmtMs(median)}  calls ${calls}  failed ${failed}  valFail ${valFailSum}  dead ${dead}  retries ${retries}  recovered ${recovered}  `
       + `out ${outSum}  tool ${fmtMs(toolSum)}  sleep ${fmtMs(sleepSum)}  enc ${fmtMs(encodeSum)}  reasP90 ${reasP90 ?? '-'}`
       + `${ttftMed === null ? '' : `  ttft ${fmtMs(ttftMed)}`}`
@@ -790,18 +801,64 @@ export async function startCompanion({ dshHome, bridgePort, remotePort, model, e
 }
 
 /** Prepare a cached isolated DSH harness home (profiles + symlinks). */
+const HOME_OWNERSHIP = '.crazyagent-model-eval-home.json'
+
+function assertNoPathLinks(path) {
+  for (let current = resolve(path); ; current = dirname(current)) {
+    const entry = lstatSync(current, { throwIfNoEntry: false })
+    if (entry?.isSymbolicLink()) throw new Error(`refusing symlink in --dsh-home path: ${current}`)
+    if (current === dirname(current)) break
+  }
+}
+
+function validateHarnessHome(path, reset) {
+  // Check the spelling before resolve() can hide a symlink/.. traversal.
+  if (String(path).split(sep).includes('..')) throw new Error('refusing .. traversal in --dsh-home')
+  const home = resolve(path)
+  const roots = [resolve(tmpdir()), resolve(ROOT)]
+  const production = join(ROOT, '.dsh-home')
+  const productionPaths = [production, ...(existsSync(production) ? [realpathSync(production)] : [])]
+  const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep)
+  if ((reset && !roots.some(root => home.startsWith(root + sep)))
+    || [...roots, ...productionPaths].some(protectedPath => within(protectedPath, home))
+    || productionPaths.some(productionPath => within(home, productionPath))) {
+    throw new Error(`refusing unsafe --dsh-home (never roots or production; reset requires a temp/repo child): ${home}`)
+  }
+  assertNoPathLinks(home)
+  return home
+}
+
 export async function prepareDshHome(dshHome, reset) {
+  dshHome = validateHarnessHome(dshHome, reset)
+  const ownershipPath = join(dshHome, HOME_OWNERSHIP)
   if (reset && existsSync(dshHome)) {
-    const resolved = resolve(dshHome)
-    const allowed = [resolve(tmpdir()), resolve(ROOT)]
-    if (!allowed.some(prefix => resolved === prefix || resolved.startsWith(`${prefix}${sep}`))) {
-      throw new Error(`refusing to delete --dsh-home outside a temp or repo path: ${resolved}`)
+    const ownershipStat = lstatSync(ownershipPath, { throwIfNoEntry: false })
+    if (!ownershipStat) throw new Error(`refusing to reset unmanaged --dsh-home: ${dshHome}; use a new harness home instead`)
+    let ownership
+    if (ownershipStat.isFile() && !ownershipStat.isSymbolicLink()) {
+      try { ownership = JSON.parse(readFileSync(ownershipPath, 'utf8')) } catch { /* fail closed */ }
     }
-    rmSync(resolved, { recursive: true, force: true })
+    if (ownership?.owner !== 'crazyagent-model-eval' || ownership?.version !== 1 || ownership?.home !== realpathSync(dshHome)) {
+      throw new Error(`refusing invalid --dsh-home ownership: ${dshHome}`)
+    }
+    validateHarnessHome(dshHome, true)
+    rmSync(dshHome, { recursive: true, force: true })
+  }
+  if (!existsSync(dshHome)) {
+    mkdirSync(dirname(dshHome), { recursive: true })
+    assertNoPathLinks(dshHome)
+    // Non-recursive creation must succeed before claiming ownership. Existing
+    // caches may still be used below, but are never silently adopted for reset.
+    mkdirSync(dshHome)
+    writeFileSync(ownershipPath, JSON.stringify({ owner: 'crazyagent-model-eval', version: 1, home: realpathSync(dshHome) }), { flag: 'wx' })
+  }
+  // Setup may write these paths. Dependency symlinks below node_modules are
+  // intentional; directory links on the way to setup's writable files are not.
+  for (const relative of ['browser-agent', 'workspace', 'profiles/sdk-minimal/package.json', 'profiles/sdk-minimal/node_modules/@deepseek-ai']) {
+    assertNoPathLinks(join(dshHome, relative))
   }
   const marker = join(dshHome, 'profiles', 'sdk-minimal', 'package.json')
   if (existsSync(marker)) return
-  mkdirSync(dshHome, { recursive: true })
   const result = spawnSync(process.execPath, [SETUP_ENTRY], {
     cwd: ROOT,
     env: { ...process.env, CRAZYAGENT_DSH_HOME: dshHome },
@@ -1669,13 +1726,61 @@ function serverRecordsFrom(fixtureServer, windows) {
   return { records, summary }
 }
 
+function summarizeBatch({ results, repeat, completed, stopReason, persistenceErrors }) {
+  const summary = {
+    required: results.length * repeat, recorded: 0,
+    pass: 0, partial: 0, fail: 0, skipped: 0, missing: 0, invalid: 0,
+    incomplete: 0, incompleteRuns: [], collateralFailures: 0,
+    stopped: stopReason !== null, stopReason,
+    artifactFailures: persistenceErrors.length,
+  }
+  for (const { scenario, runs } of results) {
+    summary.recorded += runs.length
+    summary.invalid += runs.filter(run => !Number.isInteger(run.runIndex) || run.runIndex < 0 || run.runIndex >= repeat).length
+    for (let index = 0; index < repeat; index += 1) {
+      const matches = runs.filter(run => run.runIndex === index)
+      if (matches.length === 0) { summary.missing += 1; continue }
+      if (matches.length !== 1) { summary.invalid += matches.length; continue }
+      const run = matches[0]
+      if (run.skipped) { summary.skipped += 1; continue }
+      const status = run.check?.status
+      if (['pass', 'partial', 'fail'].includes(status)) summary[status] += 1
+      else summary.invalid += 1
+      if (run.collateral?.ok === false) summary.collateralFailures += 1
+      const reasons = []
+      const requireTurn = (turn, label, expected = 'done') => {
+        if (turn?.status !== expected) reasons.push(`${label}: expected ${expected}, got ${turn?.status ?? 'missing'}`)
+        if (turn?.logComplete !== true) reasons.push(`${label}: missing turn-end log`)
+      }
+      // A deliberate first-turn stop is valid only for a verified multi-turn
+      // scenario. Model labels and tool outcomes never replace its checker.
+      requireTurn(run.turn, 'turn', scenario.followUp ? 'stopped' : 'done')
+      if (scenario.followUp) {
+        if (run.followUp?.stop?.requested !== true || run.followUp?.verification?.ok !== true) reasons.push('missing verified follow-up setup')
+        requireTurn(run.followUp?.turn, 'follow-up')
+      }
+      if (scenario.answer !== undefined) {
+        if (run.answer?.responded !== true) reasons.push('missing confirmation answer')
+        requireTurn(run.answer, 'answer')
+      }
+      if (reasons.length > 0) {
+        summary.incomplete += 1
+        summary.incompleteRuns.push({ scenario: scenario.name, runIndex: index, reasons })
+      }
+    }
+  }
+  summary.complete = completed && !summary.stopped && summary.missing === 0 && summary.skipped === 0 && summary.invalid === 0 && summary.incomplete === 0
+  summary.allPassed = summary.required > 0 && summary.complete && summary.pass === summary.required && summary.collateralFailures === 0 && summary.artifactFailures === 0
+  return summary
+}
+
 async function runModelBatch(options, scenarios) {
   const apiKey = (process.env.CRAZYAGENT_API_KEY ?? '').trim()
   if (apiKey.length === 0) {
     throw new Error('CRAZYAGENT_API_KEY is not set. Export the model key in the environment (the harness never reads the key file).')
   }
   const dshHome = resolve(options.dshHome ?? DEFAULT_DSH_HOME)
-  await prepareDshHome(dshHome, options.resetDshHome)
+  await prepareDshHome(options.dshHome ?? DEFAULT_DSH_HOME, options.resetDshHome)
   const runRoot = mkdtempSync(join(tmpdir(), 'ca-model-eval-'))
   const edgeProfile = join(runRoot, 'edge-profile')
   const companionLog = join(runRoot, 'companion.log')
@@ -1696,16 +1801,25 @@ async function runModelBatch(options, scenarios) {
   }))
   const logsRoot = join(dshHome, 'browser-agent', 'logs')
   const startedAt = nowIso()
-  const results = []
+  const sourceIdentity = captureSourceIdentity(ROOT) // start snapshot, not loaded-extension identity
+  const results = scenarios.map(scenario => ({ scenario, runs: [] }))
   let totalTokens = 0
   let stopReason = null
+  let completed = false
+  let batchError = null
+  let artifactSaved = false
+  const persistenceErrors = []
+  const summary = () => summarizeBatch({ results, repeat: options.repeat, completed, stopReason, persistenceErrors })
   const outputPath = options.json ?? join(
     BASELINES_DIR,
     `${new Date().toISOString().replace(/[:.]/gu, '-')}${options.label ? `-${options.label}` : ''}.json`,
   )
   const buildBatch = () => ({
     startedAt,
-    finishedAt: nowIso(),
+    finishedAt: completed || batchError ? nowIso() : null,
+    mode: options.acceptance ? 'acceptance' : 'measurement',
+    summary: summary(),
+    artifact: { path: outputPath, errors: [...persistenceErrors] },
     model: options.model,
     effort: options.effort,
     confirmIrreversible: options.confirmIrreversible === true,
@@ -1715,6 +1829,8 @@ async function runModelBatch(options, scenarios) {
       ? 'POST /marathon {enabled:true} then bare prompt'
       : options.plan ? 'planMode:true per message (/plan)' : 'bare prompt',
     node: process.version,
+    sourceIdentity,
+    browser: edge?.version?.Browser ?? null,
     dshHome,
     repeat: options.repeat,
     maxTurnSeconds: options.maxTurnSeconds,
@@ -1745,11 +1861,18 @@ async function runModelBatch(options, scenarios) {
     })),
   })
   const writeBatch = () => {
+    const pendingPath = `${outputPath}.${randomUUID()}.tmp`
     try {
       mkdirSync(dirname(outputPath), { recursive: true })
-      writeFileSync(outputPath, `${JSON.stringify(buildBatch(), null, 2)}\n`)
+      writeFileSync(pendingPath, `${JSON.stringify(buildBatch(), null, 2)}\n`, { flag: 'wx' })
+      renameSync(pendingPath, outputPath)
+      artifactSaved = true
     } catch (error) {
+      artifactSaved = false
+      persistenceErrors.push({ at: nowIso(), message: error.message })
       process.stderr.write(`model-eval: could not write ${outputPath}: ${error.message}\n`)
+    } finally {
+      try { rmSync(pendingPath, { force: true }) } catch { /* only this save's temporary artifact */ }
     }
   }
 
@@ -1810,9 +1933,7 @@ async function runModelBatch(options, scenarios) {
     process.stdout.write(`model-eval: ${options.model} @ ${options.effort}${options.plan ? ' · /plan' : ''}${options.marathon ? ' · /marathon' : ''} · ${scenarios.length} scenario(s) × ${options.repeat}\n`)
     process.stdout.write(`isolated home: ${dshHome}\nscratch: ${runRoot}\n\n`)
 
-    for (const scenario of scenarios) {
-      const scenarioRuns = []
-      results.push({ scenario, runs: scenarioRuns })
+    for (const { scenario, runs: scenarioRuns } of results) {
       for (let index = 0; index < options.repeat; index += 1) {
         if (stopReason !== null) {
           scenarioRuns.push({ runIndex: index, skipped: true, reason: stopReason, check: { status: 'fail', reasons: [stopReason], evidence: null }, turn: { ...EMPTY_TURN } })
@@ -2016,6 +2137,7 @@ async function runModelBatch(options, scenarios) {
               preAnswerCount,
               turnId: answerAccepted.turnId,
               status: answerTimedOut ? 'timeout' : answerBase.status,
+              logComplete: answerMetrics.logOk !== null,
               wallMs: answerBase.wallMs ?? answerMetrics.logWallMs ?? null,
               steps: answerMetrics.steps,
               toolCalls: answerMetrics.toolCalls,
@@ -2133,14 +2255,15 @@ async function runModelBatch(options, scenarios) {
       }
     }
 
-    process.stdout.write('\n')
-    printSummary(results)
-    writeBatch()
-    process.stdout.write(`\nbatch JSON: ${outputPath}\ntotal tokens: ${totalTokens}\n`)
-    return 0
+    completed = true
+  } catch (error) {
+    batchError = error
+    stopReason = `batch error: ${error.message}`
   } finally {
-    if (results.length > 0) writeBatch()
-    page?.close()
+    // Decide the exit status only after the final save, not before a finally
+    // block that can discover lost evidence. Checkpoint saves are never final.
+    writeBatch()
+    try { page?.close() } catch { /* best effort */ }
     await edge?.stop().catch(() => {})
     await companion?.stop().catch(() => {})
     await fixtureServer?.close().catch(() => {})
@@ -2151,6 +2274,15 @@ async function runModelBatch(options, scenarios) {
       process.stdout.write(`companion log: ${companionLog}\n`)
     }
   }
+  process.stdout.write('\n')
+  printSummary(results, options.repeat)
+  const finalSummary = summary()
+  process.stdout.write(`batch summary: ${JSON.stringify(finalSummary)}\n`)
+  if (artifactSaved && persistenceErrors.length === 0) process.stdout.write(`batch JSON: ${outputPath}\n`)
+  else process.stdout.write(`batch artifact ${artifactSaved ? 'saved after earlier persistence failures' : 'NOT saved; any existing file is not a final report'}: ${outputPath}\n`)
+  process.stdout.write(`total tokens: ${totalTokens}\n`)
+  if (batchError) throw batchError
+  return options.acceptance && !finalSummary.allPassed ? 1 : 0
 }
 
 // ---------------------------------------------------------------------------

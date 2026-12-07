@@ -8,6 +8,7 @@
  * without starting the companion or spending model tokens.
  *
  *   node scripts/ui-preview.mjs --scenario empty      # idle dark + light
+ *   node scripts/ui-preview.mjs --scenario replaced   # another panel took the bridge: banner + no reconnect
  *   node scripts/ui-preview.mjs --scenario turn       # finished turn: dark/narrow/wide/light
  *   node scripts/ui-preview.mjs --scenario live       # mid-turn live clocks
  *   node scripts/ui-preview.mjs --scenario waiting    # pre-stream bouncing ball
@@ -3240,6 +3241,32 @@ async function main() {
     await shot('dark')
     await setTheme('light')
     await shot('light')
+  } else if (SCENARIO === 'replaced') {
+    // A second side panel took the bridge's single UI slot and evicted this
+    // one. The panel must say what happened and must not reconnect: a
+    // reconnect evicts the new owner, which evicts this one, forever.
+    await page.evaluate(`window.__mockBatch(${JSON.stringify(HELLO_FRAMES)})`)
+    await sleep(400)
+    await page.evaluate(`window.__mockSocket.__previewId = 'before-drop'`)
+    assert.equal(await page.evaluate(`window.__mockDrop(4000, 'replaced by another side panel')`), true)
+    await sleep(400)
+    const replacedState = await page.evaluate(`(() => ({
+      bannerHidden: document.getElementById('banner').classList.contains('hidden'),
+      banner: document.getElementById('banner-text').textContent,
+      action: document.getElementById('banner-action').textContent,
+      status: document.getElementById('status-text').textContent,
+      phase: document.getElementById('activity-phase').textContent,
+    }))()`)
+    assert.equal(replacedState.bannerHidden, false)
+    assert.match(replacedState.banner, /Another crazyAgent panel took over the bridge/)
+    assert.doesNotMatch(replacedState.banner, /npm run dev/)
+    assert.equal(replacedState.action, 'Reconnect')
+    assert.equal(replacedState.status, 'Replaced by another panel')
+    assert.equal(replacedState.phase, 'Replaced by another panel')
+    await shot('dark')
+    await sleep(3_200)
+    const sameSocket = await page.evaluate(`Boolean(window.__mockSocket && window.__mockSocket.__previewId === 'before-drop')`)
+    assert.equal(sameSocket, true, 'a replaced panel must not reconnect and fight for the slot')
   } else if (SCENARIO === 'live') {
     await playTurn(page, { stopAfter: 'step2-running', verbose: true })
     await shot('dark')

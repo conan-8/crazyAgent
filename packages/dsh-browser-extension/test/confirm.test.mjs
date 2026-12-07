@@ -145,6 +145,13 @@ test('a real confirm.mode frame activates agent_request_confirmation only for th
   await waitFor(() => activities.some(activity => activity.kind === 'confirm-request'))
   assert.deepEqual(activities.find(activity => activity.kind === 'confirm-request'), { kind: 'confirm-request', action: 'Delete the file', target: 'Delete button' })
 
+  // After agent_request_confirmation is recorded, further browser tools in the
+  // same turn fail closed before reaching the bridge.
+  await assert.rejects(
+    fake.tools.get('browser_click').execute({ label: 1 }, exec),
+    error => error.code === 'CONFIRMATION_PENDING' && error.mutationPossible === false,
+  )
+
   // DSH deep-freezes committed session events; the tool is retired without annotating one.
   const frozen = Object.freeze({ type: 'turn/end', data: Object.freeze({ turn: 2, reason: Object.freeze({ kind: 'completed' }) }) })
   assert.doesNotThrow(() => fake.listeners.get('session/event')(session, frozen))

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseClipboardArgs } from '../sidepanel/browser.js'
+import { parseClipboardArgs, readSelectionForClipboard } from '../sidepanel/browser.js'
 import {
   CLIPBOARD_MAX_CHARS,
   CLIPBOARD_PREVIEW_CHARS,
@@ -17,6 +17,42 @@ import {
 /* ---------------------------------------------------------------- */
 /* argument validation: fails before any page/storage access         */
 /* ---------------------------------------------------------------- */
+
+test('readSelectionForClipboard falls back to a Monaco-style hidden textarea selection', () => {
+  const prev = { window: globalThis.window, document: globalThis.document }
+  try {
+    // Ordinary page selection wins.
+    globalThis.window = { getSelection: () => ({ toString: () => 'picked text', isCollapsed: false }) }
+    globalThis.document = { activeElement: { tagName: 'BODY' } }
+    assert.equal(readSelectionForClipboard(100).text, 'picked text')
+
+    // Monaco keeps the selection in a hidden textarea, so window.getSelection()
+    // is empty even right after Ctrl+A / Ctrl+C (2026-12-02 CLIPBOARD_EMPTY).
+    globalThis.window = { getSelection: () => ({ toString: () => '', isCollapsed: true }) }
+    globalThis.document = {
+      activeElement: { tagName: 'TEXTAREA', value: 'function main() {}', selectionStart: 0, selectionEnd: 18 },
+    }
+    const fromField = readSelectionForClipboard(100)
+    assert.equal(fromField.text, 'function main() {}')
+    assert.equal(fromField.collapsed, false)
+    assert.equal(fromField.fromField, true)
+
+    // A collapsed field selection is still empty.
+    globalThis.document = { activeElement: { tagName: 'TEXTAREA', value: 'abc', selectionStart: 3, selectionEnd: 3 } }
+    assert.equal(readSelectionForClipboard(100).collapsed, true)
+
+    // Password fields are never read through this fallback.
+    globalThis.document = {
+      activeElement: { tagName: 'INPUT', type: 'password', value: 'hunter2', selectionStart: 0, selectionEnd: 7 },
+    }
+    const secret = readSelectionForClipboard(100)
+    assert.equal(secret.text, '')
+    assert.equal(secret.collapsed, true)
+  } finally {
+    globalThis.window = prev.window
+    globalThis.document = prev.document
+  }
+})
 
 test('parseClipboardArgs defaults to the virtual clipboard', () => {
   const copy = parseClipboardArgs({ action: 'copy' })

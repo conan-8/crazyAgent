@@ -92,7 +92,12 @@ function keyResult(pressed = {}) {
     .filter(value => value !== undefined && value !== null && value !== '')
     .map(keyName)
     .filter(Boolean)
-  return keys.length ? `Pressed ${keys.join(' + ')}` : 'Pressed the key'
+  const label = keys.length ? keys.join(' + ') : 'the key'
+  if (pressed.action === 'down') return `Holding ${label}`
+  if (pressed.action === 'up') return `Released ${label}`
+  const held = Number.isFinite(pressed.heldMs) && (Number(pressed.holdMs) > 0 || Number(pressed.repeat) > 0)
+  if (held) return `Held ${label} for ${Math.round(pressed.heldMs)}ms`
+  return keys.length ? `Pressed ${label}` : 'Pressed the key'
 }
 
 function countText(count, singular, plural = `${singular}s`) {
@@ -149,7 +154,11 @@ export function toolRunningText(name, rawArgs = {}) {
     case 'browser_read_text': return 'Reading the page…'
     case 'browser_find': return args.query ? `Finding ${quoted(args.query)}…` : 'Searching the page…'
     case 'browser_type': return args.text === '' ? 'Clearing the field…' : 'Typing…'
-    case 'browser_press_key': return args.key ? `Pressing ${String(args.key).split('+').map(keyName).filter(Boolean).join(' + ')}…` : 'Pressing a key…'
+    case 'browser_press_key': {
+      const label = args.key ? String(args.key).split('+').map(keyName).filter(Boolean).join(' + ') : ''
+      const verb = args.action === 'down' ? 'Holding' : args.action === 'up' ? 'Releasing' : 'Pressing'
+      return label ? `${verb} ${label}…` : `${verb} a key…`
+    }
     case 'browser_navigate': return args.history === 'back' ? 'Going back…'
       : args.history === 'forward' ? 'Going forward…'
         : args.history === 'reload' ? 'Reloading the page…'
@@ -312,6 +321,10 @@ function successText(name, args, text) {
       return args.text === '' ? 'Cleared the field' : 'Entered text'
     }
     case 'browser_press_key': {
+      const held = /^holding\s+([^·\n:]+)/mu.exec(text)
+      if (held) return `Holding ${held[1].split('+').map(keyName).filter(Boolean).join(' + ')}`
+      const released = /^released\s+([^·\n:]+)/mu.exec(text)
+      if (released) return `Released ${released[1].split('+').map(keyName).filter(Boolean).join(' + ')}`
       const match = /^pressed\s+([^·\n]+)/u.exec(text)
       if (!match) return 'Pressed the key'
       return `Pressed ${match[1].split('+').map(keyName).filter(Boolean).join(' + ')}`

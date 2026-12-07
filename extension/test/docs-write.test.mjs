@@ -434,6 +434,15 @@ function fakeWrite(options = {}) {
 
 const runWrite = (fake, blocks) => docsWrite({}, { action: 'write', blocks }, fake.io)
 
+test('Docs write measures export change instead of inferring it from completed status', async () => {
+  const changed = await runWrite(fakeWrite(), [{ text: 'New paragraph' }])
+  assert.equal(changed.docs.status, 'completed')
+  assert.equal(changed.observed, 'changed')
+  const unchanged = await runWrite(fakeWrite({ blocks: [para('')] }), [{ blank: true }])
+  assert.equal(unchanged.docs.status, 'completed')
+  assert.equal(unchanged.observed, 'unchanged')
+})
+
 test('Docs write composes formatted paragraphs, blank space, and adjacent lists with export verification', async () => {
   const fake = fakeWrite()
   const result = await runWrite(fake, [
@@ -475,6 +484,25 @@ test('Docs write composes formatted paragraphs, blank space, and adjacent lists 
   assert.equal(fake.exports.length, 3)
   assert.equal(fake.snapshots(), 0)
   assert.equal(fake.events.some(event => event.startsWith('hex:')), false)
+})
+
+test('an aborted command stops a Docs write between blocks', async () => {
+  const fake = fakeWrite()
+  const controller = new AbortController()
+  const insert = fake.io.insertTrustedText
+  let inserted = 0
+  fake.io.insertTrustedText = async (tabId, text) => {
+    await insert(tabId, text)
+    inserted += 1
+    if (inserted === 1) controller.abort()
+  }
+  await assert.rejects(
+    docsWrite({ signal: controller.signal }, { action: 'write', blocks: [{ text: 'First block' }, { text: 'Second block' }] }, fake.io),
+    error => error.code === 'COMMAND_ABORTED',
+  )
+  assert.equal(inserted, 1)
+  assert.equal(fake.state.blocks.some(block => block.text === 'Second block'), false)
+  assert.equal(fake.events.some(event => event.includes('Second block')), false)
 })
 
 test('Docs write leaves unset Title, Subtitle, and heading attributes to the named style', async () => {
@@ -938,6 +966,37 @@ test('write verification fills a span\'s missing font, size, or color from the e
   assert.equal(docsWriteBlockDifference(merged, expected, false, p), 'formatted runs: expected 3 ("Under" + " and italic" + " end."), found 1 ("Under and italic end.")')
   assert.equal(docsWriteBlockDifference(undefined, expected), 'the block is missing')
   assert.equal(docsWriteBlockDifference({ ...actual, style: 'H1' }, expected, false, p), 'style: expected "P", found "H1"')
+})
+
+test('Docs auto-linkifying a bare URL does not fail write verification', () => {
+  const plain = (text, extra = {}) => ({ text, bold: false, italic: false, underline: false, strike: false, ...extra })
+  const text = 'Mount Royal Park — Details: montreal.ca/en/places/mount-royal-park'
+  const expected = { kind: 'para', style: 'P', text, owner: 0, runs: [plain(text)] }
+  const linkRun = plain('montreal.ca/en/places/mount-royal-park', {
+    underline: true,
+    color: '#1155cc',
+    href: 'https://montreal.ca/en/places/mount-royal-park',
+  })
+  const linkified = {
+    kind: 'para', style: 'P', text,
+    runs: [plain('Mount Royal Park — Details: '), linkRun],
+  }
+  assert.equal(docsWriteBlockDifference(linkified, expected), undefined)
+
+  // A split that is not an auto-link still fails.
+  const boldSplit = { ...linkified, runs: [plain('Mount Royal Park — Details: '), plain('montreal.ca/en/places/mount-royal-park', { bold: true })] }
+  assert.match(docsWriteBlockDifference(boldSplit, expected), /formatted runs: expected 1/)
+
+  // An auto-link whose other marks differ still fails.
+  const wrongMarks = { ...linkified, runs: [plain('Mount Royal Park — Details: ', { italic: true }), linkRun] }
+  assert.match(docsWriteBlockDifference(wrongMarks, expected), /formatted runs: expected 1/)
+
+  // Different text is never tolerated, link or not.
+  const otherText = {
+    ...linkified,
+    runs: [plain('Mount Royal Park — Details: '), plain('montreal.ca/en/other', { underline: true, color: '#1155cc', href: 'https://montreal.ca/en/other' })],
+  }
+  assert.match(docsWriteBlockDifference(otherText, expected), /formatted runs: expected 1/)
 })
 
 test('Docs write allows at most one trailing empty Normal paragraph after page_break on an empty paragraph', async () => {
@@ -1597,4 +1656,74 @@ test('Docs write verifies a blank directly before a page break in the order live
   const plainRes = await runWrite(plain, [{ text: 'Alpha' }, { blank: true }, { text: 'Beta' }])
   assert.equal(plainRes.docs.status, 'completed', JSON.stringify(plainRes.docs))
   assert.deepEqual(shape(plain), ['P:Alpha', 'P:', 'P:Beta'])
+})
+
+test('S3a anchored Docs write never takes its baseline from the read cache', async () => {
+  // The anchored path verifies a FRESH post-mutation export against its
+  // baseline, so a cached baseline (seeded by browser_docs_read right after a
+  // document-tab switch) can disagree with the live document and make the
+  // position loop refuse on its first read with DOCS_WRITE_POSITION.
+  const fake = fakeAnchoredWrite([para('Anchor'), para('Keep intact')])
+  const calls = []
+  const fetchExport = fake.io.fetchExport
+  fake.io.fetchExport = async (url, format, exportOptions) => {
+    calls.push({ format, allowCache: exportOptions?.allowCache, cacheSource: exportOptions?.cacheSource })
+    return fetchExport()
+  }
+
+  const result = await docsWrite({}, {
+    action: 'write',
+    after_text: 'Anchor',
+    blocks: [{ text: 'Inserted' }],
+  }, fake.io)
+
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(calls.length > 0, true)
+  assert.equal(calls[0].allowCache, undefined, 'the anchored baseline must be a fresh export')
+  assert.equal(calls[0].cacheSource, 'read', 'it must still seed the cache')
+  assert.equal(calls.some(call => call.allowCache !== undefined), false, 'no anchored write stage may read the cache')
+})
+
+test('S3a anchored Docs write ignores a stale cached baseline instead of failing DOCS_WRITE_POSITION', async () => {
+  // Regression for the 2026-12-07 live failure: a cached baseline that no
+  // longer matches the live document used to make the first attempt refuse
+  // while an identical retry succeeded.
+  const fake = fakeAnchoredWrite([para('Anchor'), para('Keep intact')])
+  const fetchExport = fake.io.fetchExport
+  let cachedReads = 0
+  fake.io.fetchExport = async (url, format, exportOptions) => {
+    const exported = await fetchExport()
+    if (exportOptions?.allowCache === undefined) return exported
+    cachedReads += 1
+    // What browser_docs_read cached before the tab switch finished settling.
+    return { ...exported, body: exported.body.replace('Keep intact', 'Keep intact (pre-settle)') }
+  }
+
+  const result = await docsWrite({}, {
+    action: 'write',
+    after_text: 'Anchor',
+    blocks: [{ text: 'Inserted' }],
+  }, fake.io)
+
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(cachedReads, 0, 'a stale cached baseline must never reach the anchored path')
+  assert.deepEqual(fake.state.blocks.map(block => `${block.style}:${block.text}`), [
+    'P:Anchor',
+    'P:Inserted',
+    'P:Keep intact',
+  ])
+})
+
+test('S3a unanchored Docs write still reuses a cached baseline', async () => {
+  const fake = fakeWrite()
+  const calls = []
+  const fetchExport = fake.io.fetchExport
+  fake.io.fetchExport = async (url, format, exportOptions) => {
+    calls.push({ allowCache: exportOptions?.allowCache })
+    return fetchExport()
+  }
+
+  const result = await runWrite(fake, [{ text: 'Appended' }])
+  assert.equal(result.docs.status, 'completed', JSON.stringify(result.docs))
+  assert.equal(calls[0].allowCache, 'any', 'the unanchored append path keeps its cached baseline')
 })

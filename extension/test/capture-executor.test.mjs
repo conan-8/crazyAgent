@@ -574,13 +574,14 @@ test('Docs equation toolbar: unlabelled type is sent as per-character key events
   const events = keyEvents(fake)
   assert.deepEqual(events.map(e => [e.type, e.key]), [
     ['keyDown', 'x'], ['keyUp', 'x'],
-    ['keyDown', '^'], ['keyUp', '^'],
+    ['rawKeyDown', 'Shift'], ['keyDown', '^'], ['keyUp', '^'], ['keyUp', 'Shift'],
     ['keyDown', '2'], ['keyUp', '2'],
   ])
   assert.deepEqual(events.filter(e => e.type === 'keyDown').map(e => e.text), ['x', '^', '2'])
   const caret = events.filter(e => e.key === '^')
   assert.ok(caret.every(e => e.modifiers === 8 && e.code === 'Digit6' && e.windowsVirtualKeyCode === 54), '^ is Shift+6')
-  assert.ok(events.filter(e => e.key !== '^').every(e => e.modifiers === 0))
+  assert.ok(events.filter(e => e.key !== '^' && e.key !== 'Shift').every(e => e.modifiers === 0))
+  assert.deepEqual(events.filter(e => e.key === 'Shift').map(e => e.modifiers), [8, 0])
   assert.equal(result.changed, null)
   assert.equal(result.typed.canvasEditor, true)
   assert.equal(result.typed.canvasEditorName, 'Google Docs')

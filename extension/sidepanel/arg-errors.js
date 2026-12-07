@@ -10,5 +10,6 @@ export function unknownArgumentMessage(context, value, allowed) {
   const list = [...allowed]
   const unknown = Object.keys(value ?? {}).find(key => !list.includes(key))
   if (unknown === undefined) return undefined
+  if (list.length === 0) return `${context} received unknown argument ${JSON.stringify(unknown)} and takes no arguments`
   return `${context} received unknown argument ${JSON.stringify(unknown)}. Allowed: ${list.join(', ')}`
 }

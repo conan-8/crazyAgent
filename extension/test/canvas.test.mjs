@@ -21,6 +21,7 @@ import {
   resolveCanvasActionView,
   resolveCanvasImageBasis,
   resolveImageBasis,
+  shouldCaptureAutoView,
   summarizeContentProbe,
 } from '../sidepanel/browser.js'
 
@@ -32,6 +33,22 @@ import {
  * @param {Array<Record<string, any>>} frames
  */
 const probeFrames = frames => frames.map(frame => ({ frameId: frame.frameId, result: frame }))
+
+test('auto views capture dominant visible canvases without penalizing ordinary DOM pages', () => {
+  const viewport = { width: 1000, height: 600 }
+  const canvas = { kind: 'canvas', x: 0, y: 0, w: 1000, h: 600 }
+  const metrics = surfaces => ({ viewport, surfaces })
+  assert.equal(shouldCaptureAutoView(metrics([canvas]), 0), true)
+  assert.equal(shouldCaptureAutoView(metrics([canvas]), 8), true)
+  assert.equal(shouldCaptureAutoView(metrics([canvas]), 9), false)
+  assert.equal(shouldCaptureAutoView(metrics([]), 0), false)
+  assert.equal(shouldCaptureAutoView(metrics([{ ...canvas, w: 100, h: 100 }]), 0), false)
+  assert.equal(shouldCaptureAutoView(metrics([{ ...canvas, x: 800 }]), 0), false)
+  assert.equal(shouldCaptureAutoView(metrics([{ ...canvas, y: 600 }]), 0), false)
+  assert.equal(shouldCaptureAutoView(metrics([{ ...canvas, kind: 'iframe' }]), 0), false)
+  assert.equal(shouldCaptureAutoView({ viewport: { width: 0, height: 600 }, surfaces: [canvas] }, 0), false)
+  assert.equal(shouldCaptureAutoView(undefined, 0), false)
+})
 
 test('summarizeContentProbe sums page signals and prefers the readable focused frame', () => {
   const summary = summarizeContentProbe(probeFrames([
@@ -392,6 +409,81 @@ test('deriveLayoutShiftOutcome is quiet before any view or without a shift', () 
   const stored = { fingerprint: { layout: [control('Row 1', 20, 100)] } }
   assert.deepEqual(deriveLayoutShiftOutcome(stored, metrics), { layoutChanged: false })
   assert.deepEqual(deriveLayoutShiftOutcome({ fingerprint: {} }, metrics), { layoutChanged: false })
+})
+
+test('deriveLayoutShiftOutcome stays quiet when a HUD control only rewrites its own text', () => {
+  const stored = {
+    fingerprint: { layout: [control('Row 1', 20, 100), control('00:41', 900, 20)] },
+  }
+  const metrics = {
+    fingerprint: { layout: [control('Row 1', 20, 100), control('00:42', 900, 20)] },
+  }
+  assert.deepEqual(deriveLayoutShiftOutcome(stored, metrics), { layoutChanged: false })
+})
+
+test('deriveLayoutShiftOutcome stays quiet when a control only changes its own width', () => {
+  const stored = { fingerprint: { layout: [control('Row 1', 20, 100), control('Saving', 900, 20)] } }
+  const metrics = {
+    fingerprint: {
+      layout: [control('Row 1', 20, 100), { tag: 'button', text: 'Saved to Drive', x: 900, y: 20, w: 140, h: 24 }],
+    },
+  }
+  assert.deepEqual(deriveLayoutShiftOutcome(stored, metrics), { layoutChanged: false })
+})
+
+test('deriveLayoutShiftOutcome invalidates stationary actionable control renames (Cancel -> Delete) while keeping passive HUD status updates quiet', () => {
+  const before = { fingerprint: { layout: [control('Cancel', 200, 120), control('Keep', 200, 160)] } }
+  const after = { fingerprint: { layout: [control('Delete', 200, 120), control('Keep', 200, 160)] } }
+  const diff = compareLayoutFingerprints(before.fingerprint.layout, after.fingerprint.layout)
+  assert.equal(diff.structural, true)
+  assert.equal(diff.geometryChanged, false)
+  assert.equal(diff.actionableChanged, true)
+
+  const outcome = deriveLayoutShiftOutcome(before, after)
+  assert.equal(outcome.layoutChanged, true)
+  assert.equal(outcome.layoutShift.actionableChanged, true)
+  assert.match(outcome.layoutNote, /added, removed, or renamed/u)
+
+  const canvasErr = canvasBasisError(
+    { url: 'https://docs.google.com/document/d/1/edit', viewport: { width: 1000, height: 700 }, scroll: { x: 0, y: 0 }, fingerprint: before.fingerprint },
+    { url: 'https://docs.google.com/document/d/1/edit', viewport: { width: 1000, height: 700 }, fingerprint: after.fingerprint },
+    { x: 0, y: 0 },
+  )
+  assert.equal(canvasErr?.code, 'STALE_VIEW')
+
+  // Interactive ARIA div renaming in place also invalidates.
+  const ariaBefore = { fingerprint: { layout: [{ tag: 'div', role: 'button', actionable: true, text: 'Cancel', x: 20, y: 40, w: 80, h: 28 }] } }
+  const ariaAfter = { fingerprint: { layout: [{ tag: 'div', role: 'button', actionable: true, text: 'Delete', x: 20, y: 40, w: 80, h: 28 }] } }
+  assert.equal(deriveLayoutShiftOutcome(ariaBefore, ariaAfter).layoutChanged, true)
+
+  // Non-actionable HUD status/scoreboard element rewriting arbitrary text stays quiet.
+  const hudBefore = { fingerprint: { layout: [{ tag: 'div', role: 'status', actionable: false, text: 'Red 12 · Blue 8 · 01:42', x: 400, y: 8, w: 180, h: 24 }] } }
+  const hudAfter = { fingerprint: { layout: [{ tag: 'div', role: 'status', actionable: false, text: 'Red 14 · Blue 8 · 01:41', x: 400, y: 8, w: 184, h: 24 }] } }
+  assert.deepEqual(deriveLayoutShiftOutcome(hudBefore, hudAfter), { layoutChanged: false })
+})
+
+test('deriveLayoutShiftOutcome still reports a control that appears, disappears, or resizes', () => {
+  const base = [control('Row 1', 20, 100)]
+  const added = deriveLayoutShiftOutcome(
+    { fingerprint: { layout: base } },
+    { fingerprint: { layout: [...base, control('More fonts', 20, 140)] } },
+  )
+  assert.equal(added.layoutChanged, true)
+  assert.equal(added.layoutShift.geometryChanged, true)
+
+  const removed = deriveLayoutShiftOutcome(
+    { fingerprint: { layout: [...base, control('More fonts', 20, 140)] } },
+    { fingerprint: { layout: base } },
+  )
+  assert.equal(removed.layoutChanged, true)
+  assert.equal(removed.layoutShift.geometryChanged, true)
+
+  const resized = deriveLayoutShiftOutcome(
+    { fingerprint: { layout: [control('Row 1', 20, 100)] } },
+    { fingerprint: { layout: [{ tag: 'button', text: 'Row 2', x: 20, y: 100, w: 100, h: 48 }] } },
+  )
+  assert.equal(resized.layoutChanged, true)
+  assert.equal(resized.layoutShift.geometryChanged, true)
 })
 
 /* ---------------------------------------------------------------- */
@@ -949,6 +1041,13 @@ test('resolveCanvasActionView honors explicit compact/none ONLY on DOM-verified 
   assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: false, frameId: 0 } }), 'full')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 } }), 'compact')
   assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: true, frameId: 0 } }), 'none')
+  // Dropdown/popup triggers (aria-haspopup / combobox) open new menu options:
+  // never honor view:"none" (which hides newly opened labels); main-toolbar
+  // triggers stay full, while in-dialog triggers upgrade none -> compact.
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: false, hasPopup: true, frameId: 0 } }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, hasPopup: true, frameId: 0 } }), 'full')
+  assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: true, hasPopup: true, frameId: 0 } }), 'compact')
+  assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, hasPopup: true, frameId: 0 } }), 'compact')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: false, frameId: 3 } }), 'compact')
   assert.equal(resolveCanvasActionView(docsTab, 'none', { op: 'click', target: { popup: false, frameId: 3 } }), 'none')
   assert.equal(resolveCanvasActionView(docsTab, 'compact', { op: 'click', target: { popup: true, frameId: 0 }, navigated: true }), 'full')

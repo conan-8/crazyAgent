@@ -105,3 +105,41 @@ test('trusted drag settles every move before release and preserves collapsed dra
   assert.equal(collapsed.changed, false)
   assert.deepEqual(collapsed.signals, [])
 })
+
+test('select_option refuses non-native controls with actionable guidance and no input', async t => {
+  fakeSelectionBrowser(t)
+  const previousState = globalThis.__crazyagent
+  t.after(() => { globalThis.__crazyagent = previousState })
+  const effects = []
+  const elements = ['INPUT', 'TEXTAREA', 'DIV', 'BUTTON', 'SELECT'].map(tagName => ({
+    tagName, value: 'old', selectedIndex: 0,
+    options: [{ value: 'new', textContent: 'New option' }],
+    focus: () => effects.push(`${tagName}:focus`),
+    dispatchEvent: event => effects.push(`${tagName}:${event.type}`),
+  }))
+  globalThis.__crazyagent = { byId: new Map(elements.map((element, index) => [index + 1, element])) }
+  const labels = elements.map((element, index) => ({ id: index + 1, tag: element.tagName.toLowerCase(), text: `Control ${index + 1}`, x: 10, y: 10 + index * 40, w: 150, h: 30 }))
+  const originalScript = globalThis.chrome.scripting.executeScript
+  globalThis.chrome.scripting.executeScript = async request => {
+    if (request.func?.name === 'selectOption') return [{ result: await request.func(...request.args) }]
+    const result = await originalScript(request)
+    if (request.func?.name === 'labelPage') Object.assign(result[0].result, { labels, knownLabels: labels })
+    return result
+  }
+  await execute('snapshot', {}, {})
+  for (let label = 1; label <= 4; label += 1) {
+    await assert.rejects(execute('select_option', { label, option: 'New option', view: 'none' }, {}), error => {
+      assert.equal(error.code, 'NOT_SELECT')
+      assert.match(error.message, /requires a native <select>/)
+      assert.match(error.message, /browser_type.*input\/textarea/)
+      assert.match(error.message, /browser_click.*custom/)
+      return true
+    })
+    assert.equal(elements[label - 1].value, 'old')
+    assert.deepEqual(effects, [])
+  }
+  const selected = await execute('select_option', { label: 5, option: 'New option', view: 'none' }, {})
+  assert.deepEqual(selected.selected, { value: 'new', text: 'New option' })
+  assert.deepEqual(effects, ['SELECT:focus', 'SELECT:input', 'SELECT:change'])
+  assert.equal(elements[4].value, 'new')
+})

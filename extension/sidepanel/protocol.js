@@ -41,3 +41,62 @@ export function formatBytes(bytes) {
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`
   return `${(value / (1024 * 1024)).toFixed(2)} MiB`
 }
+
+/**
+ * @typedef {Object} BridgeClose
+ * @property {'auth' | 'executor' | 'replaced' | 'offline'} kind
+ * @property {string} message
+ * @property {string} actionLabel
+ * @property {boolean} reconnect
+ * @property {string} phase
+ */
+
+/**
+ * Decide what the panel does when the bridge socket closes.
+ *
+ * The bridge keeps one UI slot. A second side panel (or the background
+ * executor) takes that slot by evicting the current one with code 4000.
+ * Reconnecting after that eviction would evict the new owner in turn, so the
+ * panel only reconnects when the companion itself is unreachable.
+ *
+ * @param {{code?: number, reason?: string}} event
+ * @returns {BridgeClose}
+ */
+export function classifyBridgeClose(event) {
+  const code = Number(event?.code ?? 0)
+  const reason = String(event?.reason ?? '')
+  if (code === 4001) {
+    return {
+      kind: 'auth',
+      message: 'Invalid pairing token. Copy the token printed by npm run dev into Settings.',
+      actionLabel: 'Open settings',
+      reconnect: false,
+      phase: 'Companion offline',
+    }
+  }
+  if (code === 4000) {
+    if (reason.includes('background executor')) {
+      return {
+        kind: 'executor',
+        message: 'The background executor took over the bridge. Reconnecting…',
+        actionLabel: 'Reconnect',
+        reconnect: true,
+        phase: 'Companion offline',
+      }
+    }
+    return {
+      kind: 'replaced',
+      message: 'Another crazyAgent panel took over the bridge. Close the other panel, then reconnect.',
+      actionLabel: 'Reconnect',
+      reconnect: false,
+      phase: 'Replaced by another panel',
+    }
+  }
+  return {
+    kind: 'offline',
+    message: 'Companion offline. Start it with npm run dev, then reconnect.',
+    actionLabel: 'Reconnect',
+    reconnect: true,
+    phase: 'Companion offline',
+  }
+}

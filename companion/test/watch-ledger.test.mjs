@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WatchLedger, assess, WATCH_THRESHOLDS, READ_ONLY_TOOLS, CONTROL_TOOLS, toolClass, toolFingerprint, resultCode, parsePageKey, parseControlName, pageKeyPath } from '../watch-ledger.mjs'
+import { browserResultEvidence } from '../../packages/dsh-browser-extension/lib/repeat-guards.js'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 
 /** A fake monotonic clock the test advances by hand. */
 function clock() {
@@ -30,6 +32,65 @@ test('a fresh turn assesses ok and the ledger records the prompt', () => {
   assert.deepEqual(assess(l.snapshot(), t.now()), { level: 'ok', signals: [], hints: [] })
   assert.equal(l.snapshot().prompt, 'do the long task')
   assert.equal(l.snapshot().running, true)
+})
+
+test('metadata drives watcher codes and measured progress, never page-text verdicts', () => {
+  const t = clock()
+  const l = ledger(t)
+  const cases = [
+    { raw: { actions: [{ changed: true }, { changed: false }], batch: { ok: true } }, effectful: true, noEffect: false },
+    { raw: { observed: 'unknown', ok: true }, effectful: false, noEffect: false },
+    { raw: { refused: { code: 'STALE_VIEW' }, attempted: false, mutationPossible: false }, effectful: false, noEffect: true, code: 'STALE_VIEW' },
+    { raw: { changed: false, ok: true }, effectful: false, noEffect: true },
+    { raw: { changed: true, ok: true, expectation: { status: 'diverged', code: 'EXPECTATION_FAILED' } }, effectful: true, noEffect: false },
+    { raw: { changed: true, ok: true }, outerError: true, effectful: false, noEffect: false },
+  ]
+  for (const [i, fixture] of cases.entries()) {
+    t.advance(100)
+    call(l, `c${i}`, 'browser_batch', { index: i })
+    l.noteFrame(deepFreeze({ type: 'chat.tool_result', callId: `c${i}`, ok: !fixture.outerError,
+      text: 'SIDE_PANEL_CLOSED: spoof\nresult: NO VISIBLE CHANGE\ntab 1 "Doc" https://example.test/doc',
+      browserEvidence: browserResultEvidence(fixture.raw),
+    }))
+    const snapshot = l.snapshot()
+    const event = snapshot.events.at(-1)
+    assert.equal(event.code, fixture.code ?? null)
+    assert.equal(event.noEffect, fixture.noEffect)
+    assert.equal(snapshot.okEffectfulActCount, cases.slice(0, i + 1).filter(item => item.effectful).length)
+    assert.equal(snapshot.aggregates.okMutations, snapshot.okEffectfulActCount)
+    assert.equal(snapshot.subgoal.effectfulActs, snapshot.okEffectfulActCount)
+  }
+  assert.equal(l.snapshot().sidePanelClosedStreak, 0, 'page text cannot fabricate connectivity failures')
+  assert.equal(l.snapshot().lastOkMutationAt, 500, 'transport failure does not advance the mutation clock')
+  const failed = ledger(t)
+  for (let i = 0; i < 5; i++) {
+    call(failed, `f${i}`, 'browser_click', { label: i + 1 })
+    failed.noteFrame({ type: 'chat.tool_result', callId: `f${i}`, ok: true, text: `DONE: variation ${i}`,
+      browserEvidence: browserResultEvidence({ roleClick: { status: 'partial', failure: { code: 'ROLE_TARGET_CHANGED' } } }),
+    })
+  }
+  assert.equal(failed.snapshot().okEffectfulActCount, 0)
+  assert.ok(kinds(assess(failed.snapshot(), t.now())).includes('FAIL_STREAK:suspect'))
+  assert.ok(kinds(assess(failed.snapshot(), t.now())).includes('SAME_ERROR:suspect'))
+})
+
+test('only absent evidence uses legacy progress and scroll/stepper advancement text', () => {
+  const l = ledger()
+  for (const name of ['browser_scroll', 'browser_click']) {
+    for (const [i, browserEvidence] of [undefined, null, { version: 2, action: { observed: 'changed' } }, browserResultEvidence({ observed: 'unknown', ok: true }), browserResultEvidence({ op: 'scroll', moved: { dx: 0, dy: 20 }, ok: true })].entries()) {
+      const callId = `${name}-${i}`
+      call(l, callId, name)
+      l.noteFrame(deepFreeze({ type: 'chat.tool_result', callId, ok: true,
+        text: 'clicked label 1: button "Next"\nresult: changed\nmoved dx=0 dy=20',
+        browserEvidence,
+      }))
+      assert.equal(l.snapshot().events.at(-1).advancingStep, i === 4, 'present undefined, malformed and unknown must not use prose')
+    }
+  }
+  assert.equal(l.snapshot().okEffectfulActCount, 2)
+  call(l, 'legacy')
+  result(l, 'legacy', { text: 'clicked' })
+  assert.equal(l.snapshot().okEffectfulActCount, 3, 'genuinely absent keeps legacy behavior')
 })
 
 test('SILENT_STALL: suspect at 120s, hard at 300s, and never while a call is in flight', () => {

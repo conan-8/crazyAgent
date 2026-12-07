@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execute } from '../sidepanel/browser.js'
+import { parseDragArgs } from '../sidepanel/drag.js'
 
 let nextTabId = 100
 
@@ -9,6 +10,7 @@ function chromeEvent() {
   return {
     addListener: listener => listeners.add(listener),
     removeListener: listener => listeners.delete(listener),
+    emit: (...args) => { for (const listener of [...listeners]) listener(...args) },
   }
 }
 
@@ -29,6 +31,7 @@ function fakeBrowser(t, options = {}) {
     url: tab.url,
     timeOrigin: 1_700_000_000_000,
     readyState: 'complete',
+    surfaces: options.surfaces ?? [],
     viewport: { width: 800, height: 600, dpr: 1 },
     scroll: { x: 0, y: 0, maxX: 0, maxY: 0, container: 'document', pageHeight: 600, pageWidth: 800, atTop: true, atBottom: true },
     fingerprint: { url: tab.url, title: tab.title, scrollX: 0, scrollY: 0, textLen: 0, active: '', layout: [] },
@@ -63,8 +66,13 @@ function fakeBrowser(t, options = {}) {
           const found = fake.conditionResults.length > 0 ? fake.conditionResults.shift() : fake.conditionDefault
           return [{ result: { found, elapsedMs: 1 } }]
         }
+        if (name === 'settleQuietWindowPage') {
+          if (options.settleUnavailable) throw new Error('page script unavailable')
+          return [{ result: { settled: options.settleResult ?? true, waitedMs: 5 } }]
+        }
         if (name === 'syntheticKeyPage') {
           fake.mutations += 1
+          options.afterAction?.(fake)
           return [{ result: { dispatched: true } }]
         }
         if (name === 'pageMetrics') return [{ result: metrics() }]
@@ -97,6 +105,7 @@ function fakeBrowser(t, options = {}) {
       return origExec(request)
     }
   }
+  fake.onUpdated = globalThis.chrome.tabs.onUpdated
   t.after(() => {
     globalThis.chrome = previousChrome
     globalThis.createImageBitmap = previousCreateImageBitmap
@@ -105,6 +114,111 @@ function fakeBrowser(t, options = {}) {
 }
 
 const keyAction = (args = {}) => ({ op: 'press_key', args: { key: 'Enter', ...args } })
+
+test('batch settles after the last action and before the single final view', async t => {
+  const fake = fakeBrowser(t)
+  const result = await execute('batch', { view: 'none', actions: [keyAction()] }, {})
+
+  assert.equal(result.batch.ok, true)
+  assert.equal(result.batch.settle.settled, true)
+  assert.ok(Number.isFinite(result.batch.settle.waitedMs))
+  const calls = fake.scriptCalls.map(call => call.name)
+  const settleAt = calls.indexOf('settleQuietWindowPage')
+  const actionAt = calls.indexOf('syntheticKeyPage')
+  assert.ok(actionAt >= 0 && settleAt > actionAt, `settle must run after the last action, saw ${JSON.stringify(calls)}`)
+})
+
+test('batch reports an unobserved settle instead of claiming one, and still returns its view', async t => {
+  const fake = fakeBrowser(t, { settleUnavailable: true })
+  const result = await execute('batch', { view: 'none', actions: [keyAction()] }, {})
+
+  assert.equal(result.batch.ok, true)
+  assert.equal(result.batch.settle.settled, false)
+  assert.equal(result.batch.settle.reason, 'settle-unavailable')
+  assert.equal(result.view, 'none')
+  assert.equal(fake.mutations, 1, 'a settle that could not run must not undo or repeat the action')
+})
+
+test('batch waits for a navigation the last action started before capturing', async t => {
+  const fake = fakeBrowser(t, {
+    afterAction: current => {
+      current.tab.status = 'loading'
+      setTimeout(() => {
+        current.tab.status = 'complete'
+        current.onUpdated.emit(current.tab.id, { status: 'complete' })
+      }, 20)
+    },
+  })
+  const navigated = await execute('batch', { view: 'none', actions: [keyAction()] }, {})
+
+  assert.equal(navigated.batch.ok, true)
+  assert.ok(
+    Number.isFinite(navigated.batch.settle.navigationWaitedMs),
+    'a tab the last action left loading must be waited for, not captured mid-load',
+  )
+  assert.equal(fake.tab.status, 'complete')
+})
+
+test('batch skips the settle when no action dispatched input', async t => {
+  const fake = fakeBrowser(t)
+  const result = await execute('batch', { view: 'none', actions: [{ op: 'click', args: { label: 99 } }] }, {})
+
+  assert.equal(result.batch.ok, false)
+  assert.equal(result.actions[0].attempted, false)
+  assert.equal(result.batch.settle.reason, 'no-input-dispatched')
+  assert.equal(fake.scriptCalls.filter(call => call.name === 'settleQuietWindowPage').length, 0)
+})
+
+test('canvas batch key input does not turn unmeasured pixels into no visible change', async t => {
+  fakeBrowser(t, { enableDebugger: true, surfaces: [{ kind: 'canvas', x: 0, y: 0, w: 800, h: 600 }] })
+  const result = await execute('batch', { view: 'none', actions: [keyAction({ key: 'a' })] }, {})
+  assert.equal(result.batch.ok, true)
+  assert.equal(result.actions[0].changed, null)
+  assert.equal(result.actions[0].observed, 'unknown')
+})
+
+test('guarded batch pre-input refusals stay attempted:false and dispatch nothing', async t => {
+  const fake = fakeBrowser(t)
+  const result = await execute('batch', {
+    view: 'none',
+    actions: [
+      { op: 'click', args: { label: 99, before: { ms: 0 } } },
+      keyAction({ after: { ms: 0 } }),
+    ],
+  }, {})
+
+  assert.equal(result.batch.ok, false)
+  assert.equal(result.batch.stoppedEarly, true)
+  assert.equal(result.batch.executed, 1)
+  assert.equal(result.actions[0].error.code, 'UNKNOWN_LABEL')
+  assert.equal(result.actions[0].before.found, true)
+  assert.equal(result.actions[0].attempted, false, 'a refusal before input must not claim an attempt')
+  assert.equal(result.actions[0].mutationPossible, false, 'a refusal before input cannot have mutated the page')
+  assert.equal(fake.mutations, 0)
+  assert.equal(fake.captures, 0)
+})
+
+test('an aborted command stops a batch between actions', async t => {
+  const fake = fakeBrowser(t)
+  const controller = new AbortController()
+  const originalExecuteScript = globalThis.chrome.scripting.executeScript
+  globalThis.chrome.scripting.executeScript = async request => {
+    const result = await originalExecuteScript(request)
+    if (request.func?.name === 'waitForConditionsPage') controller.abort()
+    return result
+  }
+  await assert.rejects(execute('batch', {
+    view: 'none',
+    actions: [
+      { op: 'wait_for', args: { url: '/ready', ms: 0 } },
+      keyAction({ before: { ms: 0 } }),
+    ],
+  }, {}, { signal: controller.signal }), error => error.code === 'COMMAND_ABORTED')
+
+  assert.equal(fake.scriptCalls.filter(call => call.name === 'waitForConditionsPage').length, 1)
+  assert.equal(fake.mutations, 0, 'the second action must not dispatch input after the abort')
+  assert.equal(fake.captures, 0, 'an aborted batch must not capture another view')
+})
 
 test('batch guards run around dispatch with successful outcomes and one final view', async t => {
   const fake = fakeBrowser(t)
@@ -261,8 +375,69 @@ test('standalone wait_for defaults omitted view to compact (or full after naviga
   assert.equal(navFake.captures, 1)
 })
 
+test('navigate accepts history new_tab false without creating a tab', async t => {
+  const fake = fakeBrowser(t, { enableDebugger: true })
+  const calls = []
+  for (const [method, history] of [['goBack', 'back'], ['goForward', 'forward'], ['reload', 'reload']]) {
+    globalThis.chrome.tabs[method] = async id => {
+      assert.equal(id, fake.tab.id)
+      calls.push(history)
+      fake.tab.url = `https://example.test/${history}-${calls.length}`
+    }
+  }
+  globalThis.chrome.tabs.create = async args => { calls.push('create'); fake.tab.url = args.url; return { ...fake.tab } }
+  globalThis.chrome.tabs.update = async (id, args) => { assert.equal(id, fake.tab.id); calls.push('update'); fake.tab.url = args.url; return { ...fake.tab } }
+  for (const history of ['back', 'forward', 'reload']) {
+    for (const extra of [{}, { new_tab: false }]) {
+      const count = calls.length
+      const value = await execute('navigate', { history, ...extra }, {})
+      assert.deepEqual(calls.slice(count), [history])
+      assert.equal(value.navigated.history, history)
+      assert.equal(value.navigated.newTab, false)
+    }
+  }
+  for (const new_tab of [false, true]) {
+    const count = calls.length
+    const value = await execute('navigate', { url: 'https://example.test/destination', new_tab }, {})
+    assert.deepEqual(calls.slice(count), [new_tab ? 'create' : 'update'])
+    assert.equal(value.navigated.newTab, new_tab)
+  }
+})
+
+test('navigate refuses malformed defaults and conflicting targets before input', async t => {
+  const fake = fakeBrowser(t, { enableDebugger: true })
+  const mutations = []
+  for (const method of ['goBack', 'goForward', 'reload', 'update', 'create']) {
+    globalThis.chrome.tabs[method] = async () => { mutations.push(method); throw new Error('unexpected navigation') }
+  }
+  const invalid = [
+    {}, { new_tab: false }, { url: 'not a url' }, { url: 'ftp://example.test' }, { history: 'sideways' },
+    ...['back', 'forward', 'reload'].map(history => ({ history, new_tab: true })),
+    ...[null, '', 'false', 'true', 0, 1, [], {}].flatMap(new_tab => [
+      { history: 'back', new_tab }, { url: 'https://example.test', new_tab },
+    ]),
+    ...[null, '', 0, false, [], ['back'], {}, { toString: () => 'back' }].flatMap(value => [
+      { history: value, new_tab: false }, { url: value, new_tab: false },
+      { url: value, history: 'back', new_tab: false }, { url: 'https://example.test', history: value, new_tab: false },
+    ]),
+    { url: ['https://example.test'], new_tab: false },
+    { url: { toString: () => 'https://example.test' }, new_tab: false },
+    { url: 'https://example.test', history: 'back', new_tab: false },
+  ]
+  for (const args of invalid) {
+    await assert.rejects(execute('navigate', args, {}), error => ['BAD_NAVIGATE', 'BAD_URL'].includes(error.code), JSON.stringify(args))
+    assert.deepEqual(mutations, [], `invalid navigation dispatched input: ${JSON.stringify(args)}`)
+  }
+  assert.equal(fake.scriptCalls.length, 0)
+  assert.equal(fake.captures, 0)
+})
+
 test('standalone wait_for rejects unknown fields and invalid views before page access', async t => {
   const fake = fakeBrowser(t)
+  // An empty text is a no-op field, not an error: it must not reject a wait that
+  // carries another condition, but it must not count as a condition either.
+  await assert.rejects(execute('wait_for', { text: '' }, {}), error => error.code === 'BAD_WAIT' && /at least one of/u.test(error.message))
+  await assert.rejects(execute('wait_for', { url: '' }, {}), error => error.code === 'BAD_WAIT' && /non-empty/u.test(error.message))
   await assert.rejects(execute('wait_for', { url: '/ready', surprise: true }, {}), error => error.code === 'BAD_WAIT')
   for (const view of ['fresh', null]) {
     await assert.rejects(execute('wait_for', { url: '/ready', view }, {}), error => error.code === 'BAD_VIEW')
@@ -383,4 +558,79 @@ test('batch supports multiple op:"drag" actions with one final screenshot and fa
     ],
   }, {}), error => error.code === 'CANVAS_BATCH_UNSUPPORTED')
   assert.equal(docsFake.captures, 0)
+})
+
+test('batch refuses an argument the op does not accept before any action runs', async t => {
+  const fake = fakeBrowser(t)
+  const stray = [
+    [{ op: 'click', args: { label: 2, text: 'Continue' } }, /action 1 click received unknown argument "text"/u],
+    [{ op: 'type', args: { label: 7, text: 'x', key: 'Enter' } }, /action 1 type received unknown argument "key"/u],
+    [{ op: 'hover', args: { label: 4, option: 'Two' } }, /action 1 hover received unknown argument "option"/u],
+    [{ op: 'select_option', args: { label: 4, text: 'Two' } }, /action 1 select_option received unknown argument "text"/u],
+    [{ op: 'select', args: { from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, label: 4 } }, /action 1 select received unknown argument "label"/u],
+    [{ op: 'scroll', args: { direction: 'down', label: 4 } }, /action 1 scroll received unknown argument "label"/u],
+    [{ op: 'navigate', args: { url: 'https://example.test', view: 'none' } }, /action 1 navigate received unknown argument "view"/u],
+    [{ op: 'wait_for', args: { ms: 0, label: 3 } }, /action 1 wait_for received unknown argument "label"/u],
+    [{ op: 'drag', args: { x: 1, y: 2, to_x: 3, to_y: 4, text: 'x' } }, /action 1 drag received unknown argument "text"/u],
+  ]
+  for (const [action, pattern] of stray) {
+    await assert.rejects(
+      execute('batch', { view: 'none', actions: [action] }, {}),
+      error => error.code === 'BAD_BATCH' && pattern.test(error.message) && /no actions ran/u.test(error.message),
+      JSON.stringify(action),
+    )
+  }
+  // A stray key on a later action stops the earlier ones from running too.
+  await assert.rejects(
+    execute('batch', { view: 'none', actions: [keyAction(), { op: 'click', args: { label: 2, text: 'Continue' } }] }, {}),
+    error => error.code === 'BAD_BATCH' && /action 2 click received unknown argument "text"/u.test(error.message),
+  )
+  assert.equal(fake.mutations, 0)
+  assert.equal(fake.scriptCalls.length, 0)
+  assert.equal(fake.captures, 0)
+})
+
+test('batch keeps every documented per-op argument and stays aligned with drag.js', async t => {
+  fakeBrowser(t)
+  // The prepare loop validates every action before running any, so a stray second
+  // action proves the first action's keys passed without dispatching anything.
+  const straySecond = { op: 'click', args: { label: 1, text: 'stray' } }
+  const documented = [
+    { op: 'click', args: { label: 1, wait_enabled_ms: 0, view: 'none', before: { ms: 0 }, after: { idle: true } } },
+    { op: 'click_at', args: { x: 1, y: 2, space: 'css', view_id: 1, settle_ms: 0, view: 'none' } },
+    { op: 'type', args: { label: 1, text: 'x', mode: 'replace', submit: false, view: 'none' } },
+    { op: 'hover', args: { label: 1, view: 'none' } },
+    { op: 'select_option', args: { label: 1, option: 'Two', view: 'none' } },
+    { op: 'select', args: { from: { x: 1, y: 2 }, to: { x: 3, y: 4 }, space: 'css', view_id: 1, view: 'none' } },
+    { op: 'scroll', args: { direction: 'down', pages: 1, amount_px: 10, at_x: 1, at_y: 2, view: 'none' } },
+    { op: 'navigate', args: { url: 'https://example.test' } },
+    { op: 'wait_for', args: { text: 'Ready', idle: false, ms: 0, timeout_ms: 1000, reason: 'fixture', view: 'none' } },
+    { op: 'press_key', args: { key: 'Enter', modifiers: [], action: 'press', hold_ms: 0, repeat: 0, view: 'none' } },
+  ]
+  for (const action of documented) {
+    await assert.rejects(
+      execute('batch', { view: 'none', actions: [action, straySecond] }, {}),
+      error => error.code === 'BAD_BATCH' && /action 2 click received unknown argument "text"/u.test(error.message),
+      `${action.op}: documented arguments must pass the per-op key guard`,
+    )
+  }
+
+  // drag.js owns the drag key set; the batch table must accept exactly what it does.
+  const dragKeys = ['label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy', 'to_position', 'hold', 'hold_ms', 'settle_ms']
+  for (const key of dragKeys) {
+    const args = { x: 1, y: 2, to_x: 3, to_y: 4, [key]: key === 'to_position' ? 'center' : 1 }
+    let parserMessage = ''
+    try {
+      parseDragArgs({ ...args })
+    } catch (error) {
+      parserMessage = error.message
+    }
+    assert.doesNotMatch(parserMessage, /unknown argument/u, `drag.js must accept ${key}`)
+    await assert.rejects(
+      execute('batch', { view: 'none', actions: [{ op: 'drag', args }, straySecond] }, {}),
+      error => error.code === 'BAD_BATCH' && /action 2 click received unknown argument "text"/u.test(error.message),
+      `batch must accept drag ${key}`,
+    )
+  }
+  assert.throws(() => parseDragArgs({ x: 1, y: 2, to_x: 3, to_y: 4, text: 'x' }), /unknown argument "text"/u)
 })

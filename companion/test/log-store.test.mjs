@@ -5,7 +5,9 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { unzipSync, strFromU8 } from 'fflate'
-import { LogStore } from '../log-store.mjs'
+import { LogStore, formatTerminalMessage } from '../log-store.mjs'
+import { browserResultEvidence, normalizeBrowserEvidence } from '../../packages/dsh-browser-extension/lib/repeat-guards.js'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 
 const SECRET = 'secret-token-value'
 const IMAGE_BYTES = Buffer.from('fake-jpeg-bytes-for-log-test')
@@ -35,6 +37,107 @@ async function makeStore(t) {
   await store.init()
   return { store, root, sessionId, sessionDir }
 }
+
+test('tool results persist bounded evidence in JSONL and exported turn summaries', async t => {
+  const { store } = await makeStore(t)
+  t.after(() => store.close())
+  store.turnStart('turn-evidence', 'offline evidence fixture')
+  const evidence = browserResultEvidence({
+    batch: { ok: false },
+    actions: [{ changed: true, ok: true }, { observed: 'unknown', ok: false, refused: { code: 'STALE_VIEW' }, attempted: false, mutationPossible: false }],
+    expectation: { status: 'diverged', text: 'not an action outcome' },
+  })
+  const cases = [
+    { callId: 'valid', ok: false, browserEvidence: evidence },
+    { callId: 'unknown', ok: true, browserEvidence: browserResultEvidence({}) },
+    { callId: 'stale', ok: true, browserEvidence: { version: 2, action: { observed: 'changed' } } },
+    { callId: 'malformed', ok: true, browserEvidence: { version: 1, action: { observed: 'changed', text: 'PRIVATE_EVIDENCE_PAYLOAD' } } },
+    { callId: 'too-large', ok: true, browserEvidence: { version: 1, action: { observed: 'changed' }, steps: Array(201).fill({ observed: 'changed' }) } },
+    { callId: 'legacy', ok: true },
+  ]
+  for (const fixture of cases) {
+    store.toolCall('turn-evidence', { callId: fixture.callId, name: 'browser_batch' })
+    store.toolResult('turn-evidence', deepFreeze({ ...fixture, text: 'retained model text', durationMs: 1 }))
+  }
+  await store.flush()
+  const events = (await readFile(store.eventsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const results = events.filter(event => event.type === 'tool.result')
+  assert.equal(results.length, cases.length)
+  assert.deepEqual(results[0].data.browserEvidence, evidence)
+  assert.equal(results[0].severity, 'warn')
+  assert.equal(events.filter(event => event.type === 'signal' && event.data.code === 'TOOL_FAILED').length, 1)
+  const exported = await store.exportBundle({ includeScreenshots: false, includeSession: false })
+  const files = unzipSync(Buffer.from(exported.base64, 'base64'))
+  const turns = JSON.parse(strFromU8(files['summary.json']))
+  for (const [i, fixture] of cases.entries()) {
+    const data = results[i].data
+    const tool = turns.find(turn => turn.turnId === 'turn-evidence').tools.find(item => item.callId === fixture.callId)
+    assert.deepEqual(tool.browserEvidence, data.browserEvidence)
+    assert.equal(data.text, 'retained model text')
+    assert.equal(tool.ok, fixture.ok)
+    if (i === 0 || i === 1) assert.equal(normalizeBrowserEvidence(data.browserEvidence).state, 'valid')
+    else if (i < 5) assert.deepEqual(data.browserEvidence, { version: 1, invalid: true })
+    else assert.equal(Object.hasOwn(data, 'browserEvidence'), false)
+  }
+  assert.doesNotMatch(strFromU8(files['events.jsonl']), /PRIVATE_EVIDENCE_PAYLOAD|not an action outcome/)
+  assert.doesNotMatch(strFromU8(files['summary.json']), /PRIVATE_EVIDENCE_PAYLOAD|not an action outcome/)
+})
+
+test('bounded evidence remains complete in both JSONL and summaries', async t => {
+  const { store } = await makeStore(t)
+  t.after(() => store.close())
+  const browserEvidence = browserResultEvidence({ actions: [
+    ...Array.from({ length: 199 }, () => ({ changed: true, ok: true })),
+    { observed: 'unknown', ok: false, error: { code: 'LAST_STEP_FAILED' } },
+  ] })
+  store.toolResult('turn-large', { callId: 'large', ok: false, browserEvidence })
+  await store.flush()
+  const event = (await readFile(store.eventsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).find(item => item.type === 'tool.result')
+  assert.equal(normalizeBrowserEvidence(event.data.browserEvidence).state, 'valid')
+  assert.deepEqual(event.data.browserEvidence, browserEvidence, 'JSONL retains the failed tail within the validated 200-step bound')
+  assert.deepEqual(store.serializeTurns()[0].tools[0].browserEvidence, browserEvidence, 'the turn summary retains all 200 steps including the failed tail')
+  await store.exportBundle({ includeScreenshots: false, includeSession: false })
+  const summary = JSON.parse(await readFile(join(store.dir, 'summary.json'), 'utf8'))
+  assert.deepEqual(summary[0].tools[0].browserEvidence, browserEvidence)
+})
+
+test('slow-tool diagnostics separate explicit wait and hold budgets from overhead', async t => {
+  const { store } = await makeStore(t)
+  t.after(() => store.close())
+  const cases = [
+    ['sleep', 'browser_wait_for', { ms: 20_000 }, true, 20_600],
+    ['hold', 'browser_press_key', { key: 'a', hold_ms: 3_000 }, true, 3_400],
+    ['batch', 'browser_batch', { actions: [{ op: 'press_key', key: 'a', hold_ms: 3_000 }, { op: 'press_key', args: { key: 's', hold_ms: 3_000 } }] }, true, 6_600],
+    ['slow-sleep', 'browser_wait_for', { ms: 20_000 }, true, 26_000],
+    ['failed', 'browser_batch', { actions: [{ op: 'wait_for', ms: 20_000 }] }, false, 6_000],
+    ['ordinary', 'browser_click', { label: 1 }, true, 6_000],
+  ]
+  for (const [callId, name, args, ok, durationMs] of cases) {
+    store.toolCall('timed', { callId, name, args })
+    store.toolResult('timed', { callId, ok, durationMs, text: 'fixture' })
+  }
+  await store.flush()
+  const events = (await readFile(store.eventsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const slow = events.filter(event => event.type === 'signal' && event.data.code === 'SLOW_TOOL')
+  assert.deepEqual(slow.map(event => event.callId), ['slow-sleep', 'failed', 'ordinary'])
+  assert.match(slow[0].data.message, /6000ms overhead/)
+  const batch = store.serializeTurns().find(turn => turn.turnId === 'timed').tools.find(tool => tool.callId === 'batch')
+  assert.equal(batch.durationMs, 6_600)
+  assert.equal(batch.intentionalWaitMs, 6_000)
+  assert.equal(batch.overheadMs, 600)
+})
+
+test('terminal lines are timestamped on every line and end with one newline', () => {
+  const now = new Date('2026-12-07T09:41:02.123Z')
+  assert.equal(
+    formatTerminalMessage('dsh: ready', now),
+    '2026-12-07T09:41:02.123Z [crazyagent] dsh: ready\n',
+  )
+  assert.equal(
+    formatTerminalMessage('first\r\nsecond', now),
+    '2026-12-07T09:41:02.123Z [crazyagent] first\n2026-12-07T09:41:02.123Z [crazyagent] second\n',
+  )
+})
 
 test('records, redacts, saves screenshots, and exports a bundle', async t => {
   const { store, sessionId } = await makeStore(t)
@@ -412,4 +515,241 @@ test('async screenshot persistence writes files by flush/exportBundle and rolls 
   assert.equal(failing.counts.screenshots, 0)
   const events = await readEvents(failing)
   assert.ok(events.some(e => e.type === 'signal' && e.data?.code === 'SCREENSHOT_SAVE_FAILED' && /disk full simulated/.test(e.data?.message ?? '')))
+})
+
+/* ---- BUG #4: wrapped / split API keys must never reach events.jsonl ---- */
+
+// Synthetic key shaped like the wrapped console key that leaked — never a real credential.
+const KEY_BODY = 'Qv7Tz1LmXk9Rb4HdWc2Nf8JsE6uYpA3gVb5TnZo0CxMrLq7Wd9Ke1Hs4UtYc6Xz2Pm8Rn5Tq3'
+const KEY = `sk-api--${KEY_BODY}`
+const KEY_LINES = [KEY.slice(0, 34), KEY.slice(34, 68), KEY.slice(68)]
+const CONTROL = 'The list only shows a masked value like sk-api...XXXXXX, and the short token sk-test is not a key. Internationalization documentation stays readable.'
+
+function logText(store, text, type = 'read_text') {
+  store.recordBridge({
+    direction: 'in',
+    role: 'ui',
+    frame: {
+      v: 1,
+      type: 'log.event',
+      event: { source: 'extension', type, severity: 'debug', data: { text } },
+    },
+  })
+}
+
+/** No window of the key may survive anywhere in the log. */
+function assertNoKeyMaterial(events, label) {
+  assert.ok(!events.includes(KEY), `${label}: the whole key must not reach events.jsonl`)
+  assert.ok(!events.includes(KEY_BODY), `${label}: the key body must not reach events.jsonl`)
+  for (let i = 0; i + 12 <= KEY.length; i += 6) {
+    assert.ok(!events.includes(KEY.slice(i, i + 12)), `${label}: key fragment at ${i} must not reach events.jsonl`)
+  }
+}
+
+test('a key wrapped across lines, split by whitespace, or continued after an sk- prefix is redacted whole', async t => {
+  const { store } = await makeStore(t)
+  // The page wraps the value across three lines.
+  logText(store, `Save your API key\n\n${KEY_LINES.join('\n')}\nDone`)
+  // The model re-quotes it on one line, split by spaces.
+  logText(store, `Key displayed, broken across 3 lines:\n"${KEY_LINES.join(' ')}"`, 'reasoning')
+  // A short `sk-` prefix followed by a high-entropy continuation line.
+  logText(store, `sk-api-\n${KEY_BODY}`)
+  await store.flush()
+  const events = await readFile(store.eventsPath, 'utf8')
+
+  assertNoKeyMaterial(events, 'wrapped key')
+  assert.ok(events.includes('[redacted-key]'))
+  assert.ok(events.includes('Save your API key'), 'page prose around the key stays readable')
+  assert.ok(events.includes('Done'))
+  assert.ok(events.includes('Key displayed, broken across 3 lines'), 'reasoning prose stays readable')
+  await store.close()
+})
+
+test('a key observed once is redacted again when reasoning quotes it in pieces', async t => {
+  const { store } = await makeStore(t)
+  logText(store, `Save your API key\n\n${KEY_LINES.join('\n')}\nDone`)
+  const fragment = KEY.slice(8, 14)
+  const longFragment = KEY.slice(40, 58)
+  // The model retypes the key with look-alike glyphs (l vs 1).
+  const mangled = KEY.replace('l', '1').replace('1', 'l')
+  logText(store,
+    `Careful with ambiguous characters: read_text gives "${fragment}" and "${longFragment}". Compare screenshot: "${mangled}"`,
+    'reasoning')
+  await store.flush()
+  const events = await readFile(store.eventsPath, 'utf8')
+
+  assertNoKeyMaterial(events, 'quoted key')
+  assert.ok(!events.includes(fragment), 'a short fragment of an observed key must not reach events.jsonl')
+  assert.ok(!events.includes(longFragment), 'a long fragment of an observed key must not reach events.jsonl')
+  assert.ok(!events.includes(mangled), 'a mangled copy of an observed key must not reach events.jsonl')
+  assert.ok(events.includes('Careful with ambiguous characters'), 'reasoning prose stays readable')
+  await store.close()
+})
+
+test('ordinary prose and short non-secret tokens are not redacted', async t => {
+  const { store } = await makeStore(t)
+  logText(store, `full: ${KEY}`)
+  logText(store, CONTROL)
+  await store.flush()
+  const events = await readFile(store.eventsPath, 'utf8')
+
+  assert.ok(events.includes(CONTROL), 'the control text must survive redaction verbatim')
+  assert.ok(events.includes('[redacted-key]'), 'the key itself is still redacted')
+  await store.close()
+})
+
+test('a key straddling the 20,000-character truncation cut leaves no tail', async t => {
+  const { store } = await makeStore(t)
+  // The cut lands inside the second line of the wrapped key, so truncating
+  // before redacting would keep a prefix-less continuation in the log.
+  logText(store, `${'x'.repeat(19_950)}\n${KEY_LINES.join('\n')}\n${'z'.repeat(200)}`)
+  await store.flush()
+  const events = await readFile(store.eventsPath, 'utf8')
+
+  assert.ok(events.includes('[truncated'), 'the long string is still truncated')
+  assertNoKeyMaterial(events, 'truncated key')
+  await store.close()
+})
+
+test('a key split across stream chunks is masked in every participating chunk', async t => {
+  const { store } = await makeStore(t)
+  store.recordBridge({
+    direction: 'in',
+    role: 'tools',
+    frame: {
+      v: 1,
+      type: 'log.event',
+      event: {
+        source: 'dsh',
+        type: 'reasoning.chunks',
+        severity: 'debug',
+        data: { stream: [{ type: 'reasoning-chunks', texts: ['Key displayed: ', ...KEY.match(/.{1,6}/gu), ' done'] }] },
+      },
+    },
+  })
+  const events = await readEvents(store)
+  const texts = events.find(e => e.type === 'reasoning.chunks').data.stream[0].texts
+  const joined = texts.join('')
+
+  assert.ok(!joined.includes(KEY), 'the chunks must not reconstruct the key')
+  assert.ok(!joined.includes(KEY_BODY), 'the chunks must not reconstruct the key body')
+  for (let i = 0; i + 12 <= KEY.length; i += 6) {
+    assert.ok(!joined.includes(KEY.slice(i, i + 12)), `key fragment at ${i} must not survive in the chunks`)
+  }
+  assert.equal(texts[0], 'Key displayed: ')
+  assert.equal(texts.at(-1), ' done')
+  await store.close()
+})
+
+/* ---- BUG #4 residual: summary/serializeTurns exports must stay redacted ---- */
+
+/** No window of the key may survive in an exported artifact. */
+function assertNoKeyInExport(text, label) {
+  assert.ok(!text.includes(KEY), `${label}: the whole key must not be exported`)
+  assert.ok(!text.includes(KEY_BODY), `${label}: the key body must not be exported`)
+  for (let i = 0; i + 12 <= KEY.length; i += 1) {
+    assert.ok(!text.includes(KEY.slice(i, i + 12)), `${label}: key fragment at ${i} must not be exported`)
+  }
+}
+
+test('exported summary JSON and markdown redact keys from user/assistant text, tool data, and signals', async t => {
+  const { store, sessionId } = await makeStore(t)
+  store.sessionStart(sessionId)
+  store.turnStart('turn-leak', `Open the API console\n\n${KEY_LINES.join('\n')}\nDone`, {})
+  store.assistant('turn-leak', `I found ${KEY} on the page.`)
+  store.toolCall('turn-leak', {
+    callId: 'call-leak',
+    name: 'browser_type',
+    args: { label: 4, text: KEY_LINES.join('\n'), chunks: KEY.match(/.{1,6}/gu) },
+  })
+  store.toolResult('turn-leak', { callId: 'call-leak', ok: true, text: `typed ${KEY_LINES.join(' ')}`, durationMs: 5 })
+  store.signal('CUSTOM_LEAK', `signal saw ${KEY}`, 'warn', { turnId: 'turn-leak' })
+  store.turnEnd('turn-leak', { ok: true, finalText: `done ${KEY}`, timings: { totalMs: 10 } })
+  await store.flush()
+
+  const summaryJson = JSON.stringify(store.serializeTurns(), null, 2)
+  const summaryMd = store.summary()
+  assertNoKeyInExport(summaryJson, 'summary.json')
+  assertNoKeyInExport(summaryMd, 'summary.md')
+  assert.ok(summaryJson.includes('[redacted-key]'), 'the JSON export keeps the redaction marker')
+  assert.ok(summaryMd.includes('[redacted-key]'), 'the markdown export keeps the redaction marker')
+  assert.ok(summaryMd.includes('Open the API console'), 'user prose stays readable')
+  assert.ok(summaryMd.includes('I found'), 'assistant prose stays readable')
+  assert.ok(summaryMd.includes('signal saw'), 'signal text stays readable')
+
+  const exported = await store.exportBundle({ includeScreenshots: false, includeSession: false })
+  const files = unzipSync(Buffer.from(exported.base64, 'base64'))
+  assertNoKeyInExport(strFromU8(files['summary.json']), 'bundle summary.json')
+  assertNoKeyInExport(strFromU8(files['summary.md']), 'bundle summary.md')
+  assertNoKeyInExport(strFromU8(files['manifest.json']), 'bundle manifest.json')
+  await store.close()
+})
+
+test('short non-secret sk- tokens stay verbatim in exported summaries', async t => {
+  const { store, sessionId } = await makeStore(t)
+  store.sessionStart(sessionId)
+  store.turnStart('turn-short', 'The docs use sk-test as a placeholder.', {})
+  store.assistant('turn-short', 'It is not a credential: sk-test.')
+  store.toolCall('turn-short', { callId: 'call-short', name: 'browser_read_text', args: { query: 'sk-test' } })
+  store.toolResult('turn-short', { callId: 'call-short', ok: true, text: 'found sk-test', durationMs: 2 })
+  store.signal('SHORT_TOKEN', 'sk-test is not a secret', 'info', { turnId: 'turn-short' })
+  store.turnEnd('turn-short', { ok: true, timings: { totalMs: 4 } })
+
+  const summaryJson = JSON.stringify(store.serializeTurns(), null, 2)
+  const summaryMd = store.summary()
+  assert.ok(summaryJson.includes('sk-test'), 'the short token survives in JSON')
+  assert.ok(summaryMd.includes('sk-test'), 'the short token survives in markdown')
+  assert.ok(!summaryJson.includes('[redacted-key]'))
+  assert.ok(!summaryMd.includes('[redacted-key]'))
+  await store.close()
+})
+
+test('a key straddling a summary truncation cut leaves no unredacted tail', async t => {
+  const { store, sessionId } = await makeStore(t)
+  store.sessionStart(sessionId)
+  const userText = `${'x'.repeat(1_980)}\n${KEY_LINES.join('\n')}\n${'q'.repeat(200)}`
+  const assistantText = `${'z'.repeat(3_980)}\n${KEY_LINES.join('\n')}`
+  const resultText = `${'y'.repeat(780)}\n${KEY_LINES.join(' ')}`
+  const argsText = `${'w'.repeat(470)}\n${KEY_LINES.join(' ')}`
+  store.turnStart('turn-cut', userText, {})
+  store.assistant('turn-cut', assistantText)
+  store.toolCall('turn-cut', { callId: 'call-cut', name: 'browser_read_text', args: { text: argsText } })
+  store.toolResult('turn-cut', { callId: 'call-cut', ok: true, text: resultText, durationMs: 2 })
+  store.turnEnd('turn-cut', { ok: true, timings: { totalMs: 9 } })
+
+  const summaryMd = store.summary()
+  const summaryJson = JSON.stringify(store.serializeTurns(), null, 2)
+  assert.ok(summaryMd.includes('[truncated'), 'the summary still truncates long strings')
+  assertNoKeyInExport(summaryMd, 'truncated summary.md')
+  assertNoKeyInExport(summaryJson, 'summary.json')
+  await store.close()
+})
+
+test('outbound pong keepalives are summarized into frame.out.summary while real outbound frames stay verbatim', async t => {
+  const { store } = await makeStoreFullFrames(t, false)
+  store.turnStart('turn-pong', 'keepalive', {})
+  for (let i = 0; i < 205; i += 1) {
+    store.recordBridge({ direction: 'out', role: 'ui', frame: { v: 1, type: 'pong' } })
+  }
+  store.recordBridge({ direction: 'out', role: 'ui', frame: { v: 1, type: 'chat.done', turnId: 'turn-pong' } })
+  store.turnEnd('turn-pong', { ok: true, timings: { totalMs: 10 } })
+  store.recordBridge({ direction: 'out', role: 'ui', frame: { v: 1, type: 'pong' } })
+  await store.close()
+
+  const events = await readEvents(store)
+  const rawOut = events.filter(e => e.type === 'frame.out')
+  assert.equal(rawOut.length, 1, 'non-pong outbound frames remain verbatim')
+  assert.equal(rawOut[0].data.frame.type, 'chat.done')
+
+  const outSummaries = events.filter(e => e.type === 'frame.out.summary')
+  assert.equal(outSummaries.length, 3, '200 periodic + 5 turnEnd + 1 close')
+  assert.equal(outSummaries.reduce((n, e) => n + e.data.frames, 0), 206)
+
+  // CRAZYAGENT_LOG_FULL_FRAMES=1 restores verbatim pong logging.
+  const full = await makeStoreFullFrames(t, true)
+  full.store.recordBridge({ direction: 'out', role: 'ui', frame: { v: 1, type: 'pong' } })
+  await full.store.close()
+  const fullEvents = await readEvents(full.store)
+  assert.equal(fullEvents.filter(e => e.type === 'frame.out' && e.data.frame.type === 'pong').length, 1)
+  assert.equal(fullEvents.filter(e => e.type === 'frame.out.summary').length, 0)
 })

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 
 import {
+  endDebuggerRun,
   isMacPlatform,
   normalizeEditableText,
   splitTextForTrustedInput,
@@ -43,6 +45,31 @@ function fakeContentEditableBrowser(t, options = {}) {
     scriptCalls: [],
     selectedAll: false,
     atEnd: false,
+    nativeWrites: [],
+    domEvents: [],
+  }
+  // Run the actual field page functions for textarea regressions, including
+  // the native prototype setter and its readback, not a canned verified:false.
+  class Textarea {
+    tagName = 'TEXTAREA'
+    isConnected = true
+    get value() { return state.text }
+    set value(value) {
+      state.nativeWrites.push(value)
+      if (!options.nativeSetterNoop) state.text = value
+    }
+    scrollIntoView() {}
+    focus() { state.focused = true }
+    select() { state.selectedAll = true }
+    setSelectionRange() { state.atEnd = true }
+    dispatchEvent(event) { state.domEvents.push(event.type) }
+  }
+  const textareaPage = {
+    __crazyagent: { byId: new Map([[1, new Textarea()]]) },
+    HTMLTextAreaElement: Textarea,
+    InputEvent: class { constructor(type) { this.type = type } },
+    Event,
+    setTimeout,
   }
   const metrics = () => ({
     title: tab.title,
@@ -54,7 +81,7 @@ function fakeContentEditableBrowser(t, options = {}) {
     fingerprint: { url: tab.url, title: tab.title, scrollX: 0, scrollY: 0, textLen: state.text.length, active: '', layout: [] },
   })
   const labels = () => [
-    { id: 1, tag: state.contentEditable ? 'div' : 'input', role: 'textbox', text: 'Message #team', x: 120, y: 500, w: 400, h: 48, disabled: false },
+    { id: 1, tag: options.tag ?? (state.contentEditable ? 'div' : 'input'), role: 'textbox', text: 'Message #team', x: 120, y: 500, w: 400, h: 48, disabled: false },
   ]
   globalThis.createImageBitmap = async () => ({ width: 1200, height: 800, close() {} })
   globalThis.OffscreenCanvas = class {
@@ -89,6 +116,10 @@ function fakeContentEditableBrowser(t, options = {}) {
         if (name === 'labelPage') return [{ result: { ...metrics(), labels: labels(), knownLabels: labels(), surfaces: [] } }]
         if (name === 'pageMetrics') return [{ result: metrics() }]
         if (name === 'clearLabelsPage' || name === 'waitForPaint' || name === 'waitInPage' || name === 'waitEditableFrame') return [{ result: { ok: true } }]
+        if (name === 'syntheticKeyPage') return [{ result: { dispatched: true } }]
+        if (options.tag === 'textarea' && ['typeLabelled', 'prepareLabelledTyping', 'readLabelledField'].includes(name)) {
+          return [{ result: await runInNewContext(`(${request.func.toString()})(...args)`, { ...textareaPage, args }) }]
+        }
         if (name === 'typeLabelled') {
           if (state.notEditableLabel) return [{ result: { ok: false, code: 'NOT_EDITABLE', message: 'wrapper' } }]
           if (state.contentEditable) {
@@ -127,10 +158,10 @@ function fakeContentEditableBrowser(t, options = {}) {
           const cleaned = normalizeEditableText(state.text)
           return [{ result: {
             ok: true,
-            tag: 'div',
+            tag: state.contentEditable ? 'div' : 'input',
             type: '',
             isPassword: false,
-            contentEditable: true,
+            contentEditable: state.contentEditable,
             hasContent: cleaned.length > 0,
             point: state.point,
             replaceSelected: false,
@@ -208,12 +239,14 @@ function fakeContentEditableBrowser(t, options = {}) {
           }
           state.text += String(params.text ?? '')
         }
+        await options.onCommand?.(method, params)
         return {}
       },
     },
   }
 
-  t.after(() => {
+  t.after(async () => {
+    await endDebuggerRun()
     globalThis.chrome = previous.chrome
     globalThis.createImageBitmap = previous.createImageBitmap
     globalThis.OffscreenCanvas = previous.OffscreenCanvas
@@ -340,6 +373,121 @@ test('fallback wrapper resolving to contenteditable uses trusted-focus pipeline 
   assert.equal(res2.typed.method, 'dom')
   assert.equal(input.state.text, 'Plain input')
   assert.equal(input.state.commands.length, 0)
+})
+
+test('textarea trusted fallback propagates failed implicit Shift release without submitting or replaying', async t => {
+  let failRelease = true
+  const fake = fakeContentEditableBrowser(t, {
+    tag: 'textarea', contentEditable: false, nativeSetterNoop: true, initialText: 'Old draft',
+    onCommand(method, params) {
+      if (method === 'Input.dispatchKeyEvent' && params.type === 'keyUp' && params.key === 'Shift' && failRelease) {
+        failRelease = false
+        throw new Error('Shift release failed')
+      }
+    },
+  })
+  const mod = await fake.initialize()
+  await assert.rejects(
+    mod.execute('type', { label: 1, text: 'First\nSecond', submit: true, view: 'none' }, {}),
+    error => error.code === 'KEY_UP_FAILED' && error.mutationPossible === true && /Shift/u.test(error.message),
+  )
+  assert.deepEqual(fake.state.nativeWrites, ['First\nSecond'], 'the real native setter was tried exactly once')
+  assert.deepEqual(fake.state.domEvents, ['input', 'change'], 'no synthetic text replay follows trusted failure')
+  assert.equal(fake.state.text, 'First\n', 'only the first line and line break landed')
+  assert.deepEqual(fake.state.commands.filter(c => c.method === 'Input.insertText').map(c => c.params.text), ['First'])
+  assert.deepEqual(fake.state.commands.filter(c => c.method === 'Input.dispatchKeyEvent').map(c => [c.params.type, c.params.key, c.params.modifiers]), [
+    ['rawKeyDown', 'Shift', 8], ['keyDown', 'Enter', 8], ['keyUp', 'Enter', 8], ['keyUp', 'Shift', 0],
+  ], 'no submit key follows the failed modifier release')
+  assert.equal(fake.state.scriptCalls.some(c => c.name === 'syntheticKeyPage'), false)
+  const retry = await mod.execute('press_key', { key: 'shift', action: 'up', view: 'none' }, {})
+  assert.deepEqual(retry.pressed.heldKeys, [], 'the failed release remains tracked for an explicit retry')
+  assert.equal(fake.state.commands.at(-1).params.key, 'Shift')
+  assert.equal(fake.state.commands.at(-1).params.type, 'keyUp')
+})
+
+for (const [target, options] of [
+  ['textarea', { tag: 'textarea', contentEditable: false, nativeSetterNoop: true }],
+  ['wrapper', { contentEditable: false, notEditableLabel: true }],
+]) {
+  test(`${target} trusted typing propagates possibly delivered text failure without submit or replay`, async t => {
+    const failure = Object.assign(new Error('insertText response lost'), { code: 'DEBUGGER_FAILED' })
+    const fake = fakeContentEditableBrowser(t, {
+      ...options,
+      onCommand(method) { if (method === 'Input.insertText') throw failure },
+    })
+    const mod = await fake.initialize()
+    await assert.rejects(
+      mod.execute('type', { label: 1, text: 'First\nSecond', submit: true, view: 'none' }, {}),
+      error => error === failure && error.mutationPossible === true,
+    )
+    assert.equal(fake.state.text, 'First')
+    assert.deepEqual(fake.state.commands.filter(c => c.method.startsWith('Input.')).map(c => c.method), ['Input.insertText'])
+    assert.equal(fake.state.scriptCalls.some(c => c.name === 'syntheticKeyPage'), false)
+  })
+}
+
+test('textarea cancellation after the first line stops the remaining text and submit', async t => {
+  const controller = new AbortController()
+  const fake = fakeContentEditableBrowser(t, {
+    tag: 'textarea', contentEditable: false, nativeSetterNoop: true,
+    onCommand(method) { if (method === 'Input.insertText') controller.abort() },
+  })
+  const mod = await fake.initialize()
+  await assert.rejects(
+    mod.execute('type', { label: 1, text: 'First\nSecond', submit: true, view: 'none' }, {}, { signal: controller.signal }),
+    error => error.code === 'COMMAND_ABORTED' && error.mutationPossible === true,
+  )
+  assert.equal(fake.state.text, 'First')
+  assert.equal(fake.state.commands.filter(c => c.method.startsWith('Input.')).length, 1)
+  assert.equal(fake.state.scriptCalls.some(c => c.name === 'syntheticKeyPage'), false)
+})
+
+test('submit release failure propagates without a synthetic Enter replay and remains retryable', async t => {
+  let failRelease = true
+  const fake = fakeContentEditableBrowser(t, {
+    tag: 'textarea', contentEditable: false,
+    onCommand(method, params) {
+      if (method === 'Input.dispatchKeyEvent' && params.type === 'keyUp' && params.key === 'Enter' && failRelease) {
+        failRelease = false
+        throw new Error('submit release failed')
+      }
+    },
+  })
+  const mod = await fake.initialize()
+  await assert.rejects(
+    mod.execute('type', { label: 1, text: 'Message', submit: true, view: 'none' }, {}),
+    error => error.code === 'KEY_UP_FAILED' && error.mutationPossible === true,
+  )
+  assert.equal(fake.state.text, 'Message')
+  assert.deepEqual(fake.state.commands.filter(c => c.method === 'Input.dispatchKeyEvent').map(c => c.params.type), ['keyDown', 'keyUp'])
+  assert.equal(fake.state.scriptCalls.some(c => c.name === 'syntheticKeyPage'), false)
+  const retry = await mod.execute('press_key', { key: 'Enter', action: 'up', view: 'none' }, {})
+  assert.deepEqual(retry.pressed.heldKeys, [])
+})
+
+test('textarea pre-input attachment failure retains unchanged DOM result without trusted text', async t => {
+  const fake = fakeContentEditableBrowser(t, { tag: 'textarea', contentEditable: false, nativeSetterNoop: true, initialText: 'Keep me' })
+  const mod = await fake.initialize()
+  chrome.debugger.attach = async () => { throw new Error('debugger unavailable') }
+  const result = await mod.execute('type', { label: 1, text: 'First\nSecond', view: 'none' }, {})
+  assert.equal(result.changed, false)
+  assert.equal(result.typed.method, 'dom')
+  assert.equal(result.typed.valuePreview, 'Keep me')
+  assert.equal(result.typed.submitted, false)
+  assert.equal(fake.state.text, 'Keep me')
+  assert.equal(fake.state.commands.length, 0)
+  assert.deepEqual(fake.state.nativeWrites, ['First\nSecond'])
+})
+
+test('submit keeps synthetic Enter fallback only for a clean pre-input attachment failure', async t => {
+  const fake = fakeContentEditableBrowser(t, { tag: 'textarea', contentEditable: false })
+  const mod = await fake.initialize()
+  chrome.debugger.attach = async () => { throw new Error('debugger unavailable') }
+  const result = await mod.execute('type', { label: 1, text: 'Message', submit: true, view: 'none' }, {})
+  assert.equal(result.typed.submitted, true)
+  assert.equal(fake.state.text, 'Message')
+  assert.equal(fake.state.commands.length, 0)
+  assert.equal(fake.state.scriptCalls.filter(c => c.name === 'syntheticKeyPage').length, 1)
 })
 
 test('unlabelled typing splits multiline text with Shift+Enter on DOM contenteditable but keeps raw insertText on canvas editors', async t => {

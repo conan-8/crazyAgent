@@ -43,6 +43,30 @@ function opening(events, tabId, type, message, extra = {}) {
   })
 }
 
+test('a debugger detach blames a dialog only when one was actually open', async t => {
+  const fake = fakeManagerChrome(t)
+  const manager = new DialogManager()
+
+  // No dialog on the tab: the page navigated into a viewer, the tab closed, or
+  // the turn stopped. The old message claimed a JavaScript dialog (2026-12-02).
+  await manager.attach(7)
+  const noDialog = manager.waitForPending(7)
+  manager.detach(7)
+  await assert.rejects(noDialog.promise, error => error.code === 'DEBUGGER_DETACHED'
+    && !/while waiting for a JavaScript dialog/.test(error.message)
+    && /No dialog was involved/.test(error.message))
+
+  // A dialog that is still open (auto-accept in flight) keeps the dialog code.
+  await manager.attach(8)
+  manager.states.set(8, {
+    active: { id: 1, sequence: 1, tabId: 8, type: 'alert', message: 'Saved?', url: '', automatic: true, resolved: false },
+  })
+  const withDialog = manager.waitForPending(8)
+  manager.detach(8)
+  await assert.rejects(withDialog.promise, error => error.code === 'DIALOG_DETACHED')
+  assert.ok(fake.commands.length >= 1)
+})
+
 test('alerts are auto-accepted and their text is reported', async t => {
   const fake = fakeManagerChrome(t)
   const manager = new DialogManager()

@@ -394,6 +394,49 @@ test('V1: mid-turn ack still snoozes the kind (unchanged behavior)', () => {
   assert.equal(h.watcher.watchProjection().open, null)
 })
 
+test('a lone PLAN_STALLED signal never drives the deterministic marathon steer or a stuck alert', () => {
+  const steers = []
+  const h = harness({
+    marathon: true,
+    onSteer: payload => { steers.push(payload); return true },
+    autoSteerEnabled: () => true,
+  })
+  h.ledger.noteFrame({
+    type: 'chat.activity',
+    kind: 'plan',
+    revision: 0,
+    items: [{ content: 'Replace text on ten slides', status: 'in_progress' }, { content: 'Verify the deck', status: 'pending' }],
+  })
+  // 30 effectful, distinct actions with no plan revision: real bulk work.
+  for (let i = 0; i < 30; i += 1) {
+    h.call(`bulk${i}`, 'browser_click', { label: 100 + i })
+    h.result(`bulk${i}`, true, 'clicked; pixels changed')
+  }
+  h.advance(WATCH_TICK_MS)
+  h.tick()
+  const assessment = h.watcher.lastAssessment
+  assert.ok(assessment.signals.some(signal => signal.kind === 'PLAN_STALLED'), 'plan cadence is behind')
+  assert.equal(assessment.signals.filter(signal => signal.kind !== 'PLAN_STALLED').length, 0, 'no friction signal')
+
+  h.advance(60_000)
+  h.tick()
+  h.advance(60_000)
+  h.tick()
+  assert.equal(steers.length, 0, 'healthy bulk work is never steered as stuck')
+  assert.equal(h.frames.filter(frame => frame.type === 'chat.watch').length, 0, 'and never raises a stuck alert')
+
+  // The same cadence with real friction still steers.
+  for (let i = 0; i < 4; i += 1) {
+    h.call(`friction${i}`, 'browser_click', { label: 7 })
+    h.result(`friction${i}`, true, 'result: NO VISIBLE CHANGE — the page did not change')
+  }
+  h.advance(WATCH_TICK_MS)
+  h.tick()
+  h.advance(60_000)
+  h.tick()
+  assert.equal(steers.length, 1, 'friction plus plan cadence steers')
+})
+
 test('watchStatus reports 60s marathon waiting, recovery clear, cooldown after steer, manual hard stall, and end states', () => {
   const steers = []
   const h = harness({

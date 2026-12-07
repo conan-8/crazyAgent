@@ -190,6 +190,31 @@ assert.equal(directKey.state.value, 'OnceX')
 assert.equal(directKey.state.inputEvents, 4)
 console.log('PASS direct press_key scoped text evidence')
 
+const keyPixels = await evaluate(`(async () => { ${prefix}
+  await mod.execute('click', { label: ${setup.openDialog}, view: 'none' }, settings)
+  const result = await mod.execute('press_key', { key: 'Escape', view: 'none', expect: { pixel_changed: true } }, settings)
+  return {
+    view: result.view,
+    hasImage: result.image !== undefined,
+    changed: result.changed,
+    signals: result.signals,
+    expectation: result.expectation,
+    evidence: result.expectEvidence,
+    state: await state(),
+  }
+})()`)
+assert.equal(keyPixels.view, 'none', JSON.stringify(keyPixels))
+assert.equal(keyPixels.hasImage, false, 'a view:"none" press_key must not attach a full-view image')
+assert.equal(keyPixels.expectation.status, 'verified', JSON.stringify(keyPixels.expectation))
+assert.equal(keyPixels.expectation.diagnosticOnly, true)
+assert.equal(keyPixels.evidence.pixel_changed.before.captured, true)
+assert.equal(keyPixels.evidence.pixel_changed.after.captured, true)
+assert.equal(keyPixels.evidence.pixel_changed.changed, true)
+assert.equal(keyPixels.changed, true)
+assert.deepEqual(keyPixels.signals, ['pixels-changed'])
+assert.equal(keyPixels.state.dialogOpen, false)
+console.log('PASS press_key pixel_changed measures internally and keeps view:"none" text-only')
+
 const coordinate = await evaluate(`(async () => { ${prefix}
   const view = await mod.execute('snapshot', {}, settings)
   const target = view.labels.find(label => label.id === ${setup.create})

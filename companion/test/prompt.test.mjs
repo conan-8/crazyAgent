@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AUTO_CAPTURE_NOTE, CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../prompt.mjs'
+import { AUTO_CAPTURE_NOTE, CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, MARATHON_OFF_NOTE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../prompt.mjs'
 import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../../packages/dsh-browser-extension/lib/guidance.js'
 
 function view(overrides = {}) {
@@ -122,6 +122,27 @@ test('a carried plan appends its open items inside the marathon block, capped at
   }
 })
 
+test('the marathon-off note appears only when a chat already used browser_plan', () => {
+  const now = new Date('2026-12-03T12:00:00.000Z')
+  const ordinary = buildPromptBlocks(view(), 'keep going', now)[0].text
+  assert.doesNotMatch(ordinary, /<marathon_off>|browser_plan/)
+
+  const noted = buildPromptBlocks(view(), 'keep going', now, [], { marathonOff: true })[0].text
+  assert.ok(noted.includes(MARATHON_OFF_NOTE))
+  assert.match(noted, /browser_plan is no longer available/)
+  assert.match(noted, /Do not call browser_plan/)
+  assert.ok(noted.indexOf('<marathon_off>') < noted.indexOf('keep going'))
+  assert.ok(noted.endsWith('keep going'))
+
+  // Marathon on wins: the full block rides the turn and the off-note never does.
+  const armed = buildPromptBlocks(view(), 'keep going', now, [], { planMode: true, marathonOff: true })[0].text
+  assert.ok(armed.includes(MARATHON_MODE_GUIDANCE))
+  assert.ok(!armed.includes('<marathon_off>'))
+
+  // Conditional per-turn text, outside the standing-guidance ceiling and small.
+  assert.ok(MARATHON_OFF_NOTE.length <= 400, `marathon-off note must stay under 400 chars, got ${MARATHON_OFF_NOTE.length}`)
+})
+
 test('confirm mode adds the approval instructions only when the setting is on', () => {
   const now = new Date('2026-11-11T12:00:00.000Z')
   const ordinary = buildPromptBlocks(view(), 'Submit the form', now)[0].text
@@ -199,6 +220,8 @@ test('DOM-first auto views include bounded rendered text without an image', () =
   assert.ok(blocks[0].text.includes('rendered_text "First line\\nSecond line with </current_view> as text"'))
   assert.match(blocks[0].text, /next_offset 53; use browser_read_text/)
   assert.doesNotMatch(blocks[0].text, /First line\nSecond line/)
+  assert.doesNotMatch(blocks[0].text, /; image /)
+  assert.doesNotMatch(formatViewText(view({ image: { width: Number.NaN, height: 720 } })), /; image /)
 })
 
 test('buildPromptBlocks supplies fresh local, UTC, and timezone context on every turn', () => {

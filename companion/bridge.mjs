@@ -39,6 +39,8 @@ export const ACTIVITY_COALESCE_ENV = 'CRAZYAGENT_ACTIVITY_COALESCE_MS'
 const ACTIVITY_COALESCE_MAX_CHARS = 2_048
 /** Retryable error code used when the side panel is gone or reloading. */
 export const SIDE_PANEL_CLOSED = 'SIDE_PANEL_CLOSED'
+/** Window in which an identical UI-connect notice is counted instead of printed. */
+const CONNECT_NOTICE_WINDOW_MS = 60_000
 
 /** Failure message for companion-issued commands (auto-capture). */
 const REQUEST_UI_CLOSED_MESSAGE = 'the crazyAgent side panel is not connected; it may be reloading. Retry this call once; if it fails again, stop and ask the user to reopen the side panel'
@@ -105,6 +107,7 @@ export class Bridge {
     this.currentPlanMode = false
     this.currentConfirmMode = false
     this.currentTurnPrompt = ''
+    this.currentEffortCarry = null
     this.currentDiaryContext = null
     /** @type {Map<string, {ws: import('ws').WebSocket, turnId?: string, callId?: string, command?: Record<string, unknown>}>} */
     this.upstream = new Map()
@@ -122,6 +125,8 @@ export class Bridge {
     this.uiWaiters = new Set()
     /** @type {boolean} */
     this.stopped = false
+    /** @type {{key: string, since: number, suppressed: number} | undefined} */
+    this.connectNotice = undefined
   }
 
   /** Extra read-only /health fields (version, update status). Never secrets. */
@@ -170,6 +175,7 @@ export class Bridge {
 
   async stop() {
     this.stopped = true
+    this.#flushConnectNotice()
     this.#clearPendingActivity()
     for (const waiter of this.uiWaiters) {
       clearTimeout(waiter.timer)
@@ -240,6 +246,7 @@ export class Bridge {
     this.currentPlanMode = turnId !== undefined && options.planMode === true
     this.currentConfirmMode = turnId !== undefined && options.confirmMode === true
     this.currentTurnPrompt = turnId !== undefined && typeof options.userPrompt === 'string' ? options.userPrompt : ''
+    this.currentEffortCarry = turnId !== undefined && isRecord(options.effortCarry) ? options.effortCarry : null
     // Backstop for the confirmation setting: on for a turn that has the
     // setting on and did not start from the user's approval.
     this.currentConfirmGuard = turnId !== undefined && options.confirmGuard === true
@@ -297,6 +304,7 @@ export class Bridge {
       type: 'turn.context',
       turnId: this.currentTurnId ?? null,
       prompt: this.currentTurnPrompt,
+      ...(this.currentEffortCarry === null ? {} : { effortCarry: this.currentEffortCarry }),
     })
   }
 
@@ -365,7 +373,7 @@ export class Bridge {
   }
 
   #dispatchActivity(frame) {
-    this.sendToUi(frame)
+    if (frame.kind !== 'reasoning-policy') this.sendToUi(frame)
     try {
       this.onActivity?.(frame)
     } catch {
@@ -539,13 +547,42 @@ export class Bridge {
       this.#flushPendingActivity()
       this.#emit({ direction: 'event', role: 'companion', frame: { type: 'bridge.ui.replaced' } })
       this.#failUpstream(new Error('the crazyAgent side panel was replaced'))
-      close(this.ui, 4000, 'replaced by a newer side panel')
+      // The evicted client needs to know who took the slot: a panel that was
+      // replaced by another panel must not reconnect, or the two evict each
+      // other forever.
+      close(this.ui, 4000, host === 'background' ? 'replaced by the background executor' : 'replaced by another side panel')
     }
     this.ui = ws
     this.uiHost = host
     this.#resolveUiWaiters()
-    this.log(`bridge: ${host === 'background' ? 'background executor' : 'side panel'} connected${origin === undefined ? '' : ` (${origin})`}`)
+    this.#logConnect(`bridge: ${host === 'background' ? 'background executor' : 'side panel'} connected${origin === undefined ? '' : ` (${origin})`}`)
     this.#emit({ direction: 'event', role: 'companion', frame: { type: 'bridge.connected', role: 'ui', origin } })
+  }
+
+  /**
+   * An MV3 service worker wakes and reconnects dozens of times per session, so
+   * an identical connect notice is counted inside a window instead of printed
+   * every time. The count is reported by the next different notice or by stop().
+   * @param {string} message
+   */
+  #logConnect(message) {
+    const now = Date.now()
+    const notice = this.connectNotice
+    if (notice && notice.key === message && now - notice.since < CONNECT_NOTICE_WINDOW_MS) {
+      notice.suppressed += 1
+      return
+    }
+    this.#flushConnectNotice()
+    this.connectNotice = { key: message, since: now, suppressed: 0 }
+    this.log(message)
+  }
+
+  #flushConnectNotice() {
+    const notice = this.connectNotice
+    this.connectNotice = undefined
+    if (notice && notice.suppressed > 0) {
+      this.log(`bridge: ${notice.suppressed} more identical "${notice.key}" notice(s) in the previous ${Math.round(CONNECT_NOTICE_WINDOW_MS / 1000)}s`)
+    }
   }
 
   /** Resolve every pending waitForUi() call after a `ui` hello was accepted. */

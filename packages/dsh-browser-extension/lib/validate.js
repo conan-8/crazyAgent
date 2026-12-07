@@ -140,14 +140,22 @@ function normalizeKeyChord(key, modifiers, context = 'browser_press_key ') {
   for (const modifier of explicit ?? []) {
     if (!merged.includes(modifier)) merged.push(modifier)
   }
-  // Ctrl/Cmd+W is the one browser-level shortcut that destroys the user's tab,
-  // and the guidance forbids it twice. Prose is not a guard: a model that reads
-  // "close" as the shortcut can erase an unsaved page, so refuse the chord
-  // before any bridge traffic (batch normalization runs through this helper too).
-  const closesUserTab = merged.some(modifier => modifier === 'ctrl' || modifier === 'meta')
-    && (/^[wW]$/u.test(finalKey) || /^key[wW]$/iu.test(finalKey))
+  // Ctrl/Cmd+W and the F4 closers are the browser-level shortcuts that destroy
+  // the user's tab or window, and the guidance forbids them twice. Prose is not
+  // a guard: a model that reads "close" as the shortcut can erase an unsaved
+  // page, so refuse the chord before any bridge traffic (batch normalization
+  // runs through this helper too). F1-F12 are supported keys, which is what
+  // makes Ctrl/Cmd+F4 (close tab) and Alt+F4 (close window) reachable at all.
+  const ctrlOrMeta = merged.some(modifier => modifier === 'ctrl' || modifier === 'meta')
+  const closesUserTab = ctrlOrMeta && (/^[wW]$/u.test(finalKey) || /^key[wW]$/iu.test(finalKey))
+  const closesTabWithF4 = ctrlOrMeta && /^f4$/iu.test(finalKey)
+  const closesWindowWithF4 = merged.includes('alt') && /^f4$/iu.test(finalKey)
   if (closesUserTab) {
     throw new Error(`${context}refuses ${[...merged, finalKey].join('+')}: ctrl/cmd+W closes the user's tab or window and must never be pressed. Do not close tabs; use browser_tabs to inspect them, and ask the user to close one.`)
+  }
+  if (closesTabWithF4 || closesWindowWithF4) {
+    const what = closesWindowWithF4 ? 'alt+F4 closes the browser window' : 'ctrl/cmd+F4 closes the tab'
+    throw new Error(`${context}refuses ${[...merged, finalKey].join('+')}: ${what} and must never be pressed. Do not close tabs or windows; use browser_tabs to inspect them, and ask the user to close one.`)
   }
   return {
     key: finalKey,
@@ -185,7 +193,27 @@ function selectPoint(value, name) {
  * @param {Iterable<string>} allowed
  */
 export function unknownArgumentMessage(context, key, allowed) {
-  return `${context} received unknown argument ${JSON.stringify(key)}. Allowed: ${[...allowed].join(', ')}`
+  const list = [...allowed]
+  // A zero-argument tool used to render a trailing "Allowed: " with nothing
+  // after it, which reads as a truncated message rather than "no arguments".
+  if (list.length === 0) return `${context} received unknown argument ${JSON.stringify(key)} and takes no arguments`
+  return `${context} received unknown argument ${JSON.stringify(key)}. Allowed: ${list.join(', ')}`
+}
+
+/**
+ * What a rejected argument actually was, so a type mistake is diagnosable from
+ * the error alone. A range-only message left the model unable to tell a wrong
+ * type from a wrong value (2026-12-02: nine consecutive browser_docs_table
+ * failures on the string "4").
+ * @param {unknown} value
+ * @returns {string}
+ */
+function describeReceivedValue(value) {
+  if (typeof value === 'string') return `string ${JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}…` : value)}`
+  if (value === null) return 'null'
+  if (typeof value === 'number' || typeof value === 'boolean') return `${typeof value} ${String(value)}`
+  if (Array.isArray(value)) return 'an array'
+  return `a ${typeof value}`
 }
 
 /**
@@ -241,8 +269,10 @@ function normalizeWaitConditions(value, context, allowView = false) {
   /** @type {Record<string, unknown>} */
   const forward = {}
   if (value.text !== undefined) {
-    if (typeof value.text !== 'string' || value.text.length === 0) throw new Error(`${context} text must be a non-empty string`)
-    forward.text = value.text
+    if (typeof value.text !== 'string') throw new Error(`${context} text must be a string`)
+    // An empty text is not a condition: models emit text:"" alongside an explicit
+    // idle/ms/url wait, and rejecting the whole call wasted a step.
+    if (value.text.length > 0) forward.text = value.text
   }
   if (value.url !== undefined) {
     if (typeof value.url !== 'string' || value.url.length === 0) throw new Error(`${context} url must be a non-empty string`)
@@ -257,7 +287,10 @@ function normalizeWaitConditions(value, context, allowView = false) {
     if (!Number.isSafeInteger(ms) || ms < 0 || ms > 30000) throw new Error(`${context} ms must be an integer between 0 and 30000`)
     forward.ms = ms
   }
-  if (Object.keys(forward).length === 0) throw new Error(`${context} requires at least one condition: text, url, idle, or ms`)
+  if (Object.keys(forward).length === 0) {
+    const hint = value.timeout_ms !== undefined ? ' (pass ms for a fixed sleep; timeout_ms is only the overall deadline)' : ''
+    throw new Error(`${context} requires at least one condition: text, url, idle, or ms${hint}`)
+  }
   if (value.timeout_ms !== undefined) {
     const timeout = Number(value.timeout_ms)
     if (!Number.isSafeInteger(timeout) || timeout < 1000 || timeout > 30000) {
@@ -441,7 +474,7 @@ function normalizeDocsTableArgs(args, warnings = undefined) {
   const forward = { action: 'table', tableAction: args.action }
   const positive = (value, label, maximum = 1_000) => {
     if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-      errors.push(`${label} must be a positive one-based index no greater than ${maximum}`)
+      errors.push(`${label} must be a positive one-based index no greater than ${maximum}; received ${describeReceivedValue(value)}`)
       return undefined
     }
     return value
