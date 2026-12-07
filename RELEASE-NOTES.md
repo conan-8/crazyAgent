@@ -1,3 +1,41 @@
+# crazyAgent v2.7.2
+
+Changes since **v2.7.1**. This patch is a reliability and hardening release: it ends bridge eviction loops and runaway stops, makes slow or broken pages report honestly, hardens cursor/Docs/canvas safety, and cleans up logging and evidence accounting.
+
+The extension and companion use version `2.7.2`. Android source is unchanged and remains `0.8.0 (7)`; the release carries the same signed APK as v2.7.1, SHA-256 `3c6b02bb216328cdb65fcb8a793c13099fb1a44842d3061b3fd0f665b7998828`.
+
+## Live-confirmed wins (proven in real Edge runs)
+
+- **No more bridge loops or runaway stops:** two-panel eviction is classified before any reconnect (`classifyBridgeClose`), and Stop or eviction aborts the in-flight command immediately (#20).
+- **Real-web resilience:** slow-TTFB clicks wait an extra 2.5 s instead of falsely reporting no visible change (#39, 4/4 live); hung third-party iframes fall back to frame 0 in `browser_find` instead of failing with `SCRIPT_TIMEOUT` (#41); broken domains return `NAVIGATION_FAILED` (#23, 2/2).
+- **Smarter Auto effort and cleaner logs:** Auto effort carry survives Stop and DSH restarts (#42, 2/2 + `DONE` reset); key holds (#17); clean text-only headers (#8, 11/11); timestamped and deduped `companion.log` (#11); outbound pong log summary; API key redaction (#4); 0 yellow cursor leaks across 6 inspected Docs shots (#3).
+
+## Unit + Edge-fixture hardening (loaded in `480b96`, low regression risk)
+
+- **Docs and cursor safety:** yellow-cursor hiding is fail-closed (`display:none` + `hidePopover()` + serialized queue + `CURSOR_VISIBLE`); Docs toolbar pickers no longer leak `popup:true` and overlay dropdowns upgrade `view:"none"` to `"compact"`; Find-and-replace auto-dismiss plus a 1.2 s transient `0 of 0` hold (#36 sub-fixes); outline list-marker hint (#43); `docs.final.check` fixes (`rename`/`page_setup` verified, `treeitem` tab switches excluded, skipped while awaiting the user) plus the post-help/confirm browser lock (#40).
+- **Canvas and targeting:** dominant-canvas auto-screenshots (#31); canvas unknown-change reporting (#22); explicit modifier `keyDown`/`keyUp` (#28); rendered `innerText` role clicks (#30); the passive HUD stays quiet while stationary, while actionable renames (`Cancel` → `Delete`) still invalidate (#32); text-only `press_key` `pixel_changed` (#33); 20-label compact cap (#35); history `startTime:0` (#18); 1 s streaming `idle:true` (#6); `FIND_AMBIGUOUS` candidates (#7); mid-run `MALFORMED_RESPONSE` retry (#19); suspend watchdog (#34); truthful structured accounting (#5c/#21/#27).
+
+## New in this build — needs reload and a live soak
+
+Reviewed in code and covered by **1977/1977** unit tests and **16/16** Edge fixtures; fail-closed by inspection, not yet exercised in a live browser.
+
+- **Post-batch settle and delta reconciliation (#5a):** the batch screenshot waits up to 2.5 s on loading plus a 200–500 ms DOM-quiet window (skipped when a dialog is pending or nothing was dispatched), and actions that report no visible change are flagged when semantic deltas show real changes.
+- **Submit settle and safe detached-label recovery (#2):** `browser_type(submit:true)` waits for the navigation it triggered instead of capturing the unloading page; `click`/`type` can recover a detached label before input by unique same-page signature — never across URLs, never on ambiguity, and never replaying an already-dispatched press.
+- **Anchored Docs write fresh baseline (#1):** anchored `browser_docs_write` skips stale pre-settle cached exports right after switching tabs; unanchored appends keep caching.
+
+## Also on this branch
+
+The release head also carries the DM0–DM3 decision-model work that landed on `test/decision-models` after v2.7.1: an OpenRouter decision client with a `liquid/d1.3-ultra` watcher replay gate, an adaptive watcher judge with chat fallback and a `decisionModel` setting, an opt-in `liquid/d1.3-ultra` pre-input `confirmIrreversible` gate in the companion bridge, and a 1-bit preference pre-filter gate in the diary suggester. That work is not part of the A/B/C evidence above.
+
+## Verification
+
+- `npm test` passes **1977/1977** Node tests at the release head, and the real-extension gate runner passes **16/16 headless suites with 7 excluded**.
+- The live-confirmed group was proven in real Edge runs as listed. The hardening group is unit/fixture-verified only. The newest group has not been loaded in a browser: reload the unpacked extension, reopen the side panel, restart the companion, then soak it live before treating it as accepted.
+- Android source is unchanged; the release carries the previously signature-verified APK noted above. No new live-model acceptance was run during final packaging.
+- Activation remains: reload the unpacked extension and reopen its panel, then restart the companion.
+
+---
+
 # crazyAgent v2.7.1
 
 Changes since **v2.7.0**. This patch adds the S0–S4 speed and step-count work, richer compound Google Docs operations, opt-in Nitro routing and live composer telemetry, multi-region capture, and the latest real-sidebar Docs safeguards.
