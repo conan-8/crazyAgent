@@ -3487,6 +3487,34 @@ test('wait_for reports conditions and forwards optional views without setting a 
   assert.match(redirected.content[0].text, /navigation during wait: https:\/\/example\.test\/first → https:\/\/example\.test\/second/u)
 })
 
+test('gone waits validate, forward, and describe an unseen target without claiming success', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: (op, args) => op === 'wait_for' ? {
+      ...WAIT_FOR, view: 'none',
+      waited: { conditions: args, found: false, timedOut: false, status: 'not-observed', elapsedMs: 1500 },
+    } : undefined,
+  })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test' })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_wait_for')
+  const exec = { callId: 'gone', signal: new AbortController().signal }
+  for (const args of [{ gone: true }, { text: ' ', gone: true }, { text: 'Loading', gone: 'yes' }]) {
+    await assert.rejects(() => tool.execute(args, exec), /gone/)
+  }
+  assert.equal(commands.length, 0)
+  const result = await tool.execute({ text: 'Loading', gone: true }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'wait_for', args: { text: 'Loading', gone: true } })
+  assert.match(result.content[0].text, /condition unsatisfied.*target never observed/)
+  assert.doesNotMatch(result.content[0].text, /found after/)
+  await fake.tools.get('browser_batch').execute({
+    actions: [{ op: 'wait_for', text: 'Loading', gone: true, before: { text: 'Loading', gone: true } }],
+  }, exec)
+  assert.equal(commands.at(-1).args.actions[0].args.gone, true)
+  assert.equal(commands.at(-1).args.actions[0].args.before.gone, true)
+})
+
 test('a wait_for timeout does not list an already-elapsed ms among the missing conditions', async t => {
   const { server, url } = await startFakeBridge({
     respond: (op, args) => op === 'wait_for' ? {
@@ -4227,7 +4255,7 @@ test('batch validation rejects bad action lists and guard conditions before the 
     [{ before: { ms: 15_000, timeout_ms: 10_000 } }, /before timeout_ms must be greater than or equal to ms/],
     [{ after: { text: '' } }, /after requires at least one condition/],
     [{ after: { idle: 'yes' } }, /after idle must be true or false/],
-    [{ after: { text: 'x', surprise: true } }, /after received unknown argument "surprise"\. Allowed: text, url, idle, ms, timeout_ms/],
+    [{ after: { text: 'x', surprise: true } }, /after received unknown argument "surprise"\. Allowed: text, gone, url, idle, ms, timeout_ms/],
   ]
   for (const [guard, pattern] of invalidGuards) {
     await assert.rejects(() => definition.execute({ actions: [{ op: 'click', label: 3, ...guard }] }, exec), pattern)

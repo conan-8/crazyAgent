@@ -685,6 +685,67 @@ test('scrollPage scrolls default overflow:visible document and targets nested co
 /* waitForConditionsPage & waitForTabConditions                      */
 /* ---------------------------------------------------------------- */
 
+test('gone waits require text and never treat an unseen target as disappeared', async t => {
+  assert.equal(parseWaitForArgs({ text: 'Loading', gone: true }).conditions.gone, true)
+  for (const args of [{ gone: true }, { text: ' ', gone: true }, { text: 'Loading', gone: 'yes' }]) {
+    assert.throws(() => parseWaitForArgs(args), error => error.code === 'BAD_WAIT')
+  }
+  assert.deepEqual(parseWaitForArgs({ text: 'Loading', gone: false }).conditions, { text: 'Loading' })
+  setupIdleDom(t)
+  document.body.innerText = ''
+  const unseen = await waitForConditionsPage({ text: 'Loading', gone: true }, 1_600)
+  assert.equal(unseen.found, false)
+  assert.equal(unseen.status, 'not-observed')
+  assert.equal(unseen.goneState.observed, false)
+  assert.ok(unseen.elapsedMs >= 1_500 && unseen.elapsedMs < 1_800)
+})
+
+test('gone waits carry observation across slices but not replacement documents', async t => {
+  setupIdleDom(t)
+  document.body.innerText = 'Loading'
+  const present = await waitForConditionsPage({ text: 'Loading', gone: true }, 0)
+  assert.equal(present.found, false)
+  assert.equal(present.goneState.observed, true)
+  document.body.innerText = ''
+  const gone = await waitForConditionsPage({ text: 'Loading', gone: true, goneState: present.goneState }, 0)
+  assert.equal(gone.found, true)
+  assert.equal(gone.status, 'gone')
+  const replaced = await waitForConditionsPage({
+    text: 'Loading', gone: true, goneState: { ...present.goneState, timeOrigin: -1 },
+  }, 0)
+  assert.equal(replaced.found, false)
+  assert.equal(replaced.goneState.observed, false)
+  const conjunction = await waitForConditionsPage({
+    text: 'Loading', gone: true, url: '/other', goneState: present.goneState,
+  }, 0)
+  assert.equal(conjunction.found, false, 'disappearance does not override a URL condition')
+})
+
+test('gone waits keep multiple visible matches pending and respect a short observation deadline', async t => {
+  setupIdleDom(t)
+  const previousStyle = globalThis.getComputedStyle
+  t.after(() => { globalThis.getComputedStyle = previousStyle })
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' })
+  document.body.innerText = ''
+  const control = () => ({
+    parentElement: null,
+    getClientRects: () => [{}],
+    getAttribute: name => name === 'aria-label' ? 'Loading' : null,
+  })
+  const controls = [control(), control()]
+  document.querySelectorAll = () => controls
+  const first = await waitForConditionsPage({ text: 'Loading', gone: true }, 0)
+  controls.pop()
+  const second = await waitForConditionsPage({ text: 'Loading', gone: true, goneState: first.goneState }, 0)
+  assert.equal(second.found, false)
+  controls.pop()
+  assert.equal((await waitForConditionsPage({ text: 'Loading', gone: true, goneState: second.goneState }, 0)).found, true)
+  const short = await waitForConditionsPage({ text: 'Loading', gone: true }, 150)
+  assert.equal(short.found, false)
+  assert.equal(short.goneState.observed, false)
+  assert.ok(short.elapsedMs >= 150 && short.elapsedMs < 500, 'grace cannot extend the observation deadline')
+})
+
 test('waitForConditionsPage matches bare domains on origin+pathname while query/hash substrings check full href', async t => {
   const prev = { location: globalThis.location, document: globalThis.document }
   t.after(() => {

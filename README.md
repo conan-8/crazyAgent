@@ -269,7 +269,7 @@ There are **34 standing model-facing tools**: 25 general browser tools, 8 Docs t
 | `browser_select_option` | Set a native `<select>` and emit input/change events |
 | `browser_batch` | Up to 20 ordered ordinary-page actions with pre/post guards and one final view |
 | `browser_navigate` | Open an HTTP(S) URL, use a new tab, reload, or go back/forward |
-| `browser_wait_for` | Wait for text, URL, idle, and/or a fixed delay with explicit view control |
+| `browser_wait_for` | Wait for text/visible control attributes, observed disappearance (`gone:true`), URL, idle, and/or a fixed delay; never-seen disappearance targets remain unsatisfied |
 | `browser_dialog` | Accept/dismiss a pending native JavaScript dialog, with optional prompt text |
 | `browser_download` | Download a direct URL/link or labelled Download control with collision-safe naming, completion waiting, and filesystem verification |
 | `browser_downloads` | List regular Downloads files newest first, including bounded subfolders, with optional normalized search; returns exact filenames and metadata without reading file bytes |

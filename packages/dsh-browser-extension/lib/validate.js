@@ -260,7 +260,7 @@ function assertBatchArgumentNames(value, path) {
  */
 function normalizeWaitConditions(value, context, allowView = false) {
   if (!isRecord(value)) throw new Error(`${context} must be an object`)
-  const allowed = ['text', 'url', 'idle', 'ms', 'timeout_ms', 'reason', ...allowView ? ['view'] : []]
+  const allowed = ['text', 'gone', 'url', 'idle', 'ms', 'timeout_ms', 'reason', ...allowView ? ['view'] : []]
   const unknown = Object.keys(value).find(key => !allowed.includes(key))
   if (unknown !== undefined) {
     if (unknown === 'view') throw new Error(`${context} does not accept a view field`)
@@ -273,6 +273,13 @@ function normalizeWaitConditions(value, context, allowView = false) {
     // An empty text is not a condition: models emit text:"" alongside an explicit
     // idle/ms/url wait, and rejecting the whole call wasted a step.
     if (value.text.length > 0) forward.text = value.text
+  }
+  if (value.gone !== undefined) {
+    if (typeof value.gone !== 'boolean') throw new Error(`${context} gone must be true or false`)
+    if (value.gone) {
+      if (typeof forward.text !== 'string' || !forward.text.trim()) throw new Error(`${context} gone:true requires non-empty text`)
+      forward.gone = true
+    }
   }
   if (value.url !== undefined) {
     if (typeof value.url !== 'string' || value.url.length === 0) throw new Error(`${context} url must be a non-empty string`)

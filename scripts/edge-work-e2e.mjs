@@ -846,5 +846,68 @@ assert.equal(destroyedFrame.frameGone, true, 'the clicked button removed its own
 assert.equal(destroyedFrame.outcome.crashed, false, `destroyed-frame click must not crash with a null scroll deref (${destroyedFrame.outcome.kind} ${destroyedFrame.outcome.code ?? ''})`)
 console.log(`PASS destroyed-frame click — ${destroyedFrame.outcome.kind} ${destroyedFrame.outcome.code ?? '(clean result)'}, no null-scroll crash`)
 
+const goneWait = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+    const indicator = document.createElement('button')
+    indicator.id = 'wait-indicator'
+    indicator.setAttribute('aria-label', 'Stop generating fixture')
+    indicator.style.cssText = 'position:fixed;top:10px;left:10px;width:30px;height:30px'
+    document.body.appendChild(indicator)
+    setTimeout(() => indicator.remove(), 1_100)
+  } })
+  const appeared = await mod.execute('wait_for', { text: 'Stop generating fixture', view: 'none' }, settings)
+  const gone = await mod.execute('wait_for', { text: 'Stop generating fixture', gone: true, timeout_ms: 4_000, view: 'none' }, settings)
+  const absent = await mod.execute('wait_for', { text: 'Never appeared fixture', gone: true, timeout_ms: 3_000, view: 'none' }, settings)
+  const page = (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    remaining: !!document.getElementById('wait-indicator'),
+    name: document.getElementById('name').value,
+  }) }))[0].result
+  return { appeared: appeared.waited, gone: gone.waited, absent: absent.waited, page }
+})()`)
+assert.equal(goneWait.appeared.found, true, 'ARIA-only visible control matches')
+assert.equal(goneWait.gone.found, true, 'observed control disappeared')
+assert.equal(goneWait.gone.status, 'gone')
+assert.equal(goneWait.page.remaining, false, 'independent page read confirms removal')
+assert.equal(goneWait.page.name, '', 'waits leave the fresh form unchanged')
+assert.equal(goneWait.absent.found, false, 'never-present target is not success')
+assert.equal(goneWait.absent.status, 'not-observed')
+assert.ok(goneWait.absent.elapsedMs >= 1_500 && goneWait.absent.elapsedMs < 2_500)
+console.log('PASS disappearance waits — ARIA status removal and explicit never-observed result')
+
+const delayedGone = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+    const hidden = document.createElement('button')
+    hidden.id = 'hidden-wait'
+    hidden.setAttribute('title', 'Delayed fixture status')
+    hidden.hidden = true
+    document.body.appendChild(hidden)
+    setTimeout(() => {
+      const status = document.createElement('span')
+      status.id = 'delayed-wait'
+      status.textContent = 'Delayed fixture status'
+      document.body.appendChild(status)
+      setTimeout(() => status.remove(), 900)
+    }, 700)
+  } })
+  const result = await mod.execute('wait_for', { text: 'Delayed fixture status', gone: true, timeout_ms: 4_000, view: 'none' }, settings)
+  const guarded = await mod.execute('batch', { view: 'none', actions: [{
+    op: 'press_key', args: { key: 'x', before: { text: 'Never appeared guard', gone: true, timeout_ms: 1_000 } },
+  }] }, settings)
+  const state = (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    delayedPresent: !!document.getElementById('delayed-wait'), hiddenPresent: !!document.getElementById('hidden-wait'),
+    name: document.getElementById('name').value,
+  }) }))[0].result
+  return { waited: result.waited, guarded, state }
+})()`)
+assert.equal(delayedGone.waited.found, true, 'late appearing status must be tracked across poll slices')
+assert.equal(delayedGone.waited.textObserved, true)
+assert.ok(delayedGone.waited.elapsedMs >= 1_500, 'not fulfilled by initial absence')
+assert.equal(delayedGone.state.delayedPresent, false)
+assert.equal(delayedGone.state.hiddenPresent, true, 'hidden attribute match does not prevent disappearance')
+assert.equal(delayedGone.guarded.actions[0].error.code, 'BATCH_PRECONDITION_FAILED')
+assert.equal(delayedGone.guarded.actions[0].attempted, false)
+assert.equal(delayedGone.state.name, '', 'guard prevented input')
+console.log('PASS delayed disappearance — cross-slice state, hidden control exclusion, fail-closed batch guard')
+
 console.log('\nALL WORK CHECKS PASSED')
 panel.close()

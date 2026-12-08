@@ -69,7 +69,7 @@ function fakeBrowser(t, options = {}) {
         fake.scriptCalls.push({ name, args: request.args })
         if (name === 'waitForConditionsPage') {
           const found = fake.conditionResults.length > 0 ? fake.conditionResults.shift() : fake.conditionDefault
-          return [{ result: { found, elapsedMs: 1 } }]
+          return [{ result: typeof found === 'object' ? found : { found, elapsedMs: 1 } }]
         }
         if (name === 'settleQuietWindowPage') {
           if (options.settleUnavailable) throw new Error('page script unavailable')
@@ -287,6 +287,27 @@ test('batch postcondition timeout reports mutation risk and stops with stop_on_e
   assert.equal(result.actions[0].pressed.key, 'Enter')
   assert.equal(fake.mutations, 1)
   assert.equal(fake.captures, 0)
+})
+
+test('never-observed disappearance guards stop both before and after without replay', async t => {
+  for (const phase of ['before', 'after']) {
+    const fake = fakeBrowser(t, { conditionResults: [{
+      found: false, status: 'not-observed', goneState: { observed: false }, elapsedMs: 1_500,
+    }] })
+    const result = await execute('batch', {
+      view: 'none', stop_on_error: false,
+      actions: [keyAction({ [phase]: { text: 'Loading', gone: true } }), keyAction()],
+    }, {})
+    assert.equal(result.batch.ok, false)
+    assert.equal(result.batch.stoppedEarly, true)
+    assert.equal(result.actions[0][phase].status, 'not-observed')
+    assert.equal(result.actions[0][phase].timedOut, false, 'unsatisfied is not necessarily a timeout')
+    assert.equal(result.actions[0].error.code, phase === 'before' ? 'BATCH_PRECONDITION_FAILED' : 'BATCH_POSTCONDITION_FAILED')
+    assert.match(result.actions[0].error.message, /never observed/)
+    assert.equal(result.actions[0].attempted, phase === 'after')
+    assert.equal(result.actions[0].mutationPossible, phase === 'after')
+    assert.equal(fake.mutations, phase === 'after' ? 1 : 0)
+  }
 })
 
 test('batch validates every guard before the first action or condition wait', async t => {

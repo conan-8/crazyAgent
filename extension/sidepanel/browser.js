@@ -3988,6 +3988,31 @@ export async function waitForConditionsPage(conditions, timeoutMs) {
     return true
   }
   const wantedText = typeof conditions.text === 'string' ? conditions.text.toLowerCase() : null
+  const gone = conditions.gone === true
+  const previous = conditions.goneState
+  const goneState = gone
+    ? previous?.timeOrigin === performance.timeOrigin
+      ? { ...previous }
+      : { timeOrigin: performance.timeOrigin, observed: false, startedAt: started }
+    : undefined
+  const textPresent = () => {
+    if (String(document.body?.innerText ?? '').toLowerCase().includes(wantedText)) return true
+    for (const element of document.querySelectorAll?.('[aria-label],[title],[placeholder],[alt]') ?? []) {
+      if (!['aria-label', 'title', 'placeholder', 'alt'].some(name => String(element.getAttribute(name) ?? '').toLowerCase().includes(wantedText))) continue
+      if (!element.getClientRects().length) continue
+      let visible = true
+      for (let node = element; node; node = node.parentElement) {
+        const style = getComputedStyle(node)
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || Number(style.opacity) === 0 || node.getAttribute('aria-hidden') === 'true') {
+          visible = false
+          break
+        }
+      }
+      if (visible) return true
+    }
+    return false
+  }
+  const neverObserved = () => gone && !goneState.observed && performance.now() - goneState.startedAt >= 1_500
   const wantedUrl = typeof conditions.url === 'string' ? conditions.url : null
   const matchUrl = () => {
     if (wantedUrl === null) return true
@@ -4003,8 +4028,11 @@ export async function waitForConditionsPage(conditions, timeoutMs) {
   }
   const check = () => {
     if (wantedText !== null) {
-      const bodyText = String(document.body?.innerText ?? '').toLowerCase()
-      if (!bodyText.includes(wantedText)) return false
+      const present = textPresent()
+      if (gone) {
+        if (present) goneState.observed = true
+        if (present || !goneState.observed) return false
+      } else if (!present) return false
     }
     if (!matchUrl()) return false
     if (idle && !isIdle()) return false
@@ -4013,8 +4041,8 @@ export async function waitForConditionsPage(conditions, timeoutMs) {
   let found = false
   try {
     found = check()
-    while (!found && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 100))
+    while (!found && !neverObserved() && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(0, deadline - performance.now()))))
       found = check()
     }
   } finally {
@@ -4022,7 +4050,11 @@ export async function waitForConditionsPage(conditions, timeoutMs) {
     try { resourceObserver?.disconnect() } catch {}
     for (const restore of restores) restore()
   }
-  return { found, elapsedMs: Math.round(performance.now() - started) }
+  return {
+    found,
+    elapsedMs: Math.round(performance.now() - started),
+    ...(gone ? { goneState, status: found ? 'gone' : neverObserved() ? 'not-observed' : 'pending' } : {}),
+  }
 }
 
 /**
@@ -9835,7 +9867,7 @@ export function classifyNavigateSnapshotError(error, navigated = {}) {
   )
 }
 
-const WAIT_CONDITION_FIELDS = ['text', 'url', 'idle', 'ms', 'timeout_ms', 'reason']
+const WAIT_CONDITION_FIELDS = ['text', 'gone', 'url', 'idle', 'ms', 'timeout_ms', 'reason']
 
 function parseWaitView(args) {
   const view = args?.view
@@ -9850,7 +9882,7 @@ function parseWaitView(args) {
  * Validate wait conditions for standalone wait_for or one batch guard.
  * @param {Record<string, any>} args
  * @param {boolean} allowView
- * @returns {{conditions: {text?: string, url?: string, idle?: boolean, ms?: number}, timeoutMs: number}}
+ * @returns {{conditions: {text?: string, gone?: boolean, url?: string, idle?: boolean, ms?: number}, timeoutMs: number}}
  */
 function parseWaitConditions(args, allowView) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
@@ -9865,6 +9897,13 @@ function parseWaitConditions(args, allowView) {
       throw new BrowserError('BAD_WAIT', 'text must be a string')
     }
     if (args.text.length > 0) conditions.text = args.text
+  }
+  if (args.gone !== undefined) {
+    if (typeof args.gone !== 'boolean') throw new BrowserError('BAD_WAIT', 'gone must be a boolean')
+    if (args.gone) {
+      if (!conditions.text?.trim()) throw new BrowserError('BAD_WAIT', 'gone:true requires non-empty text')
+      conditions.gone = true
+    }
   }
   if (args.url !== undefined) {
     if (typeof args.url !== 'string' || args.url.length === 0) {
@@ -9912,7 +9951,7 @@ function parseWaitConditions(args, allowView) {
 /**
  * Validate wait_for arguments.
  * @param {Record<string, any>} args
- * @returns {{conditions: {text?: string, url?: string, idle?: boolean, ms?: number}, timeoutMs: number}}
+ * @returns {{conditions: {text?: string, gone?: boolean, url?: string, idle?: boolean, ms?: number}, timeoutMs: number}}
  */
 export function parseWaitForArgs(args) {
   parseWaitView(args)
@@ -9948,6 +9987,8 @@ export async function waitForTabConditions(tab, request, started = performance.n
   let navigated = false
   let recoveries = 0
   let found = false
+  let goneState
+  let notObserved = false
   // A pure fixed sleep needs no page script and no capture, so it must still
   // work on the tabs assertCapturable refuses (about:blank download tabs, PDF
   // and extension viewers). Navigation during the sleep is still reported so
@@ -9976,7 +10017,9 @@ export async function waitForTabConditions(tab, request, started = performance.n
     const sliceMs = Math.min(pageConditions.idle === true ? IDLE_QUIET_MS + IDLE_SLICE_MARGIN_MS : 500, remaining)
     let polled
     try {
-      polled = await runInTab(tab.id, waitForConditionsPage, [pageConditions, sliceMs], sliceMs + 2_000)
+      polled = await runInTab(tab.id, waitForConditionsPage, [
+        { ...pageConditions, ...(conditions.gone ? { gone: true, ...(goneState ? { goneState } : {}) } : {}) }, sliceMs,
+      ], sliceMs + 2_000)
     } catch (error) {
       const code = typeof error?.code === 'string' ? error.code : ''
       const current = await chrome.tabs.get(tab.id).catch(() => undefined)
@@ -9984,6 +10027,7 @@ export async function waitForTabConditions(tab, request, started = performance.n
       if (recoveries >= MAX_NAV_RECOVERIES || !changed || !['SCRIPT_EMPTY', 'SCRIPT_FAILED', 'SCRIPT_TIMEOUT'].includes(code)) throw error
       recoveries += 1
       navigated = true
+      goneState = undefined
       currentUrl = current.url ?? currentUrl
       const remainingLoad = timeoutMs - Math.round(performance.now() - started)
       if (remainingLoad <= 0) break
@@ -9992,14 +10036,23 @@ export async function waitForTabConditions(tab, request, started = performance.n
       continue
     }
     found = polled?.found === true
+    if (conditions.gone) {
+      goneState = polled?.goneState
+      notObserved = polled?.status === 'not-observed'
+    }
     const current = await chrome.tabs.get(tab.id).catch(() => undefined)
     const urlChanged = current !== undefined && current.url !== currentUrl
     const loading = current?.status === 'loading'
     if (urlChanged || loading) {
       navigated = true
       currentUrl = current.url ?? currentUrl
+      if (conditions.gone) {
+        found = false
+        notObserved = false
+        goneState = undefined
+      }
     }
-    if (found) break
+    if (found || notObserved) break
     if ((urlChanged || loading) && recoveries < MAX_NAV_RECOVERIES) {
       recoveries += 1
       const remainingLoad = timeoutMs - Math.round(performance.now() - started)
@@ -10012,8 +10065,12 @@ export async function waitForTabConditions(tab, request, started = performance.n
   return {
     conditions,
     found,
-    timedOut: !found,
+    timedOut: !found && !notObserved,
     elapsedMs,
+    ...(conditions.gone ? {
+      status: found ? 'gone' : goneState?.observed ? 'timed-out' : 'not-observed',
+      textObserved: goneState?.observed === true,
+    } : {}),
     ...(navigated ? { navigatedDuringWait: { from: fromUrl, to: currentUrl } } : {}),
   }
 }
@@ -10026,6 +10083,8 @@ function batchGuardError(phase, waited, cause) {
   const code = phase === 'before' ? 'BATCH_PRECONDITION_FAILED' : 'BATCH_POSTCONDITION_FAILED'
   const detail = cause
     ? `failed: ${cause instanceof Error ? cause.message : String(cause)}`
+    : waited?.status === 'not-observed'
+      ? `unsatisfied: target never observed; ${phase === 'before' ? 'the action was not dispatched' : 'dispatch occurred; blind retry is unsafe'}`
     : phase === 'before'
       ? 'timed out; the action was not dispatched'
       : 'timed out after dispatch; blind retry is unsafe'
@@ -10043,7 +10102,7 @@ async function waitForBatchGuard(request, phase) {
   } catch (error) {
     throw batchGuardError(phase, waited, error)
   }
-  if (waited.timedOut) throw batchGuardError(phase, waited)
+  if (!waited.found) throw batchGuardError(phase, waited)
   return waited
 }
 

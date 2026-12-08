@@ -175,7 +175,8 @@ function docsTableSchema() {
   }
 }
 const WAIT_CONDITION_PROPERTIES = {
-  text: { type: 'string', description: 'Wait until this text appears in the rendered page. An empty string is ignored, so supply another condition.' },
+  text: { type: 'string', description: 'Wait for rendered text or a visible control attribute (aria-label/title/placeholder/alt). An empty string is ignored, so supply another condition.' },
+  gone: { type: 'boolean', description: 'With text, wait until an observed match disappears. An initially absent match has up to 1500ms to appear; never-observed is unsatisfied, not gone. This is condition evidence, not persistence verification.' },
   url: { type: 'string', minLength: 1, description: 'Wait until the tab URL contains this string.' },
   idle: { type: 'boolean', description: 'Wait until the page has been quiet for about 1s: no DOM mutations, no fetch/XHR started during the wait still in flight, and the document loaded. It is a settle check, not proof that a streamed answer finished — for that, wait for its text with text:.' },
   ms: { type: 'integer', minimum: 0, maximum: 30000, description: 'Wait a fixed number of milliseconds. Values above 5000 require reason.' },
@@ -1937,7 +1938,7 @@ function declaredWaitBudget(args) {
 function waitConditionsText(conditions, { excludeMs = false } = {}) {
   if (isRecord(conditions)) {
     const listed = []
-    if (typeof conditions.text === 'string' && conditions.text.length > 0) listed.push(`text ${JSON.stringify(conditions.text)}`)
+    if (typeof conditions.text === 'string' && conditions.text.length > 0) listed.push(`text ${JSON.stringify(conditions.text)}${conditions.gone === true ? ' gone' : ''}`)
     if (typeof conditions.url === 'string' && conditions.url.length > 0) listed.push(`url ${JSON.stringify(conditions.url)}`)
     if (conditions.idle === true) listed.push('idle')
     if (!excludeMs && Number.isFinite(Number(conditions.ms))) listed.push(`ms ${Number(conditions.ms)}`)
@@ -1964,7 +1965,9 @@ function waitForContent(result) {
   const pending = waitConditionsText(waited.conditions, { excludeMs: true })
   const elapsedMs = Number(waited.elapsedMs)
   const elapsed = Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : undefined
-  const header = waited.timedOut === true
+  const header = waited.status === 'not-observed'
+    ? `condition unsatisfied after ${elapsed ?? '?'}ms (${description}: target never observed; disappearance not established)`
+    : waited.timedOut === true
     ? `timed out after ${elapsed ?? '?'}ms (${pending} not found)`
     : `waited for ${description} · found after ${elapsed ?? '?'}ms`
   const lines = [header]
@@ -2295,8 +2298,8 @@ function batchOutcomeParts(entry, args) {
     }
     case 'wait_for': {
       const waited = entry?.waited ?? {}
-      const conditions = waited.conditions ?? { text: args?.text, url: args?.url, idle: args?.idle, ms: args?.ms }
-      const status = waited.timedOut === true ? 'timed out' : waited.found === true ? 'found' : 'waited'
+      const conditions = waited.conditions ?? { text: args?.text, gone: args?.gone, url: args?.url, idle: args?.idle, ms: args?.ms }
+      const status = waited.status === 'not-observed' ? 'unsatisfied: target never observed' : waited.timedOut === true ? 'timed out' : waited.found === true ? 'found' : 'waited'
       return { head: waitConditionsText(conditions), rest: [status] }
     }
     case 'navigate': {
@@ -4664,7 +4667,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_wait_for',
     rawName: 'browser_wait_for',
-    description: 'Wait for the page to reach a condition instead of taking repeated screenshots: text appears, the URL changes, the page goes idle, or a fixed time passes. Give at least one condition; fixed ms waits longer than 5000ms require reason. timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. idle:true waits for a ~1s quiet window (no DOM mutations, no fetch/XHR started during the wait still in flight, document loaded): it settles a page that is still rendering, but it does NOT prove a streamed response finished — wait for the text you expect with text: instead of sleeping or polling browser_read_text. Optional view is forwarded when supplied; the executor defaults to compact (or full after navigation or on canvas editors).',
+    description: 'Wait for a page condition: text appears (or disappears with gone:true), URL changes, idle, or fixed ms. Give at least one condition; fixed ms waits longer than 5000ms require reason. timeout_ms is the overall limit (default 10000) and, when explicitly provided with ms, must be at least ms. When omitted, a fixed ms wait still receives its full wait budget. gone:true requires text observed during this wait; never-observed is unsatisfied. idle:true requires ~1s quiet (no DOM mutations, pending fetch/XHR started during the wait, document loaded). Idle/disappearance are condition evidence, not persistence or task verification. Optional view is forwarded when supplied; the executor defaults to compact (or full after navigation or on canvas editors).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
