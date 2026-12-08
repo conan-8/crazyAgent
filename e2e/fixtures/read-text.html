@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rendered text reading fixture</title>
+<style>body { font: 16px sans-serif; } pre { white-space: pre-wrap; } .offscreen { margin-top: 1800px; }</style>
+<h1>Rendered text reading fixture</h1>
+<label>Sentinel <input id="sentinel" value="untouched"></label>
+<pre id="query-lines">Context head
+North alpha USD[42]
+North beta
+Middle
+South alpha USD[42]
+Context end</pre>
+<pre id="long-lines"></pre>
+<div class="offscreen">Viewport excluded marker</div>
+<script>
+  document.getElementById('long-lines').textContent = Array.from({ length: 60 }, (_, i) => `Ledger entry ${i}: fixed fixture amount`).join('\n')
+</script>

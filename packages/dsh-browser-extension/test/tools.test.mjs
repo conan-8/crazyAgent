@@ -1570,6 +1570,32 @@ test('read_text returns text without an image block', async t => {
   assert.match(result.content[0].text, /next_offset 24/)
 })
 
+test('read_text query validation, forwarding, and empty-match output preserve read-only semantics', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: (op, args) => op === 'read_text' ? {
+      ...READ_TEXT, text: '', totalChars: 0, nextOffset: null, truncated: false,
+      query: args.query, any: args.any ?? false, matchCount: 0,
+    } : undefined,
+  })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test' })
+  t.after(() => fake.dispose())
+  const tool = fake.tools.get('browser_read_text')
+  const exec = { callId: 'read-query', signal: new AbortController().signal }
+  const result = await tool.execute({ query: ' North  USD[42] ', any: true, max_chars: 500 }, exec)
+  assert.deepEqual(commands.at(-1), { op: 'read_text', args: { scope: 'page', query: 'North USD[42]', any: true, max_chars: 500 } })
+  assert.equal(result.content.length, 1)
+  assert.match(result.content[0].text, /filtered.*query="North USD\[42\]".*any.*0 matching lines/)
+  assert.match(result.content[0].text, /no matching lines/)
+  assert.doesNotMatch(result.content[0].text, /no rendered text found/)
+  const before = commands.length
+  for (const args of [{ query: '' }, { query: ' ' }, { query: 123 }, { query: 'x'.repeat(201) }, { query: 'x', any: 'true' }, { any: false }]) {
+    await assert.rejects(() => tool.execute(args, exec), /query|any/)
+  }
+  assert.equal(commands.length, before, 'invalid queries never reach the bridge')
+})
+
 test('find validates arguments, returns bounded matches, and reveals with one fresh view', async t => {
   const { server, url, commands } = await startFakeBridge()
   t.after(() => {

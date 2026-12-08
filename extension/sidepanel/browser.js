@@ -6694,6 +6694,17 @@ export function canvasSelectionError(url) {
 }
 
 
+export function parseReadTextQuery(args) {
+  if (args.query === undefined) {
+    if (args.any !== undefined) throw new BrowserError('BAD_READ_TEXT', 'any requires query')
+    return {}
+  }
+  const query = typeof args.query === 'string' ? args.query.replace(/\s+/gu, ' ').trim() : ''
+  if (!query || query.length > 200) throw new BrowserError('BAD_READ_TEXT', 'query must contain 1 to 200 characters')
+  if (args.any !== undefined && typeof args.any !== 'boolean') throw new BrowserError('BAD_READ_TEXT', 'any must be a boolean')
+  return { query, any: args.any === true }
+}
+
 /**
  * Read rendered page text without a screenshot. Runs inside the tab, so it must
  * not reference module state.
@@ -6701,8 +6712,10 @@ export function canvasSelectionError(url) {
  * @param {number} offset
  * @param {number} maxChars
  * @param {Array<{name: string, pattern: string}>} [canvasEditors] known canvas editors, passed in for serialization
+ * @param {string|null} [query]
+ * @param {boolean} [any]
  */
-function readPageText(scope, offset, maxChars, canvasEditors) {
+export function readPageText(scope, offset, maxChars, canvasEditors, query, any = false) {
   const start = Math.max(0, Math.floor(Number(offset) || 0))
   const limit = Math.max(500, Math.min(30_000, Math.floor(Number(maxChars) || 12_000)))
   const root = document.scrollingElement || document.documentElement
@@ -6851,9 +6864,7 @@ function readPageText(scope, offset, maxChars, canvasEditors) {
   }
 
   full = normalize(full)
-  const totalChars = full.length
-  const text = full.slice(start, start + limit)
-  const truncated = start + text.length < totalChars
+  const sourceChars = full.length
 
   // Canvas editors paint their content into a canvas, so the DOM text is not a
   // copy of the screen: for Google Docs it is browser chrome plus duplicated
@@ -6897,13 +6908,30 @@ function readPageText(scope, offset, maxChars, canvasEditors) {
       textUnreliable: true,
       canvasApp,
       note: `This page renders its content to canvas (${canvasApp}), so DOM text is not a reliable copy of what is on screen: it can duplicate, omit, or lag the visible content. Use browser_screenshot (with its labels) to see the page and browser_click_at for targets with no label; for Google Docs the document tabs are page UI — use the tab sidebar labels to switch and confirm the active tab.`,
-      domText: totalChars >= 400 ? full.slice(0, 2_000) : undefined,
+      domText: sourceChars >= 400 ? full.slice(0, 2_000) : undefined,
       viewport,
       scroll,
       title: document.title,
       url: location.href,
     }
   }
+  let matchCount = 0
+  if (typeof query === 'string') {
+    const terms = query.toLowerCase().split(/\s+/u)
+    const lines = full.split('\n')
+    const included = new Set()
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].toLowerCase()
+      const matches = any ? terms.some(term => line.includes(term)) : terms.every(term => line.includes(term))
+      if (!matches) continue
+      matchCount += 1
+      for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 1); j += 1) included.add(j)
+    }
+    full = [...included].map(i => lines[i]).join('\n')
+  }
+  const totalChars = full.length
+  const text = full.slice(start, start + limit)
+  const truncated = start + text.length < totalChars
   return {
     text,
     totalChars,
@@ -6911,6 +6939,7 @@ function readPageText(scope, offset, maxChars, canvasEditors) {
     maxChars: limit,
     truncated,
     nextOffset: truncated ? start + text.length : null,
+    ...(typeof query === 'string' ? { query, any, matchCount } : {}),
     viewport,
     scroll,
     title: document.title,
@@ -6926,12 +6955,12 @@ function readPageText(scope, offset, maxChars, canvasEditors) {
  * @param {number} offset
  * @param {number} maxChars
  */
-async function readText(settings, scope, offset, maxChars) {
+async function readText(settings, scope, offset, maxChars, queryArgs = {}) {
   const started = performance.now()
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
-  const result = await runInTab(tab.id, readPageText, [scope, offset, maxChars, CANVAS_EDITOR_PATTERNS])
+  const result = await runInTab(tab.id, readPageText, [scope, offset, maxChars, CANVAS_EDITOR_PATTERNS, queryArgs.query ?? null, queryArgs.any === true])
   return {
     op: 'read_text',
     tab: {
@@ -6950,6 +6979,7 @@ async function readText(settings, scope, offset, maxChars) {
     maxChars: result.maxChars,
     truncated: result.truncated,
     nextOffset: result.nextOffset,
+    ...(typeof result.query === 'string' ? { query: result.query, any: result.any, matchCount: result.matchCount } : {}),
     ...(result.textUnreliable === true
       ? {
           textUnreliable: true,
@@ -17688,7 +17718,7 @@ async function executeOperationUnchecked(op, args, normalized, io = {}) {
     const scope = args.scope === 'viewport' ? 'viewport' : 'page'
     const offset = Number.isFinite(Number(args.offset)) ? Math.max(0, Math.floor(Number(args.offset))) : 0
     const maxChars = Number.isFinite(Number(args.max_chars)) ? Math.floor(Number(args.max_chars)) : 12_000
-    return readText(normalized, scope, offset, maxChars)
+    return readText(normalized, scope, offset, maxChars, parseReadTextQuery(args))
   }
   if (op === 'clipboard') {
     return clipboardOp(normalized, args)

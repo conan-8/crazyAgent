@@ -322,6 +322,17 @@ function normalizeWaitConditions(value, context, allowView = false) {
   return forward
 }
 
+function normalizeReadTextQuery(args) {
+  if (args.query === undefined) {
+    if (args.any !== undefined) throw new Error('browser_read_text any requires query')
+    return {}
+  }
+  const query = typeof args.query === 'string' ? args.query.replace(/\s+/gu, ' ').trim() : ''
+  if (!query || query.length > 200) throw new Error('browser_read_text query must contain 1 to 200 characters')
+  if (args.any !== undefined && typeof args.any !== 'boolean') throw new Error('browser_read_text any must be a boolean')
+  return { query, any: args.any === true }
+}
+
 const DOCS_TABLE_EXAMPLES = {
   read: '{"action":"read"}',
   create: '{"action":"create","rows":2,"columns":2,"values":[["H1","H2"],["A","B"]]}',
@@ -1026,6 +1037,7 @@ export {
   normalizeDocsFormatAttributes,
   normalizeDocsTableArgs,
   normalizeKeyChord,
+  normalizeReadTextQuery,
   normalizeWaitConditions,
   rejectUnknownArguments,
   selectPoint,

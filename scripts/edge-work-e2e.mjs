@@ -909,5 +909,34 @@ assert.equal(delayedGone.guarded.actions[0].attempted, false)
 assert.equal(delayedGone.state.name, '', 'guard prevented input')
 console.log('PASS delayed disappearance — cross-slice state, hidden control exclusion, fail-closed batch guard')
 
+const queryRead = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tabId, { url: '${BASE}/read-text.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const state = async () => (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    value: document.getElementById('sentinel').value, active: document.activeElement.id,
+    selection: getSelection().toString(), x: scrollX, y: scrollY, url: location.href,
+  }) }))[0].result
+  const before = await state()
+  const all = await mod.execute('read_text', { query: 'north USD[42]' }, settings)
+  const any = await mod.execute('read_text', { query: 'north USD[42]', any: true }, settings)
+  const miss = await mod.execute('read_text', { query: 'not-in-this-fixture' }, settings)
+  const first = await mod.execute('read_text', { query: 'ledger', max_chars: 500 }, settings)
+  const second = await mod.execute('read_text', { query: 'ledger', offset: first.nextOffset, max_chars: 500 }, settings)
+  const whole = await mod.execute('read_text', { query: 'ledger' }, settings)
+  const viewport = await mod.execute('read_text', { scope: 'viewport', query: 'Viewport excluded marker' }, settings)
+  return { before, after: await state(), all, any, miss, first, second, whole, viewport }
+})()`)
+assert.equal(queryRead.all.text, 'Context head\nNorth alpha USD[42]\nNorth beta')
+assert.equal(queryRead.all.matchCount, 1, 'all terms must match the same line')
+assert.equal(queryRead.any.matchCount, 3, 'explicit any permits partial term matches')
+assert.equal(queryRead.miss.text, '')
+assert.equal(queryRead.miss.matchCount, 0)
+assert.equal(queryRead.first.totalChars, queryRead.whole.text.length)
+assert.equal(queryRead.first.nextOffset, 500)
+assert.equal(queryRead.first.text + queryRead.second.text, queryRead.whole.text.slice(0, 1000))
+assert.equal(queryRead.viewport.text, '', 'viewport query must not widen to the whole page')
+assert.deepEqual(queryRead.after, queryRead.before, 'read queries leave page, focus, selection, and scroll unchanged')
+console.log('PASS text queries — literal all/any matching, context, filtered pagination, viewport scope, no mutation')
+
 console.log('\nALL WORK CHECKS PASSED')
 panel.close()
