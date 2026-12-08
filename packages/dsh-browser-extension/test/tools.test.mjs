@@ -1736,6 +1736,33 @@ test('compact views show a small replacement screen fully and keep a bounded lab
   assert.match(large.content[0].text, /5 more added labels/)
 })
 
+test('compact views report full addedCount and prioritized overlay note when truncated past 20', async t => {
+  const { server, url } = await startFakeBridge({ respond: () => ({
+    ...CLICK,
+    view: 'compact',
+    labelsDelta: {
+      addedCount: 30,
+      removedCount: 0,
+      unchanged: 10,
+      truncated: true,
+      prioritized: true,
+      prioritizedCount: 5,
+      added: [
+        ...Array.from({ length: 15 }, (_, index) => ({ id: 100 + index, tag: 'a', role: 'link', text: `Link ${index + 1}` })),
+        ...Array.from({ length: 5 }, (_, index) => ({ id: 200 + index, tag: 'div', role: 'menuitem', text: `Menu ${index + 1}`, popup: true })),
+      ],
+    },
+  }) })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+  const res = await fake.tools.get('browser_click').execute({ label: 3, view: 'compact' }, { callId: 'compact-prio', signal: new AbortController().signal })
+  assert.match(res.content[0].text, /labels \+30\/-0, 10 unchanged/)
+  assert.match(res.content[0].text, /Menu 5/)
+  assert.match(res.content[0].text, /\.\.\. 10 more added labels \(5 popup\/menu\/dialog labels prioritized\)/)
+})
+
 test('click results do not describe unmeasured canvas pixels as unchanged', async t => {
   const { server, url } = await startFakeBridge({ respond: () => ({ ...CLICK, changed: null, observed: 'unknown', signals: [] }) })
   t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
@@ -1745,6 +1772,73 @@ test('click results do not describe unmeasured canvas pixels as unchanged', asyn
   const value = await fake.tools.get('browser_click').execute({ label: 3 }, { callId: 'canvas-click', signal: new AbortController().signal })
   assert.match(value.content[0].text, /UNVERIFIED/)
   assert.doesNotMatch(value.content[0].text, /NO VISIBLE CHANGE/)
+})
+
+test('browser_click and batch accept bounded repeat 1..20, format completed counts, and reject invalid counts', async t => {
+  const { server, url, commands } = await startFakeBridge({
+    respond: (_op, args) => {
+      if (args.actions) {
+        return {
+          ...CLICK,
+          op: 'batch',
+          batch: {
+            total: 1,
+            executed: 1,
+            succeeded: 1,
+            stoppedEarly: false,
+            elapsedMs: 40,
+          },
+          actions: [{
+            index: 1,
+            op: 'click',
+            ok: true,
+            changed: true,
+            clicksCompleted: args.actions[0].args.repeat,
+            repeatRequested: args.actions[0].args.repeat,
+          }],
+        }
+      }
+      if (args.repeat === 5 && args.label === 9) {
+        return { ...CLICK, clicksCompleted: 2, repeatRequested: 5, repeatStoppedReason: 'DISABLED' }
+      }
+      return {
+        ...CLICK,
+        ...(args.repeat ? { clicksCompleted: args.repeat, repeatRequested: args.repeat } : {}),
+      }
+    },
+  })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
+  t.after(() => fake.dispose())
+
+  const clickTool = fake.tools.get('browser_click')
+  for (const bad of [0, 21, 1.5]) {
+    await assert.rejects(
+      () => clickTool.execute({ label: 3, repeat: bad }, { callId: `c-bad-${bad}`, signal: new AbortController().signal }),
+      /integer from 1 to 20/,
+    )
+  }
+
+  // repeat: 1 keeps the wire payload identical to omitted repeat.
+  await clickTool.execute({ label: 3, repeat: 1 }, { callId: 'c-rep-1', signal: new AbortController().signal })
+  assert.equal('repeat' in commands.at(-1).args, false)
+
+  const ok5 = await clickTool.execute({ label: 3, repeat: 5 }, { callId: 'c-rep-5', signal: new AbortController().signal })
+  assert.equal(commands.at(-1).args.repeat, 5)
+  assert.match(ok5.content[0].text, /repeat: 5\/5 clicks/)
+
+  const stopped = await clickTool.execute({ label: 9, repeat: 5 }, { callId: 'c-rep-stop', signal: new AbortController().signal })
+  assert.match(stopped.content[0].text, /repeat: 2\/5 clicks \(stopped: DISABLED\)/)
+
+  const batchTool = fake.tools.get('browser_batch')
+  await assert.rejects(
+    () => batchTool.execute({ actions: [{ op: 'click', label: 3, repeat: 21 }] }, { callId: 'b-bad', signal: new AbortController().signal }),
+    /integer from 1 to 20/,
+  )
+  const batchOk = await batchTool.execute({ actions: [{ op: 'click', label: 3, repeat: 4 }] }, { callId: 'b-ok', signal: new AbortController().signal })
+  assert.equal(commands.at(-1).args.actions[0].args.repeat, 4)
+  assert.match(batchOk.content[0].text, /4\/4 clicks/)
 })
 
 test('browser_click_role validates and forwards an exact role path with one final view', async t => {
@@ -4225,7 +4319,7 @@ test('batch refuses an argument the op does not accept before any bridge request
   const exec = { callId: 'c-batch-stray-arg', signal: new AbortController().signal }
 
   const stray = [
-    [{ op: 'click', label: 2, text: 'Continue' }, /browser_batch actions\[0\] click received unknown argument "text"\. Allowed: label, wait_enabled_ms, view, before, after, expect/u],
+    [{ op: 'click', label: 2, text: 'Continue' }, /browser_batch actions\[0\] click received unknown argument "text"\. Allowed: label, wait_enabled_ms, repeat, view, before, after, expect/u],
     [{ op: 'click', args: { label: 2, text: 'Continue' } }, /browser_batch actions\[0\] click received unknown argument "text"/u],
     [{ op: 'type', label: 7, text: 'x', key: 'Enter' }, /browser_batch actions\[0\] type received unknown argument "key"/u],
     [{ op: 'hover', label: 4, option: 'Two' }, /browser_batch actions\[0\] hover received unknown argument "option"/u],
@@ -4254,7 +4348,7 @@ test('batch refuses an argument the op does not accept before any bridge request
   const accepted = await definition.execute({
     view: 'none',
     actions: [
-      { op: 'click', label: 3, wait_enabled_ms: 500, before: { ms: 0 }, after: { idle: true } },
+      { op: 'click', label: 3, wait_enabled_ms: 500, repeat: 2, before: { ms: 0 }, after: { idle: true } },
       { op: 'click_at', x: 1, y: 2, space: 'css', view_id: 4, settle_ms: 0 },
       { op: 'type', label: 7, text: 'x', mode: 'append', submit: true },
       { op: 'hover', label: 4 },
@@ -6802,7 +6896,7 @@ function makeImageSession(seqs) {
   return { session, appended, offloaded }
 }
 
-test('midturn image pruning waits for 19 live images, retains 2, and turn/end still prunes', async t => {
+test('midturn image pruning waits for 7 live images, retains 2, and turn/end still prunes', async t => {
   const { server, url, logEvents } = await startFakeBridge()
   t.after(() => {
     for (const client of server.clients) client.terminate()
@@ -6813,7 +6907,7 @@ test('midturn image pruning waits for 19 live images, retains 2, and turn/end st
   t.after(() => fake.dispose())
 
   await waitFor(() => server.clients.size > 0)
-  const imageSession = makeImageSession(Array.from({ length: 18 }, (_, index) => index + 1))
+  const imageSession = makeImageSession(Array.from({ length: 6 }, (_, index) => index + 1))
   const liveSeqs = () => imageSession.session.surface.nodes.filter(seq => !imageSession.offloaded.has(seq))
   const handler = fake.listeners.get('session/event')
   const toolResult = () => handler(imageSession.session, {
@@ -6821,53 +6915,53 @@ test('midturn image pruning waits for 19 live images, retains 2, and turn/end st
     data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } },
   })
 
-  // 18 live images = keep(2) + gap(16): no pruning at the boundary.
+  // 6 live images = keep(2) + gap(4): no pruning at the boundary.
   toolResult()
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(imageSession.appended.length, 0)
-  assert.equal(liveSeqs().length, 18)
+  assert.equal(liveSeqs().length, 6)
 
-  // The nineteenth live image crosses the gap: offload the oldest 17.
-  imageSession.session.surface.nodes.push(19)
+  // The seventh live image crosses the gap: offload the oldest 5.
+  imageSession.session.surface.nodes.push(7)
   toolResult()
   await waitFor(() => imageSession.appended.length === 1)
   assert.equal(imageSession.appended[0].type, 'image/offload')
   assert.deepEqual(imageSession.appended[0].data.targets,
-    Array.from({ length: 17 }, (_, index) => ({ seq: index + 1, imageIndexes: [0] })))
-  assert.deepEqual(liveSeqs(), [18, 19])
+    Array.from({ length: 5 }, (_, index) => ({ seq: index + 1, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [6, 7])
   await waitFor(() => logEvents.some(event => event.type === 'image.budget.midturn'))
   assert.deepEqual(logEvents.find(event => event.type === 'image.budget.midturn').data, {
-    before: 19,
+    before: 7,
     after: 2,
-    offloaded: 17,
+    offloaded: 5,
     keep: 2,
-    threshold: 16,
-    targets: 17,
+    threshold: 4,
+    targets: 5,
   })
 
-  // Hysteresis: 16 new screenshots reach keep + 16 but do not cross it.
-  for (let seq = 20; seq <= 35; seq++) imageSession.session.surface.nodes.push(seq)
+  // Hysteresis: 4 new screenshots reach keep + 4 (6 total) without crossing it.
+  for (let seq = 8; seq <= 11; seq++) imageSession.session.surface.nodes.push(seq)
   toolResult()
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(imageSession.appended.length, 1)
-  assert.equal(liveSeqs().length, 18)
+  assert.equal(liveSeqs().length, 6)
 
-  // The seventeenth new screenshot crosses the gap and offloads back down to keep.
-  imageSession.session.surface.nodes.push(36)
+  // The fifth new screenshot crosses the gap and offloads back down to keep.
+  imageSession.session.surface.nodes.push(12)
   toolResult()
   await waitFor(() => imageSession.appended.length === 2)
   assert.deepEqual(imageSession.appended[1].data.targets,
-    Array.from({ length: 17 }, (_, index) => ({ seq: index + 18, imageIndexes: [0] })))
-  assert.deepEqual(liveSeqs(), [35, 36])
+    Array.from({ length: 5 }, (_, index) => ({ seq: index + 6, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [11, 12])
 
   // turn/end still prunes exactly to imageHistoryKeep without the hysteresis gap.
-  for (const seq of [37, 38, 39]) imageSession.session.surface.nodes.push(seq)
+  for (const seq of [13, 14, 15]) imageSession.session.surface.nodes.push(seq)
   handler(imageSession.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await waitFor(() => imageSession.appended.length === 3)
   assert.equal(imageSession.appended[2].type, 'image/offload')
   assert.deepEqual(imageSession.appended[2].data.targets,
-    Array.from({ length: 3 }, (_, index) => ({ seq: index + 35, imageIndexes: [0] })))
-  assert.deepEqual(liveSeqs(), [38, 39])
+    Array.from({ length: 3 }, (_, index) => ({ seq: index + 11, imageIndexes: [0] })))
+  assert.deepEqual(liveSeqs(), [14, 15])
   await waitFor(() => logEvents.some(event => event.type === 'image.budget'))
   assert.deepEqual(logEvents.find(event => event.type === 'image.budget').data, {
     live: 5,
@@ -6875,6 +6969,44 @@ test('midturn image pruning waits for 19 live images, retains 2, and turn/end st
     keep: 2,
     targets: 3,
   })
+})
+
+test('midTurnImageGap override configures mid-turn threshold within 0..16', async t => {
+  const { server, url, logEvents } = await startFakeBridge()
+  t.after(() => {
+    for (const client of server.clients) client.terminate()
+    server.close()
+  })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000, midTurnImageGap: 8 })
+  t.after(() => fake.dispose())
+
+  await waitFor(() => server.clients.size > 0)
+  await waitFor(() => logEvents.some(event => event.type === 'provider.registered'))
+  assert.deepEqual(logEvents.find(event => event.type === 'provider.registered').data.imageBudget, {
+    imageHistoryKeep: 2,
+    midTurnGap: 8,
+  })
+
+  const imageSession = makeImageSession(Array.from({ length: 10 }, (_, index) => index + 1))
+  const liveSeqs = () => imageSession.session.surface.nodes.filter(seq => !imageSession.offloaded.has(seq))
+  const handler = fake.listeners.get('session/event')
+  const toolResult = () => handler(imageSession.session, {
+    type: 'tool/result',
+    data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } },
+  })
+
+  // 10 live images = keep(2) + gap(8): no prune yet.
+  toolResult()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(imageSession.appended.length, 0)
+
+  // 11th image crosses custom gap 8 -> retains newest 2.
+  imageSession.session.surface.nodes.push(11)
+  toolResult()
+  await waitFor(() => imageSession.appended.length === 1)
+  assert.deepEqual(liveSeqs(), [10, 11])
+  assert.equal(logEvents.find(event => event.type === 'image.budget.midturn').data.threshold, 8)
 })
 
 test('max-token responses steer a continuation in the same turn without reviving aborted turns', async t => {

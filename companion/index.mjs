@@ -48,13 +48,20 @@ import {
   normalizeReasoningEffort,
   readLlmConfig,
   resolveRequestMaxTokens,
+  splitRoutingSuffix,
   validateApiKey,
   writeLlmConfig,
   writeLlmPatch,
 } from './openrouter.mjs'
+import {
+  createOpenRouterRoutingProxy,
+  effectiveOpenRouterRouting,
+  isOpenRouterBaseUrl,
+  normalizeOpenRouterRouting,
+} from './openrouter-proxy.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const VERSION = '2.7.2'
+const VERSION = '2.7.3'
 const PROVIDER = 'openrouter'
 
 const BOOLEAN_FLAGS = new Set(['no-dsh', 'no-auto-capture', 'new-token', 'help', 'remote', 'pair-remote', 'new-remote-token', 'confirm-irreversible', 'no-auto-update'])
@@ -98,6 +105,8 @@ if (cli.help === true) {
   --new-token                   rotate the pairing token
   --base-url <url>              OpenRouter-compatible base URL
                                 (default ${DEFAULT_BASE_URL})
+  --openrouter-routing <mode>   OpenRouter provider sort: latency (default) or off
+                                (also CRAZYAGENT_OPENROUTER_ROUTING)
   --model <id>                  optional initial model id; otherwise choose it in
                                 the side panel after entering your API key
   --reasoning-effort <level>    auto (default), off, low, medium, or high
@@ -124,8 +133,8 @@ if (cli.help === true) {
                                 running companion picks it up), then exit
   --help                        this text
 
-The OpenRouter API key is entered in the side panel, or supplied through
-CRAZYAGENT_API_KEY / OPENROUTER_API_KEY. It is passed to DSH as
+The provider API key is entered in the side panel (Settings -> Providers),
+or supplied through CRAZYAGENT_API_KEY / OPENROUTER_API_KEY. It is passed to DSH as
 CRAZYAGENT_API_KEY and redacted from debug logs.
 `)
   process.exit(0)
@@ -181,6 +190,17 @@ const maxTokensOption = cli['max-tokens'] ?? process.env.CRAZYAGENT_MAX_TOKENS
 const maxTokens = maxTokensOption === undefined ? undefined : Number(maxTokensOption)
 const noDsh = cli['no-dsh'] === true
 const autoCapture = cli['no-auto-capture'] !== true
+let openRouterRouting = 'latency'
+try {
+  openRouterRouting = normalizeOpenRouterRouting(
+    typeof cli['openrouter-routing'] === 'string'
+      ? cli['openrouter-routing']
+      : process.env.CRAZYAGENT_OPENROUTER_ROUTING,
+  )
+} catch (error) {
+  log(errorMessage(error))
+  process.exit(2)
+}
 
 if (typeof cli.provider === 'string' && cli.provider !== PROVIDER) {
   log(`only the ${PROVIDER} provider is supported in this build (got ${cli.provider})`)
@@ -274,7 +294,7 @@ const keyState = resolveApiKey({
 let apiKey = keyState.apiKey
 let apiKeySource = keyState.source
 let llmConfig = readLlmConfig(llmConfigPath)
-let modelCatalog = { baseUrl: '', fetchedAt: 0, models: [] }
+const modelCatalogs = new Map()
 
 // Behavior settings live with the companion so phone-started and panel-less
 // turns honor them. The stored value is the default; the CLI flag (or env)
@@ -347,19 +367,20 @@ let pushService
 /** @type {Updater | undefined} */
 let updater
 
-/** @param {string} baseUrl @param {boolean} [force] */
-async function getModels(baseUrl, force = false) {
+/** @param {string} baseUrl @param {boolean} [force] @param {string} [requestApiKey] */
+async function getModels(baseUrl, force = false, requestApiKey = undefined) {
   const normalized = normalizeBaseUrl(baseUrl)
+  const cached = modelCatalogs.get(normalized)
   if (
     !force
-    && modelCatalog.baseUrl === normalized
-    && Date.now() - modelCatalog.fetchedAt < 5 * 60 * 1000
-    && modelCatalog.models.length > 0
+    && cached
+    && Date.now() - cached.fetchedAt < 5 * 60 * 1000
+    && cached.models.length > 0
   ) {
-    return modelCatalog.models
+    return cached.models
   }
-  const models = await fetchModels(normalized)
-  modelCatalog = { baseUrl: normalized, fetchedAt: Date.now(), models }
+  const models = await fetchModels(normalized, requestApiKey ? { apiKey: requestApiKey } : {})
+  modelCatalogs.set(normalized, { baseUrl: normalized, fetchedAt: Date.now(), models })
   return models
 }
 
@@ -369,8 +390,10 @@ function effortPolicy() {
 
 function currentModelPricing() {
   const modelId = llmConfig?.model?.id
-  const catalogModel = typeof modelId === 'string'
-    ? modelCatalog.models.find(item => item.id === modelId)
+  const baseUrl = llmConfig?.baseUrl ? normalizeBaseUrl(llmConfig.baseUrl) : ''
+  const catalog = baseUrl ? modelCatalogs.get(baseUrl) : undefined
+  const catalogModel = typeof modelId === 'string' && catalog
+    ? catalog.models.find(item => item.id === modelId)
     : undefined
   return catalogModel?.pricing ?? llmConfig?.model?.pricing
 }
@@ -462,10 +485,43 @@ function remoteHealth() {
   }
 }
 
+/** @type {Awaited<ReturnType<typeof createOpenRouterRoutingProxy>> | undefined} */
+let openRouterProxy
+
+/** @param {string} baseUrl */
+async function syncOpenRouterProxy(baseUrl) {
+  const activeUrl = normalizeBaseUrl(baseUrl)
+  const shouldProxy = !noDsh && openRouterRouting !== 'off' && isOpenRouterBaseUrl(activeUrl)
+  if (!shouldProxy) {
+    if (openRouterProxy) {
+      await openRouterProxy.stop().catch(() => {})
+      openRouterProxy = undefined
+    }
+    return
+  }
+  if (openRouterProxy) {
+    openRouterProxy.setUpstreamBaseUrl(activeUrl)
+    return
+  }
+  openRouterProxy = await createOpenRouterRoutingProxy({
+    upstreamBaseUrl: activeUrl,
+    routing: openRouterRouting,
+    onError: message => {
+      logStore?.error(`OpenRouter routing proxy error: ${message}`, { code: 'OPENROUTER_PROXY_ERROR' })
+    },
+  })
+}
+
+/** @param {Record<string, any>} config */
+function writeActiveLlmPatch(config) {
+  const useProxy = Boolean(openRouterProxy && isOpenRouterBaseUrl(config?.baseUrl))
+  writeLlmPatch(llmPatchPath, config, useProxy ? { proxyBaseUrl: openRouterProxy.baseUrl } : undefined)
+}
+
 function makeRunner() {
-  if (!llmConfig) throw new Error('No OpenRouter model is configured')
-  if (!apiKey) throw new Error('No OpenRouter API key is configured')
-  writeLlmPatch(llmPatchPath, llmConfig)
+  if (!llmConfig) throw new Error('No model is configured')
+  if (!apiKey) throw new Error('No provider API key is configured')
+  writeActiveLlmPatch(llmConfig)
   return new DshRunner({
     bridgeUrl: `ws://${host}:${bridge.port}/bridge`,
     bridgeToken: token,
@@ -486,13 +542,21 @@ function makeRunner() {
 
 /** @param {string | undefined} resumeSessionId @param {boolean} [resumable] */
 async function warmRunner(resumeSessionId, resumable = true) {
-  if (!llmConfig) throw new Error('No OpenRouter model is configured')
-  if (!apiKey) throw new Error('No OpenRouter API key is configured')
+  if (!llmConfig) throw new Error('No model is configured')
+  if (!apiKey) throw new Error('No provider API key is configured')
   setDshStatus({ state: 'starting' })
+  await syncOpenRouterProxy(llmConfig.baseUrl)
+  const routingMode = effectiveOpenRouterRouting({
+    baseUrl: llmConfig.baseUrl,
+    modelId: llmConfig.model.id,
+    routing: openRouterRouting,
+    proxyActive: Boolean(openRouterProxy),
+  })
   logStore.record('dsh', 'startup', {
     provider: PROVIDER,
     model: llmConfig.model.id,
     baseUrl: llmConfig.baseUrl,
+    routing: routingMode,
     profile: 'sdk-minimal',
   }, { severity: 'info' })
   const next = makeRunner()
@@ -520,6 +584,7 @@ async function warmRunner(resumeSessionId, resumable = true) {
     logStore.record('dsh', 'ready', {
       model: llmConfig.model.id,
       baseUrl: llmConfig.baseUrl,
+      routing: routingMode,
       reasoningEffort: llmConfig.model.reasoning ? effortPolicy() : null,
       sessionId: runner.sessionId,
       resumed,
@@ -532,7 +597,7 @@ async function warmRunner(resumeSessionId, resumable = true) {
 }
 
 /**
- * @param {{baseUrl: string, model: string, apiKey: string, remember: boolean, reasoningEffort?: string}} input
+ * @param {{baseUrl: string, model: string, apiKey: string, remember?: boolean, reasoningEffort?: string, manual?: boolean, displayName?: string}} input
  */
 async function configureLlm(input) {
   if (controller.running) throw new Error('A turn is running. Wait for it to finish before changing the model or key.')
@@ -540,14 +605,47 @@ async function configureLlm(input) {
   const modelId = input.model.trim()
   const newKey = input.apiKey.trim()
   const key = newKey || apiKey
-  if (modelId.length === 0) throw new Error('Select an OpenRouter model first')
-  if (!key) throw new Error('Enter your OpenRouter API key')
+  const rememberKey = input.remember !== false
+  const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : ''
+  const sameManualBase = llmConfig?.model?.manual === true && normalizeBaseUrl(llmConfig.baseUrl) === baseUrl
+  const activeBaseId = splitRoutingSuffix(llmConfig?.model?.id).baseId
+  const requestedBaseId = splitRoutingSuffix(modelId).baseId
+  const isManual = input.manual === true || (sameManualBase && requestedBaseId.length > 0 && requestedBaseId === activeBaseId)
+  const preservedManualName = sameManualBase && requestedBaseId === activeBaseId ? llmConfig.model.name : ''
+  if (modelId.length === 0) throw new Error('Select a model first')
+  if (!key) throw new Error('Enter your provider API key')
 
   if (newKey) await validateApiKey(baseUrl, key)
-  const models = await getModels(baseUrl)
-  const model = findModel(models, modelId)
+  let models = []
+  try {
+    models = await getModels(baseUrl, false, key)
+  } catch (error) {
+    if (!isManual) throw error
+  }
+  let model = findModel(models, modelId)
+  if (!model && isManual) {
+    model = {
+      id: modelId,
+      name: displayName || preservedManualName || modelId,
+      contextWindow: 128_000,
+      maxTokens: 16_384,
+      reasoning: true,
+      reasoningEfforts: ['off', 'low', 'medium', 'high'],
+      reasoningMandatory: false,
+      imageInput: true,
+      tools: true,
+      pricing: {},
+      manual: true,
+    }
+  } else if (model && (displayName || isManual)) {
+    model = {
+      ...model,
+      ...(displayName ? { name: displayName } : {}),
+      ...(isManual ? { manual: true } : {}),
+    }
+  }
   if (!model) {
-    throw new Error(`Model "${modelId}" is not in the image-capable OpenRouter model list. Refresh models and select one.`)
+    throw new Error(`Model "${modelId}" was not found in the provider's model list.`)
   }
 
   const previousSessionId = runner?.sessionId ?? logStore.sessionId
@@ -562,11 +660,12 @@ async function configureLlm(input) {
 
   llmConfig = buildLlmConfig(baseUrl, model, input.reasoningEffort ?? effortPolicy())
   writeLlmConfig(llmConfigPath, llmConfig)
-  writeLlmPatch(llmPatchPath, llmConfig)
+  await syncOpenRouterProxy(llmConfig.baseUrl)
+  writeActiveLlmPatch(llmConfig)
   apiKey = key
   apiKeySource = newKey ? 'manual' : apiKeySource
   if (newKey) {
-    if (input.remember) {
+    if (rememberKey) {
       writeKeyFile(apiKeyFile, key)
       apiKeySource = 'stored'
     } else {
@@ -585,7 +684,8 @@ async function configureLlm(input) {
     reasoningEffort: model.reasoning ? normalizeReasoningEffort(input.reasoningEffort ?? effortPolicy()) : null,
     keyUpdated: Boolean(newKey),
     keyLength: key.length,
-    remember: input.remember,
+    remember: rememberKey,
+    manual: model.manual === true,
   }, { severity: 'info' })
 
   try {
@@ -704,8 +804,12 @@ async function handleControl(message) {
       const baseUrl = normalizeBaseUrl(
         typeof message.baseUrl === 'string' ? message.baseUrl : llmConfig?.baseUrl ?? baseUrlOption,
       )
-      logStore.record('extension', 'llm.models.request', { baseUrl }, { severity: 'info' })
-      const models = await getModels(baseUrl, true)
+      const requestApiKey = typeof message.apiKey === 'string' && message.apiKey.trim().length > 0
+        ? message.apiKey.trim()
+        : undefined
+      const force = message.force !== false
+      logStore.record('extension', 'llm.models.request', { baseUrl, hasApiKey: Boolean(requestApiKey) }, { severity: 'info' })
+      const models = await getModels(baseUrl, force, requestApiKey)
       bridge.sendToUi({
         v: PROTOCOL_VERSION,
         type: 'llm.models.result',
@@ -722,14 +826,17 @@ async function handleControl(message) {
         baseUrl: message.baseUrl,
         model: message.model,
         keyUpdated: typeof message.apiKey === 'string' && message.apiKey.trim().length > 0,
-        remember: message.remember === true,
+        remember: message.remember !== false,
+        manual: message.manual === true,
       }, { severity: 'info' })
       await configureLlm({
         baseUrl: typeof message.baseUrl === 'string' ? message.baseUrl : baseUrlOption,
         model: typeof message.model === 'string' ? message.model : '',
         apiKey: typeof message.apiKey === 'string' ? message.apiKey : '',
-        remember: message.remember === true,
+        remember: message.remember !== false,
         reasoningEffort: typeof message.reasoningEffort === 'string' ? message.reasoningEffort : undefined,
+        manual: message.manual === true,
+        displayName: typeof message.displayName === 'string' ? message.displayName : '',
       })
       return
     }
@@ -1118,7 +1225,10 @@ controller.syncDiaryToTools()
 controller.addObserver({
   turnEnded: info => {
     try {
-      const result = lifetimeUsage.record(info.turnId, info.usage, { pricing: currentModelPricing() })
+      const result = lifetimeUsage.record(info.turnId, info.usage, {
+        pricing: currentModelPricing(),
+        durationMs: info.timings?.totalMs,
+      })
       if (!result.changed) return
       bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'usage.updated', lifetimeUsage: result.usage })
       logStore.record('companion', 'usage.lifetime', result.usage, { severity: 'debug', turnId: info.turnId, noSignal: true })
@@ -1243,8 +1353,7 @@ crazyAgent companion ${VERSION}
 
 Load extension/ unpacked in chrome://extensions, open the side panel, and paste
 the token from the file above into Settings (copy it without printing it).
-Enter your OpenRouter API key, refresh/select a model,
-and Save. After that the panel can be closed: the extension keeps running
+Add your provider in Settings, then pick a model under the composer. After that the panel can be closed: the extension keeps running
 browser actions in the background while Edge is open.
 The side panel's Settings → Debug log exports a detailed ZIP bundle.
 `)
@@ -1257,7 +1366,8 @@ if (!noDsh) {
       if (model) {
         llmConfig = buildLlmConfig(baseUrlOption, model)
         writeLlmConfig(llmConfigPath, llmConfig)
-        writeLlmPatch(llmPatchPath, llmConfig)
+        await syncOpenRouterProxy(llmConfig.baseUrl)
+        writeActiveLlmPatch(llmConfig)
       } else {
         log(`model "${modelOverride}" is not in the image-capable OpenRouter list`)
       }
@@ -1266,11 +1376,11 @@ if (!noDsh) {
     }
   }
   if (!llmConfig) {
-    setDshStatus({ state: 'error', message: 'No OpenRouter model selected. Open Settings and choose one.' })
+    setDshStatus({ state: 'error', message: 'No model selected. Add a provider in Settings, then pick a model under the composer.' })
     log('dsh: no model selected; waiting for side-panel configuration')
   } else if (!apiKey) {
-    setDshStatus({ state: 'error', message: 'No OpenRouter API key. Open Settings and enter one.' })
-    log('dsh: no OpenRouter API key; waiting for side-panel configuration')
+    setDshStatus({ state: 'error', message: 'No provider API key. Add one in Settings -> Providers.' })
+    log('dsh: no provider API key; waiting for side-panel configuration')
   } else {
     try {
       await warmRunner(undefined)
@@ -1311,6 +1421,7 @@ function stopServices(signal) {
     remoteHub?.close()
     await bridge.stop().catch(() => {})
     await runner?.close().catch(() => {})
+    await openRouterProxy?.stop().catch(() => {})
     await logStore.close().catch(() => {})
   })()
   return stoppingServices

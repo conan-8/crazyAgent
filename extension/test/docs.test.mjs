@@ -3000,6 +3000,10 @@ test('Docs menu-item probe scrolls a unique below-fold command into view without
     const replaceWithChord = new FakeElement('div', { label: 'Find and replace Ctrl+H', roleName: 'menuitem', top: 220 })
     install([replaceWithChord])
     assert.deepEqual(docsPageProbe('replaceMenuItem'), { ok: true, present: true, disabled: false, point: { x: 200, y: 236 } })
+
+    const pageSetupOptionBadged = new FakeElement('div', { label: 'Page setup Updated', roleName: 'option', top: 240 })
+    install([pageSetupOptionBadged])
+    assert.deepEqual(docsPageProbe('tableMenuItem', { name: 'Page setup' }), { ok: true, present: true, disabled: false, point: { x: 200, y: 256 } })
   } finally {
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor)

@@ -68,12 +68,12 @@ async function waitFor(expression, timeoutMs = 30_000) {
 }
 async function setEffort(effort) {
   await evaluate(`(() => {
-    document.getElementById('settings').click()
-    document.querySelector('[data-effort="${effort}"]').click()
-    document.getElementById('settings-save').click()
+    document.getElementById('composer-model').click()
+    document.getElementById('model-effort-toggle').click()
+    document.querySelector('#model-effort-slider [data-effort="${effort}"]')?.click()
+    document.getElementById('model-menu-close').click()
   })()`)
-  await waitFor(`document.querySelector('[data-effort="${effort}"]').classList.contains('active')
-    && document.getElementById('stop').classList.contains('hidden')
+  await waitFor(`document.getElementById('stop').classList.contains('hidden')
     && document.getElementById('activity-phase').textContent === 'Ready'
     && document.getElementById('session-info').dataset.model?.length > 0
     && !document.getElementById('send').disabled`, 90_000)
@@ -93,7 +93,7 @@ const started = Date.now()
 try {
   await waitFor(`document.getElementById('status-text').textContent === 'Connected'`, 90_000)
   await setEffort('medium')
-  assert.ok(await evaluate(`document.getElementById('setting-model').value.length > 0`), 'a model is selected')
+  assert.ok(await evaluate(`document.getElementById('session-info').dataset.model?.length > 0`), 'a model is selected')
   const dispatch = await evaluate(`(async () => {
     const tabs = await chrome.tabs.query({})
     let fixture = tabs.find(tab => tab.url?.includes('/find.html'))

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { extractImageForClipboard, hoverLabelled, labelPage, pageMetrics } from '../sidepanel/browser.js'
+import { extractImageForClipboard, hoverLabelled, labelDelta, labelPage, pageMetrics } from '../sidepanel/browser.js'
 
 function runWithMockDom(t, elements) {
   const prev = {
@@ -474,4 +474,39 @@ test('page-context label misses separate never-assigned, pruned, other-frame, no
   const fallback = await hoverLabelled(1)
   assert.equal(fallback.code, 'UNKNOWN_LABEL')
   assert.match(fallback.message, /no label state from the current labelling pass/)
+})
+
+test('labelDelta prioritizes newly appeared popup and dialog labels when more than 20 controls are added', () => {
+  const before = Array.from({ length: 10 }, (_, i) => ({
+    id: i + 1,
+    tag: 'button',
+    role: 'button',
+    text: `Existing ${i + 1}`,
+  }))
+  const bgAdded = Array.from({ length: 25 }, (_, i) => ({
+    id: 100 + i,
+    tag: 'a',
+    role: 'link',
+    text: `Feed item ${i + 1}`,
+  }))
+  const overlayAdded = [
+    { id: 201, tag: 'div', role: 'menuitem', text: 'Rename', popup: true },
+    { id: 202, tag: 'div', role: 'menuitem', text: 'Duplicate', popup: true },
+    { id: 203, tag: 'button', role: 'button', text: 'Confirm', popup: true, dialog: true },
+    { id: 204, tag: 'button', role: 'button', text: 'Cancel', popup: true, dialog: true },
+    { id: 205, tag: 'div', role: 'option', text: 'Choice A', popup: true },
+  ]
+  const delta = labelDelta(before, [...before, ...bgAdded, ...overlayAdded])
+  assert.equal(delta.addedCount, 30)
+  assert.equal(delta.unchanged, 10)
+  assert.equal(delta.added.length, 20)
+  assert.equal(delta.truncated, true)
+  assert.equal(delta.prioritized, true)
+  assert.equal(delta.prioritizedCount, 5)
+  assert.deepEqual(
+    delta.added.filter(l => l.popup === true || l.dialog === true).map(l => l.id),
+    [201, 202, 203, 204, 205],
+  )
+  assert.equal(delta.added[0].id, 100)
+  assert.equal(delta.added[19].id, 205)
 })

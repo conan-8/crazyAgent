@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { estimateLifetimeCostUsd, formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage, resolveLifetimeCost } from '../sidepanel/usage-meter.js'
+import {
+  estimateLifetimeCostUsd,
+  formatCompactTokenCount,
+  formatLifetimeDuration,
+  formatLifetimeDurationLong,
+  formatTokenRatio,
+  formatUsdCost,
+  lifetimeUsageSegments,
+  normalizeLifetimeUsage,
+  resolveLifetimeCost,
+} from '../sidepanel/usage-meter.js'
 
 test('sidebar lifetime usage is normalized and reasoning stays inside output', () => {
   assert.deepEqual(normalizeLifetimeUsage({
@@ -24,6 +34,8 @@ test('sidebar lifetime usage is normalized and reasoning stays inside output', (
     totalTokens: 175,
     totalCostUsd: 1.255,
     costedTokens: 175,
+    totalDurationMs: 0,
+    longestRunMs: 0,
     startedAt: '2026-11-18T10:00:00.000Z',
     updatedAt: null,
   })
@@ -119,4 +131,22 @@ test('stacked segments cover each disjoint category without counting reasoning t
   ])
   assert.equal(segments.reduce((sum, segment) => sum + segment.percent, 0), 100)
   assert.ok(lifetimeUsageSegments(null).every(segment => segment.percent === 0))
+})
+
+test('formatLifetimeDuration and formatTokenRatio format Stats cells cleanly', () => {
+  assert.equal(formatLifetimeDuration(0), '0s')
+  assert.equal(formatLifetimeDuration(-50), '0s')
+  assert.equal(formatLifetimeDuration(450), '450ms')
+  assert.equal(formatLifetimeDuration(12_400), '12.4s')
+  assert.equal(formatLifetimeDuration(125_000), '2m 05s')
+  assert.equal(formatLifetimeDuration(7_500_000), '2h 05m')
+  assert.equal(formatLifetimeDurationLong(0), '0 seconds')
+  assert.equal(formatLifetimeDurationLong(7_505_000), '2h 05m 05s')
+
+  assert.equal(formatTokenRatio(null), '—')
+  assert.equal(formatTokenRatio({ inputTokens: 1, outputTokens: 1, cacheReadTokens: 1 }), '34% / 33% / 33%')
+  assert.equal(
+    formatTokenRatio({ inputTokens: 8_420_300, outputTokens: 3_400_000, cacheReadTokens: 22_840_500, cacheWriteTokens: 1_240_000 }),
+    '23% / 10% / 67%',
+  )
 })

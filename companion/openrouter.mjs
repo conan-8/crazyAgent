@@ -85,7 +85,8 @@ export function mapModel(raw) {
   const inputs = Array.isArray(raw.architecture?.input_modalities) ? raw.architecture.input_modalities : []
   const outputs = Array.isArray(raw.architecture?.output_modalities) ? raw.architecture.output_modalities : []
   const modality = String(raw.architecture?.modality ?? '')
-  const supportsImage = inputs.includes('image') || modality.includes('image')
+  const hasArchitectureInfo = inputs.length > 0 || modality.length > 0
+  const supportsImage = !hasArchitectureInfo || inputs.includes('image') || modality.includes('image')
   if (outputs.length > 0 && !outputs.includes('text')) return undefined
   const parameters = Array.isArray(raw.supported_parameters) ? raw.supported_parameters : undefined
   const supportsTools = parameters === undefined || parameters.includes('tools')
@@ -124,19 +125,22 @@ export function mapModel(raw) {
 
 /**
  * @param {string} baseUrl
- * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, apiKey?: string }} [options]
  */
 export async function fetchModels(baseUrl = DEFAULT_BASE_URL, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch
   const url = `${normalizeBaseUrl(baseUrl)}/models`
+  const apiKey = typeof options.apiKey === 'string' && options.apiKey.trim().length > 0 ? options.apiKey.trim() : undefined
+  const headers = {
+    accept: 'application/json',
+    'HTTP-Referer': 'http://localhost',
+    'X-Title': 'crazyAgent',
+    ...(apiKey !== undefined ? { authorization: `Bearer ${apiKey}` } : {}),
+  }
   let response
   try {
     response = await fetchImpl(url, {
-      headers: {
-        accept: 'application/json',
-        'HTTP-Referer': 'http://localhost',
-        'X-Title': 'crazyAgent',
-      },
+      headers,
       signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
     })
   } catch (error) {
@@ -197,6 +201,7 @@ export function buildLlmConfig(baseUrl, model, reasoningEffort = 'auto') {
       reasoning,
       ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
       ...(typeof model.reasoningMandatory === 'boolean' ? { reasoningMandatory } : {}),
+      ...(model.manual === true ? { manual: true } : {}),
       pricing: model.pricing,
     },
     updatedAt: new Date().toISOString(),
@@ -241,6 +246,7 @@ export function readLlmConfig(path) {
         reasoning,
         ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
         ...(typeof parsed.model.reasoningMandatory === 'boolean' ? { reasoningMandatory } : {}),
+        ...(parsed.model.manual === true ? { manual: true } : {}),
         pricing: parsed.model.pricing,
       },
       updatedAt: parsed.updatedAt,
@@ -256,14 +262,20 @@ export function writeLlmConfig(path, config) {
   writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
 }
 
-/** @param {Record<string, any>} config */
-export function buildLlmPatch(config) {
+/**
+ * @param {Record<string, any>} config
+ * @param {{ proxyBaseUrl?: string }} [options]
+ */
+export function buildLlmPatch(config, options = {}) {
   const model = config.model
+  const effectiveBaseUrl = typeof options?.proxyBaseUrl === 'string' && options.proxyBaseUrl.trim().length > 0
+    ? normalizeBaseUrl(options.proxyBaseUrl)
+    : normalizeBaseUrl(config.baseUrl)
   const provider = {
     displayName: 'OpenRouter',
     apiKeyEnv: 'CRAZYAGENT_API_KEY',
     api: 'openai-completions',
-    baseURL: normalizeBaseUrl(config.baseUrl),
+    baseURL: effectiveBaseUrl,
     headers: {
       'HTTP-Referer': 'http://localhost',
       'X-Title': 'crazyAgent',
@@ -321,10 +333,14 @@ export function buildLlmPatch(config) {
   return yaml.dump(patch, { lineWidth: 120, noRefs: true })
 }
 
-/** @param {string} path @param {Record<string, any>} config */
-export function writeLlmPatch(path, config) {
+/**
+ * @param {string} path
+ * @param {Record<string, any>} config
+ * @param {{ proxyBaseUrl?: string }} [options]
+ */
+export function writeLlmPatch(path, config, options = {}) {
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, buildLlmPatch(config), 'utf8')
+  writeFileSync(path, buildLlmPatch(config, options), 'utf8')
 }
 
 export const OPENROUTER_ROUTING_SUFFIXES = Object.freeze([':nitro', ':floor', ':online'])

@@ -1261,3 +1261,66 @@ test('classifyNavigateSnapshotError reports NAVIGATION_FAILED for Chrome error p
   const ordinary = Object.assign(new Error('Could not label the page: transient script error'), { code: 'LABEL_FAILED' })
   assert.equal(classifyNavigateSnapshotError(ordinary, { requestedUrl: 'https://example.com', toUrl: 'https://example.com' }), ordinary)
 })
+
+test('waitForPaint decouples non-iframe popup caps from 750ms iframe budget and ignores caret/spinner noise', async t => {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    getComputedStyle: globalThis.getComputedStyle,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    MutationObserver: globalThis.MutationObserver,
+    modalIframes: globalThis.__crazyagentModalIframes,
+  }
+  t.after(() => {
+    globalThis.window = prev.window
+    globalThis.document = prev.document
+    globalThis.getComputedStyle = prev.getComputedStyle
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame
+    globalThis.MutationObserver = prev.MutationObserver
+    globalThis.__crazyagentModalIframes = prev.modalIframes
+  })
+  globalThis.__crazyagentModalIframes = undefined
+  globalThis.window = { innerWidth: 1280, innerHeight: 800 }
+  globalThis.requestAnimationFrame = cb => setTimeout(cb, 0)
+  globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto' })
+
+  const observers = []
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; this.active = false }
+    observe() { this.active = true; observers.push(this) }
+    disconnect() { this.active = false }
+  }
+
+  const menuEl = {
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ left: 100, top: 60, right: 260, bottom: 260, width: 160, height: 200 }),
+  }
+  let activeElement = null
+  globalThis.document = {
+    get activeElement() { return activeElement },
+    documentElement: {},
+    querySelectorAll: sel => (sel.includes('[role="menu"]') ? [menuEl] : []),
+  }
+
+  // 1. Quiet open [role="menu"] passed waitForPaint(750, 600) must finish around ~90ms, NOT 750ms.
+  //    Blinking caret style mutations must NOT push it out to hardCapMs.
+  const caretTarget = { nodeType: 1, className: 'kix-cursor-caret', getAttribute: () => null, parentElement: null }
+  const blinkTimer = setInterval(() => {
+    for (const obs of observers) {
+      if (obs.active) obs.cb([{ type: 'attributes', attributeName: 'style', target: caretTarget }])
+    }
+  }, 25)
+  t.after(() => clearInterval(blinkTimer))
+
+  const menuStart = Date.now()
+  await waitForPaint(750, 600)
+  const menuElapsed = Date.now() - menuStart
+  assert.ok(menuElapsed < 240, `quiet popup menu with 750ms iframe budget must resolve near 90ms (took ${menuElapsed}ms)`)
+
+  // 2. Active combobox keeps the longer ~260ms debounce window when caller passes 750ms.
+  activeElement = { getAttribute: name => (name === 'role' ? 'combobox' : null) }
+  const comboStart = Date.now()
+  await waitForPaint(750)
+  const comboElapsed = Date.now() - comboStart
+  assert.ok(comboElapsed >= 210 && comboElapsed < 480, `active combobox keeps ~260ms settle (took ${comboElapsed}ms)`)
+})

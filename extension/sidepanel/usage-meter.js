@@ -32,6 +32,8 @@ export function normalizeLifetimeUsage(value) {
     totalTokens: 0,
     totalCostUsd,
     costedTokens: 0,
+    totalDurationMs: count(usage.totalDurationMs),
+    longestRunMs: count(usage.longestRunMs),
     startedAt: timestamp(usage.startedAt),
     updatedAt: timestamp(usage.updatedAt),
   }
@@ -94,6 +96,54 @@ export function formatCompactTokenCount(value) {
   const tokens = count(value)
   if (tokens < 1000) return String(tokens)
   return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(tokens)
+}
+
+export function formatLifetimeDuration(value) {
+  const ms = count(value)
+  if (ms === 0) return '0s'
+  if (ms < 1000) return `${ms}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  const totalSeconds = Math.floor(ms / 1000)
+  if (totalSeconds < 3_600) {
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`
+  }
+  const hours = Math.floor(totalSeconds / 3_600)
+  const minutes = Math.floor((totalSeconds % 3_600) / 60)
+  return `${hours}h ${String(minutes).padStart(2, '0')}m`
+}
+
+export function formatLifetimeDurationLong(value) {
+  const ms = count(value)
+  if (ms === 0) return '0 seconds'
+  if (ms < 1000) return `${ms} ms`
+  const totalSeconds = Math.floor(ms / 1000)
+  if (totalSeconds < 60) return `${(ms / 1000).toFixed(2)} seconds`
+  const hours = Math.floor(totalSeconds / 3_600)
+  const minutes = Math.floor((totalSeconds % 3_600) / 60)
+  const seconds = totalSeconds % 60
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`
+  return `${minutes}m ${String(seconds).padStart(2, '0')}s`
+}
+
+export function formatTokenRatio(value) {
+  const usage = normalizeLifetimeUsage(value)
+  const buckets = [
+    usage.inputTokens,
+    usage.outputTokens,
+    usage.cacheReadTokens + usage.cacheWriteTokens,
+  ]
+  const sum = buckets[0] + buckets[1] + buckets[2]
+  if (sum === 0) return '—'
+  const exact = buckets.map(bucket => (bucket / sum) * 100)
+  const floors = exact.map(percent => Math.floor(percent))
+  const remainder = 100 - (floors[0] + floors[1] + floors[2])
+  const order = [0, 1, 2].sort((a, b) => (exact[b] - floors[b]) - (exact[a] - floors[a]))
+  for (let i = 0; i < remainder; i += 1) {
+    floors[order[i]] += 1
+  }
+  return `${floors[0]}% / ${floors[1]}% / ${floors[2]}%`
 }
 
 export function lifetimeUsageSegments(value) {

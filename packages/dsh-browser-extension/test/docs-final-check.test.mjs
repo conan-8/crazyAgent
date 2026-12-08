@@ -267,6 +267,7 @@ test('dirty Docs mutation steers one final read and reconciliation', async t => 
   assert.match(text, /original user request still governs/)
   assert.match(text, /Continue any unfinished requested work/)
   assert.match(text, /leave the affected changes unverified rather than retrying/)
+  assert.match(text, /further generic UI\/key\/menu edits after this read.*call browser_docs_read once more/i)
   assert.match(text, /include the requested deliverables/)
   assert.doesNotMatch(text, /\bstop\b/i)
   await waitFor(() => finalLogs(fixture).length === 1)

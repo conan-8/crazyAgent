@@ -33,6 +33,7 @@
  *   node scripts/ui-preview.mjs --scenario confirm    # approval card: approve/deny, abandonment, settings toggle
  *   node scripts/ui-preview.mjs --scenario stopped    # stop, reload, restore, and continue a saved chat
  *   node scripts/ui-preview.mjs --scenario deadturn   # malformed-reply error + BLOCKED dead-turn endings
+ *   node scripts/ui-preview.mjs --scenario providers  # custom providers: add, switch, persist, remove
  *
  * Options: --out DIR (default /tmp/crazyagent-ui-preview) and SHOT_FORMAT=jpeg.
  * Needs Node >= 22 (global WebSocket) and microsoft-edge or (set EDGE_BIN) on PATH.
@@ -302,8 +303,7 @@ async function playTurn(page, options = {}) {
   if (options.verbose === true) {
     await page.evaluate(`(() => {
       document.getElementById('settings').click();
-      const toggle = document.getElementById('setting-verbose-activity');
-      if (toggle && !toggle.checked) toggle.click();
+      document.querySelector('#setting-verbose-activity [data-verbose="true"]')?.click();
       document.getElementById('settings-close').click();
     })()`)
     await sleep(180)
@@ -921,7 +921,7 @@ async function playConfirmScenario(page, capture) {
   await sleep(150)
   assert.equal((await card()).hidden, true)
 
-  // 7. The settings toggle mirrors the companion setting and saves via settings.update.
+  // 7. The settings toggle mirrors the companion setting and autosaves via settings.update.
   await page.evaluate(`document.getElementById('settings').click()`)
   await sleep(200)
   assert.equal(await page.evaluate(`document.getElementById('setting-confirm-irreversible').checked`), false)
@@ -929,12 +929,14 @@ async function playConfirmScenario(page, capture) {
   await sleep(150)
   assert.equal(await page.evaluate(`document.getElementById('setting-confirm-irreversible').checked`), true, 'chat.hello syncs an open settings modal')
   await page.evaluate(`document.getElementById('setting-confirm-irreversible').click()`)
-  await page.evaluate(`document.getElementById('settings-save').click()`)
   await sleep(200)
   const update = await page.evaluate(`window.__frames.filter(frame => frame.type === 'settings.update').at(-1)`)
   assert.equal(update.confirmIrreversible, false)
-  assert.equal(await page.evaluate(`document.activeElement.id`), 'input', 'saving settings returns focus to the composer')
+  assert.equal(await page.evaluate(`document.getElementById('settings-status').textContent`), 'Saved')
   await recv({ v: 1, type: 'settings.updated', ok: true, settings: { confirmIrreversible: false } })
+  await page.evaluate(`document.getElementById('settings-close').click()`)
+  await sleep(150)
+  assert.equal(await page.evaluate(`document.activeElement.id`), 'input', 'closing settings returns focus to the composer')
   await page.evaluate(`document.getElementById('settings').click()`)
   await sleep(150)
   assert.equal(await page.evaluate(`document.getElementById('setting-confirm-irreversible').checked`), false)
@@ -1742,26 +1744,72 @@ async function playComposerScenario(page, capture) {
   await sleep(300)
 
   await page.evaluate(`document.getElementById('composer-model').click()`)
-  await sleep(100)
+  await sleep(240)
   assert.equal(await page.evaluate(`document.activeElement.id`), 'model-search')
-  const initialConfigureCount = await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').length`)
+
+  const menuGeometry = await page.evaluate(`(() => {
+    const shell = document.querySelector('.composer-shell');
+    const menu = document.getElementById('model-menu');
+    const aura = document.getElementById('composer-aura');
+    const field = document.querySelector('.composer-field');
+    const closeBtn = document.getElementById('model-menu-close');
+    const shellRect = shell.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const closeRect = closeBtn.getBoundingClientRect();
+    const closeStyle = getComputedStyle(closeBtn);
+    const rows = [...document.querySelectorAll('.model-menu-row')];
+    return {
+      insideShell: shell.contains(menu),
+      widthDelta: Math.abs(menuRect.width - shellRect.width),
+      menuZ: Number(getComputedStyle(menu).zIndex),
+      auraZ: Number(getComputedStyle(aura).zIndex),
+      fieldZ: Number(getComputedStyle(field).zIndex),
+      closeRound: Math.abs(closeRect.width - closeRect.height) <= 1 && parseFloat(closeStyle.borderRadius) >= 12,
+      rowCount: rows.length,
+      rowIds: rows.map(row => row.dataset.modelId),
+      unavailableCount: document.querySelectorAll('.model-menu-item.unavailable, .model-menu-row.unavailable').length,
+      hoverWraps: document.querySelectorAll('.model-menu-efforts-wrap').length,
+      firstItemCopy: [...document.querySelectorAll('.model-menu-item > span:first-child > *')].map(el => el.textContent),
+      allProviderSubtitles: [...document.querySelectorAll('.model-menu-item small')].map(el => el.textContent),
+    };
+  })()`)
+  assert.equal(menuGeometry.insideShell, true, 'model menu lives inside .composer-shell so it rises from behind the glowing box')
+  assert.ok(menuGeometry.widthDelta <= 1, `model menu must match .composer-shell width (delta=${menuGeometry.widthDelta})`)
+  assert.ok(menuGeometry.menuZ < menuGeometry.auraZ && menuGeometry.auraZ < menuGeometry.fieldZ, `stacking order must place menu (${menuGeometry.menuZ}) behind aura (${menuGeometry.auraZ}) and field (${menuGeometry.fieldZ})`)
+  assert.equal(menuGeometry.closeRound, true, 'top-right close button must be round')
+  assert.equal(menuGeometry.rowCount, 4, 'only usable models should appear (text-only excluded)')
+  assert.equal(menuGeometry.rowIds.includes('acme/text-only'), false, 'text-only model must not be rendered or grayed out')
+  assert.equal(menuGeometry.unavailableCount, 0)
+  assert.equal(menuGeometry.hoverWraps, 0, 'hover effort trays must be removed')
+  assert.deepEqual(menuGeometry.firstItemCopy.slice(0, 2), ['DS V4.1 1017', 'OpenRouter'])
+  assert.equal(menuGeometry.allProviderSubtitles.every(label => label === 'OpenRouter'), true, 'subtitles must show provider name, not raw model id')
+
+  // Round X closes the model menu and returns focus to the composer.
+  await page.evaluate(`document.getElementById('model-menu-close').click()`)
+  await sleep(220)
+  assert.equal(await page.evaluate(`document.getElementById('model-menu').classList.contains('hidden')`), true)
+  assert.equal(await page.evaluate(`document.activeElement.id`), 'input')
+
+  // Reopen, search for Claude, verify no text-only match, select Claude.
+  await page.evaluate(`document.getElementById('composer-model').click()`)
+  await sleep(220)
   await page.evaluate(`(() => {
     const search = document.getElementById('model-search');
     search.value = 'text-only';
     search.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
-  assert.equal(await page.evaluate(`document.querySelectorAll('.model-menu-item').length`), 1)
-  assert.match(await page.evaluate(`document.querySelector('.model-menu-item').textContent`), /acme\/text-only · text only/)
-  assert.equal(await page.evaluate(`document.querySelector('.model-menu-item').disabled`), true)
-  await page.evaluate(`document.querySelector('.model-menu-item').click()`)
-  assert.equal(await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').length`), initialConfigureCount)
+  assert.equal(await page.evaluate(`document.querySelectorAll('.model-menu-item').length`), 0)
+  assert.equal(await page.evaluate(`document.querySelector('.model-menu-empty').textContent`), 'No models match your search')
   await page.evaluate(`(() => {
     const search = document.getElementById('model-search');
     search.value = 'claude';
     search.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
   assert.equal(await page.evaluate(`document.querySelectorAll('.model-menu-item').length`), 1)
-  assert.match(await page.evaluate(`document.querySelector('.model-menu-item').textContent`), /anthropic\/claude-sonnet-4\.5/)
+  assert.deepEqual(
+    await page.evaluate(`[...document.querySelectorAll('.model-menu-item > span:first-child > *')].map(el => el.textContent)`),
+    ['Claude Sonnet 4.5', 'OpenRouter'],
+  )
   await capture('model-search')
   await page.evaluate(`(() => {
     const search = document.getElementById('model-search');
@@ -1778,124 +1826,65 @@ async function playComposerScenario(page, capture) {
   assert.equal(await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1).model`), 'anthropic/claude-sonnet-4.5')
   await recv({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false }, reasoningEffort: 'medium' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })
 
-  // Per-model reasoning effort chips expand on hover/focus-within, match each model's
-  // offered levels, and give Auto a glowing yellow gradient.
+  // Thinking effort side-dropdown expands full-width below to show a yellow-selected pill slider.
   await page.evaluate(`document.getElementById('composer-model').click()`)
-  await sleep(80)
-  const initialMenuState = await page.evaluate(`(() => {
-    const rows = [...document.querySelectorAll('.model-menu-row')];
-    const wraps = [...document.querySelectorAll('.model-menu-efforts-wrap')];
+  await sleep(220)
+  const initialEffortUi = await page.evaluate(`(() => ({
+    expanded: document.getElementById('model-effort-toggle').getAttribute('aria-expanded'),
+    value: document.getElementById('model-effort-value').textContent,
+    panelOpacity: parseFloat(getComputedStyle(document.getElementById('model-effort-panel')).opacity),
+    labels: [...document.querySelectorAll('#model-effort-slider > button')].map(btn => btn.textContent),
+    activeEffort: document.querySelector('#model-effort-slider > button.active')?.dataset.effort,
+  }))()`)
+  assert.equal(initialEffortUi.expanded, 'false', 'Thinking slider starts collapsed')
+  assert.equal(initialEffortUi.value, 'Medium')
+  assert.equal(initialEffortUi.panelOpacity, 0)
+  assert.deepEqual(initialEffortUi.labels, ['Auto', 'Off', 'Low', 'Med', 'High', 'Max'])
+  assert.equal(initialEffortUi.activeEffort, 'medium')
+
+  await page.evaluate(`document.getElementById('model-effort-toggle').click()`)
+  await sleep(240)
+  const expandedEffortUi = await page.evaluate(`(() => {
+    const menuRect = document.getElementById('model-menu').getBoundingClientRect();
+    const slider = document.getElementById('model-effort-slider');
+    const sliderRect = slider.getBoundingClientRect();
+    const activeBtn = slider.querySelector('button.active');
+    const activeStyle = getComputedStyle(activeBtn);
     return {
-      rowCount: rows.length,
-      allCollapsed: wraps.every(w => parseFloat(getComputedStyle(w).opacity) === 0 && w.getBoundingClientRect().height < 2),
-      nonReasoningChips: document.querySelectorAll('[data-model-id="openai/gpt-4o-mini"] .model-effort-chip').length,
-      unavailableChips: document.querySelectorAll('[data-model-id="acme/text-only"] .model-effort-chip').length,
+      expanded: document.getElementById('model-effort-toggle').getAttribute('aria-expanded'),
+      panelOpacity: parseFloat(getComputedStyle(document.getElementById('model-effort-panel')).opacity),
+      fullWidthSlider: sliderRect.width >= menuRect.width - 30,
+      activeBackground: activeStyle.backgroundColor,
+      activeColor: activeStyle.color,
     };
   })()`)
-  assert.equal(initialMenuState.rowCount, 5)
-  assert.equal(initialMenuState.allCollapsed, true, 'effort trays must start collapsed until hovered')
-  assert.equal(initialMenuState.nonReasoningChips, 0, 'non-reasoning model must not render effort chips')
-  assert.equal(initialMenuState.unavailableChips, 0, 'unavailable model must not render effort chips')
+  assert.equal(expandedEffortUi.expanded, 'true')
+  assert.ok(expandedEffortUi.panelOpacity > 0.9)
+  assert.equal(expandedEffortUi.fullWidthSlider, true, 'Thinking slider must span full width inside the selector')
+  assert.equal(expandedEffortUi.activeBackground, 'rgb(255, 195, 0)', 'selected Thinking item must be yellow')
+  assert.equal(expandedEffortUi.activeColor, 'rgb(18, 18, 18)')
+  await capture('model-thinking-expanded')
 
-  const hoverModelRow = async modelId => {
-    const point = await page.evaluate(`(() => {
-      const btn = document.querySelector('.model-menu-row[data-model-id="' + ${JSON.stringify(modelId)} + '"] .model-menu-item');
-      btn.scrollIntoView({ block: 'nearest' });
-      const r = btn.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()`)
-    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y })
-    await sleep(220)
-    return page.evaluate(`(() => {
-      const row = document.querySelector('.model-menu-row[data-model-id="' + ${JSON.stringify(modelId)} + '"]');
-      const wrap = row.querySelector('.model-menu-efforts-wrap');
-      const chips = [...row.querySelectorAll('.model-effort-chip')];
-      const autoChip = row.querySelector('.model-effort-chip.is-auto');
-      const autoStyle = autoChip ? getComputedStyle(autoChip) : null;
-      return {
-        open: wrap ? (parseFloat(getComputedStyle(wrap).opacity) > 0.9 && wrap.getBoundingClientRect().height > 20) : false,
-        labels: chips.map(c => c.textContent),
-        autoHasGradient: autoStyle ? autoStyle.backgroundImage.includes('linear-gradient') : false,
-        autoHasGlow: autoStyle ? autoStyle.boxShadow !== 'none' : false,
-      };
-    })()`)
-  }
-
-  const deepseekHover = await hoverModelRow('deepseek/deepseek-v4.1-flash-1017')
-  assert.equal(deepseekHover.open, true)
-  assert.deepEqual(deepseekHover.labels, ['Auto', 'Off', 'Low', 'High', 'Max'])
-  assert.equal(deepseekHover.autoHasGradient, true)
-  assert.equal(deepseekHover.autoHasGlow, true)
-
-  const gpt5Hover = await hoverModelRow('openai/gpt-5')
-  assert.equal(gpt5Hover.open, true)
-  assert.deepEqual(gpt5Hover.labels, ['Auto', 'Min', 'Low', 'Med', 'High', 'XHigh'])
-  assert.equal(
-    await page.evaluate(`parseFloat(getComputedStyle(document.querySelector('[data-model-id="deepseek/deepseek-v4.1-flash-1017"] .model-menu-efforts-wrap')).opacity) < 0.05`),
-    true,
-    'previously hovered row must collapse when hovering another row',
-  )
-
-  await hoverModelRow('anthropic/claude-sonnet-4.5')
-  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="high"]').focus()`)
-  await sleep(180)
-  const medActiveStyles = await page.evaluate(`(() => {
-    const row = document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"]');
-    const list = row.querySelector('.model-menu-efforts');
-    const med = row.querySelector('.model-effort-chip[data-effort="medium"]');
-    const medStyle = getComputedStyle(med);
-    return {
-      padTop: parseFloat(getComputedStyle(list).paddingTop),
-      color: medStyle.color,
-      boxShadow: medStyle.boxShadow,
-    };
-  })()`)
-  assert.ok(medActiveStyles.padTop >= 10, `top clearance >= 10px prevents Auto glow clipping, got ${medActiveStyles.padTop}`)
-  assert.equal(medActiveStyles.color, 'rgb(255, 195, 0)')
-  assert.equal(medActiveStyles.boxShadow, 'none')
-  await capture('model-efforts-hover')
-
-  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="max"]').click()`)
+  await page.evaluate(`document.querySelector('#model-effort-slider button[data-effort="max"]').click()`)
   const maxCfg = await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1)`)
   assert.equal(maxCfg.model, 'anthropic/claude-sonnet-4.5')
   assert.equal(maxCfg.reasoningEffort, 'max')
   await recv({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false }, reasoningEffort: 'max' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })
   assert.equal(await page.evaluate(`document.getElementById('composer-model-effort').textContent`), '· max')
+  assert.equal(await page.evaluate(`document.querySelector('#model-effort-slider button.active')?.dataset.effort`), 'max')
 
-  await page.evaluate(`document.getElementById('composer-model').click()`)
-  await sleep(80)
-  await hoverModelRow('anthropic/claude-sonnet-4.5')
-  assert.equal(
-    await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="max"]').classList.contains('is-active')`),
-    true,
-  )
-  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="auto"]').click()`)
+  await page.evaluate(`document.querySelector('#model-effort-slider button[data-effort="auto"]').click()`)
   const autoCfg = await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1)`)
   assert.equal(autoCfg.model, 'anthropic/claude-sonnet-4.5')
   assert.equal(autoCfg.reasoningEffort, 'auto')
   await recv({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false }, reasoningEffort: 'auto' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })
+  await sleep(220)
   assert.equal(await page.evaluate(`document.getElementById('composer-model-effort').textContent`), '· auto')
+  assert.equal(await page.evaluate(`document.querySelector('#model-effort-slider button.active')?.dataset.effort`), 'auto')
+  assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('#model-effort-slider button[data-effort="auto"]')).backgroundColor`), 'rgb(255, 195, 0)')
 
-  await page.evaluate(`document.getElementById('composer-model').click()`)
-  await sleep(80)
-  await hoverModelRow('anthropic/claude-sonnet-4.5')
-  await page.evaluate(`document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip[data-effort="auto"]').focus()`)
-  await sleep(180)
-  const autoActiveStyles = await page.evaluate(`(() => {
-    const auto = document.querySelector('[data-model-id="anthropic/claude-sonnet-4.5"] .model-effort-chip.is-auto.is-active');
-    const s = getComputedStyle(auto);
-    return {
-      color: s.color,
-      hasGradient: s.backgroundImage.includes('linear-gradient'),
-      hasGlow: s.boxShadow !== 'none',
-    };
-  })()`)
-  assert.equal(autoActiveStyles.color, 'rgb(20, 18, 10)')
-  assert.equal(autoActiveStyles.hasGradient, true)
-  assert.equal(autoActiveStyles.hasGlow, true)
-  await capture('model-efforts-auto-active')
-  await page.evaluate(`document.getElementById('composer-model').click()`)
-  await sleep(80)
+  await page.evaluate(`document.getElementById('model-menu-close').click()`)
+  await sleep(220)
   await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
 
   // No listening pill inside the textarea; instead a living yellow aura radiates around
@@ -3170,6 +3159,250 @@ async function playDiaryScenario(page, capture, setWidth) {
   await sleep(100)
 }
 
+/**
+ * Custom providers: add through + Add, auto-scan multiple providers, add/remove
+ * manual models, persist across reload, and pick models from the chat selector.
+ */
+async function playProvidersScenario(page, shot) {
+  const { recv, batch } = makePage(page)
+  const modelsFor = (baseUrl, id = 'preview/model-1', name = 'Preview Model 1') => ({
+    v: 1,
+    type: 'llm.models.result',
+    ok: true,
+    baseUrl,
+    models: [{
+      id,
+      name,
+      contextWindow: 128000,
+      maxTokens: 8192,
+      reasoning: true,
+      imageInput: true,
+      tools: true,
+      pricing: { prompt: 0.0000002, completion: 0.0000008 },
+    }],
+    count: 1,
+    fetchedAt: new Date().toISOString(),
+  })
+  const read = () => page.evaluate(`(() => ({
+    emptyText: document.querySelector('#provider-list .provider-empty')?.textContent ?? '',
+    cards: [...document.querySelectorAll('#provider-list .provider-card')].map(card => ({
+      id: card.dataset.providerId,
+      name: card.querySelector('.provider-card-name')?.textContent ?? '',
+      meta: card.querySelector('.provider-card-meta')?.textContent ?? '',
+      scan: card.querySelector('.provider-card-scan')?.textContent ?? '',
+      manualModels: [...card.querySelectorAll('.provider-manual-row')].map(row => ({
+        name: row.querySelector('.provider-manual-name')?.textContent ?? '',
+        id: row.querySelector('.provider-manual-id')?.textContent ?? '',
+      })),
+    })),
+    status: document.getElementById('provider-status').textContent,
+    statusError: document.getElementById('provider-status').classList.contains('error'),
+    formHidden: document.getElementById('provider-form').classList.contains('hidden'),
+    presetValue: document.getElementById('provider-base-url-preset').value,
+    presetOptions: [...document.getElementById('provider-base-url-preset').options].map(option => ({
+      value: option.value,
+      label: option.textContent,
+    })),
+    customFieldHidden: document.getElementById('provider-base-url-custom-field').classList.contains('hidden'),
+    hintHidden: document.getElementById('provider-base-url-hint').classList.contains('hidden'),
+    hintText: document.getElementById('provider-base-url-hint').textContent,
+    hasLegacySelect: document.getElementById('provider-select') !== null,
+    hasLegacyModelInput: document.getElementById('setting-model') !== null,
+    hasLegacyEffort: document.getElementById('setting-effort') !== null,
+    hasLegacySave: document.getElementById('settings-save') !== null,
+    requested: (window.__frames || []).filter(frame => frame.type === 'llm.models').map(frame => ({
+      baseUrl: frame.baseUrl,
+      hasApiKey: typeof frame.apiKey === 'string' && frame.apiKey.length > 0,
+    })),
+    configured: (window.__frames || []).filter(frame => frame.type === 'llm.configure').map(frame => ({
+      baseUrl: frame.baseUrl,
+      model: frame.model,
+      apiKey: frame.apiKey,
+      remember: frame.remember,
+      manual: frame.manual === true,
+      displayName: frame.displayName ?? null,
+    })),
+  }))()`)
+  const selectPreset = async value => {
+    await page.evaluate(`(() => {
+      const select = document.getElementById('provider-base-url-preset');
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await sleep(100)
+  }
+  const addPresetProvider = async (presetUrl, apiKey, name = '') => {
+    await selectPreset(presetUrl)
+    await page.evaluate(`(() => {
+      document.getElementById('provider-name').value = ${JSON.stringify(name)};
+      document.getElementById('provider-api-key').value = ${JSON.stringify(apiKey)};
+      document.getElementById('provider-save').click();
+    })()`)
+    await sleep(300)
+  }
+  const addCustomProvider = async (baseUrl, apiKey, name = '') => {
+    await page.evaluate(`(() => {
+      document.getElementById('provider-name').value = ${JSON.stringify(name)};
+      document.getElementById('provider-base-url').value = ${JSON.stringify(baseUrl)};
+      document.getElementById('provider-api-key').value = ${JSON.stringify(apiKey)};
+      document.getElementById('provider-save').click();
+    })()`)
+    await sleep(300)
+  }
+
+  await batch(HELLO_FRAMES)
+  await sleep(400)
+  await page.evaluate(`document.getElementById('settings').click()`)
+  await sleep(300)
+
+  let state = await read()
+  assert.match(state.emptyText, /No providers added yet/)
+  assert.equal(state.cards.length, 0)
+  assert.equal(state.hasLegacySelect, false)
+  assert.equal(state.hasLegacyModelInput, false)
+  assert.equal(state.hasLegacyEffort, false)
+  assert.equal(state.hasLegacySave, false)
+  assert.match(state.status, /Add a provider to auto-scan/)
+  assert.deepEqual(state.requested, [], 'nothing is requested before a provider exists')
+  await shot('empty')
+
+  await page.evaluate(`document.getElementById('provider-add').click()`)
+  await sleep(150)
+  state = await read()
+  assert.equal(state.formHidden, false, 'the + Add button opens the add form')
+  assert.equal(await page.evaluate(`document.activeElement.id`), 'provider-base-url-preset')
+  assert.deepEqual(state.presetOptions, [
+    { value: 'https://openrouter.ai/api/v1', label: 'OpenRouter' },
+    { value: 'https://api.deepseek.com/v1', label: 'DeepSeek' },
+    { value: 'https://api.openai.com/v1', label: 'OpenAI' },
+    { value: 'https://generativelanguage.googleapis.com/v1beta/openai', label: 'Google Gemini' },
+    { value: 'other', label: 'Other' },
+  ])
+  assert.equal(state.presetValue, 'https://openrouter.ai/api/v1')
+  assert.equal(state.customFieldHidden, true)
+  assert.equal(state.hintHidden, false)
+  assert.equal(state.hintText, 'https://openrouter.ai/api/v1')
+  await shot('form-preset')
+
+  // Select DeepSeek preset and submit without typing a Base URL or Name.
+  await selectPreset('https://api.deepseek.com/v1')
+  state = await read()
+  assert.equal(state.customFieldHidden, true)
+  assert.equal(state.hintHidden, false)
+  assert.equal(state.hintText, 'https://api.deepseek.com/v1')
+  await addPresetProvider('https://api.deepseek.com/v1', 'sk-deepseek-3333', '')
+  state = await read()
+  assert.equal(state.formHidden, true, 'adding a preset closes the form')
+  assert.equal(state.cards.length, 1)
+  assert.equal(state.cards[0].name, 'DeepSeek')
+  assert.equal(state.cards[0].meta, 'api.deepseek.com/v1 · key ••••3333')
+  assert.equal(state.requested.at(-1).baseUrl, 'https://api.deepseek.com/v1', 'auto-scans added preset provider')
+  assert.equal(state.requested.at(-1).hasApiKey, true)
+  await recv(modelsFor('https://api.deepseek.com/v1', 'deepseek-chat', 'DeepSeek Chat'))
+  await sleep(250)
+  state = await read()
+  assert.equal(state.cards[0].scan, '1 model scanned')
+  await shot('added')
+
+  // Reopen + Add: defaults to first unused preset (OpenRouter), then switch to Other to reveal custom URL input.
+  await page.evaluate(`document.getElementById('provider-add').click()`)
+  await sleep(150)
+  state = await read()
+  assert.equal(state.presetValue, 'https://openrouter.ai/api/v1')
+  assert.equal(state.customFieldHidden, true)
+  await selectPreset('other')
+  state = await read()
+  assert.equal(state.customFieldHidden, false)
+  assert.equal(state.hintHidden, true)
+  assert.equal(await page.evaluate(`document.activeElement.id`), 'provider-base-url')
+  await shot('form-other')
+
+  await addCustomProvider('gateway.example/api/v1', 'sk-preview-1111', 'Gateway One')
+  state = await read()
+  assert.equal(state.statusError, true, 'a base URL without a scheme is refused')
+  assert.match(state.status, /Base URL/)
+  assert.equal(state.cards.length, 1)
+
+  await addCustomProvider('https://gateway.one.example/v1', 'sk-preview-1111', 'Gateway One')
+  state = await read()
+  assert.equal(state.formHidden, true, 'adding closes the form')
+  assert.equal(state.customFieldHidden, true, 'reset hides the custom base URL field again')
+  assert.equal(state.cards.length, 2)
+  assert.equal(state.cards[1].name, 'Gateway One')
+  assert.equal(state.cards[1].meta, 'gateway.one.example/v1 · key ••••1111')
+  assert.equal(state.requested.at(-1).baseUrl, 'https://gateway.one.example/v1', 'auto-scans added custom provider')
+  assert.equal(state.requested.at(-1).hasApiKey, true)
+  assert.equal(await page.evaluate(`document.getElementById('provider-name').value`), '')
+  assert.equal(await page.evaluate(`document.getElementById('provider-base-url').value`), '')
+  assert.equal(await page.evaluate(`document.getElementById('provider-api-key').value`), '')
+  await recv(modelsFor('https://gateway.one.example/v1', 'one/model-1', 'One Model 1'))
+  await sleep(250)
+
+  // Add a manual model on Gateway One.
+  await page.evaluate(`document.querySelectorAll('#provider-list .provider-card .provider-add-model')[1].click()`)
+  await sleep(120)
+  await page.evaluate(`(() => {
+    const form = document.querySelector('#provider-list .provider-card .provider-model-form');
+    form.querySelector('.provider-manual-id-input').value = 'custom/alpha';
+    form.querySelector('.provider-manual-name-input').value = 'Alpha Custom';
+    form.querySelector('.provider-manual-save').click();
+  })()`)
+  await sleep(250)
+  state = await read()
+  assert.equal(state.cards.length, 2)
+  assert.deepEqual(state.cards[1].manualModels, [{ name: 'Alpha Custom', id: 'custom/alpha' }])
+  assert.equal(state.cards[1].scan, '1 model scanned · 1 manual')
+  await shot('switched')
+
+  // Providers and manual models persist across reload and appear in chat model selector.
+  await page.send('Page.reload')
+  await sleep(1300)
+  for (let i = 0; i < 40; i += 1) {
+    if (await page.evaluate('Boolean(window.__mockSocket)')) break
+    await sleep(150)
+  }
+  await batch(HELLO_FRAMES)
+  await sleep(300)
+  await recv(modelsFor('https://api.deepseek.com/v1', 'deepseek-chat', 'DeepSeek Chat'))
+  await recv(modelsFor('https://gateway.one.example/v1', 'one/model-1', 'One Model 1'))
+  await sleep(250)
+
+  await page.evaluate(`document.getElementById('composer-model').click()`)
+  await sleep(200)
+  const menuItems = await page.evaluate(`[...document.querySelectorAll('.model-menu-item')].map(btn => ({
+    name: btn.querySelector('span > span')?.textContent ?? '',
+    provider: btn.querySelector('span > small')?.textContent ?? '',
+  }))`)
+  assert.deepEqual(menuItems, [
+    { name: 'DeepSeek Chat', provider: 'DeepSeek' },
+    { name: 'Alpha Custom', provider: 'Gateway One' },
+    { name: 'One Model 1', provider: 'Gateway One' },
+  ])
+  await page.evaluate(`document.querySelectorAll('.model-menu-item')[1].click()`)
+  await sleep(200)
+  state = await read()
+  assert.deepEqual(state.configured.at(-1), {
+    baseUrl: 'https://gateway.one.example/v1',
+    model: 'custom/alpha',
+    apiKey: 'sk-preview-1111',
+    remember: true,
+    manual: true,
+    displayName: 'Alpha Custom',
+  })
+
+  // Open Settings and remove the manual model + second provider.
+  await page.evaluate(`document.getElementById('settings').click()`)
+  await sleep(250)
+  await page.evaluate(`document.querySelector('#provider-list .provider-manual-remove').click()`)
+  await sleep(200)
+  await page.evaluate(`document.querySelectorAll('#provider-list .provider-card-remove')[1].click()`)
+  await sleep(250)
+  state = await read()
+  assert.equal(state.cards.length, 1)
+  assert.deepEqual(state.cards[0].manualModels, [])
+  await shot('removed')
+}
+
 async function main() {
   if (!existsSync(join(ROOT, 'extension', 'manifest.json'))) throw new Error(`extension/ not found under ${ROOT}`)
   if (SCENARIO === 'tools' || SCENARIO === 'diary') {
@@ -3203,7 +3436,12 @@ async function main() {
   await sleep(1300)
   // The background worker flags the one-time disclaimer on install/reload;
   // clear it here so every scenario starts from an already-dismissed notice.
-  await page.evaluate(`chrome.storage.local.set({ 'crazyagent.settings': ${JSON.stringify(settings)}, 'crazyagent.disclaimerPending': false })`)
+  // Every scenario except `providers` starts from an already-configured setup:
+  // a saved provider whose base URL matches the companion's hello.
+  const seededProviders = SCENARIO === 'providers'
+    ? []
+    : [{ id: 'prov-preview', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'sk-preview-key' }]
+  await page.evaluate(`chrome.storage.local.set({ 'crazyagent.settings': ${JSON.stringify(settings)}, 'crazyagent.disclaimerPending': false, 'crazyagent.providers': ${JSON.stringify(seededProviders)} })`)
   await page.send('Page.reload')
   await sleep(1600)
   for (let i = 0; i < 40; i += 1) {
@@ -3417,9 +3655,9 @@ async function main() {
     await sleep(500)
     await page.evaluate(`document.getElementById('settings').click()`)
     await sleep(200)
-    assert.equal(await page.evaluate(`document.getElementById('setting-verbose-activity').checked`), false)
-    await page.evaluate(`document.getElementById('setting-verbose-activity').click()`)
-    assert.equal(await page.evaluate(`document.getElementById('setting-verbose-activity').checked`), true)
+    assert.equal(await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="false"]').getAttribute('aria-pressed')`), 'true')
+    await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="true"]').click()`)
+    assert.equal(await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="true"]').getAttribute('aria-pressed')`), 'true')
     assert.equal(await page.evaluate(`document.querySelector('.app').classList.contains('verbose-activity')`), true)
     await page.evaluate(`document.getElementById('settings-close').click()`)
     await sleep(250)
@@ -3839,6 +4077,8 @@ async function main() {
       reasoningTokens: 1_296_400,
       totalTokens: 35_900_800,
       totalCostUsd: 18.42,
+      totalDurationMs: 1_845_000,
+      longestRunMs: 245_000,
       startedAt: '2026-08-14T15:30:00.000Z',
       updatedAt: '2026-11-18T10:15:00.000Z',
     }
@@ -3849,22 +4089,20 @@ async function main() {
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && (rect.right > cardRect.right + 1 || rect.left < cardRect.left - 1);
       }).map(node => ({ className: node.className, id: node.id, left: node.getBoundingClientRect().left, right: node.getBoundingClientRect().right }));
-      const reasoning = document.getElementById('settings-usage-reasoning-row');
       return {
         state: card.dataset.state,
+        heading: document.getElementById('usage-label').textContent,
+        cellTitles: [...card.querySelectorAll('.stat-cell dt')].map(el => el.textContent),
         total: document.getElementById('settings-usage-total').textContent,
         totalTitle: document.getElementById('settings-usage-total').title,
         cost: document.getElementById('settings-usage-cost').textContent,
         costTitle: document.getElementById('settings-usage-cost').title,
+        ratio: document.getElementById('settings-usage-ratio').textContent,
+        ratioClipped: document.getElementById('settings-usage-ratio').scrollWidth > document.getElementById('settings-usage-ratio').clientWidth + 1,
+        duration: document.getElementById('settings-usage-duration').textContent,
         turns: document.getElementById('settings-usage-turns').textContent,
-        input: document.getElementById('settings-usage-input').textContent,
-        cacheRead: document.getElementById('settings-usage-cache-read').textContent,
-        cacheWrite: document.getElementById('settings-usage-cache-write').textContent,
-        output: document.getElementById('settings-usage-output').textContent,
-        reasoningHidden: reasoning.classList.contains('hidden'),
-        reasoning: document.getElementById('settings-usage-reasoning').textContent,
-        widths: [...document.querySelectorAll('#settings-usage-bar [data-usage-segment]')].map(node => Number.parseFloat(node.style.width)),
-        aria: document.getElementById('settings-usage-bar').getAttribute('aria-label'),
+        longest: document.getElementById('settings-usage-longest').textContent,
+        hasBar: document.getElementById('settings-usage-bar') !== null,
         since: document.getElementById('settings-usage-since').textContent,
         cardOverflow: card.scrollWidth - card.clientWidth,
         contentOverflow,
@@ -3892,15 +4130,20 @@ async function main() {
         bodyBottom: bodyRect.bottom,
       };
     })()`)
-    assert.equal(topUsage.firstSection, true, 'Lifetime usage is the first section in Settings')
-    assert.equal(topUsage.scrollTop, 0, 'Settings opens at top with Lifetime usage visible')
-    assert.ok(topUsage.cardTop >= topUsage.bodyTop - 1 && topUsage.cardBottom <= topUsage.bodyBottom + 1, 'Lifetime usage fits visibly at the top of Settings')
+    assert.equal(topUsage.firstSection, true, 'Stats is the first section in Settings')
+    assert.equal(topUsage.scrollTop, 0, 'Settings opens at top with Stats visible')
+    assert.ok(topUsage.cardTop >= topUsage.bodyTop - 1 && topUsage.cardBottom <= topUsage.bodyBottom + 1, 'Stats fits visibly at the top of Settings')
     let meter = await readMeter()
     assert.equal(meter.state, 'empty')
+    assert.equal(meter.heading, 'Stats')
+    assert.equal(meter.hasBar, false, 'stacked bar chart must be removed')
+    assert.deepEqual(meter.cellTitles, ['Total tokens', 'Total price', 'In / Out / Cache', 'Total time running', 'Total turns', 'Longest run'])
     assert.equal(meter.total, '0')
     assert.equal(meter.cost, '$0.00')
-    assert.equal(meter.turns, '0 turns')
-    assert.equal(meter.reasoningHidden, true)
+    assert.equal(meter.ratio, '—')
+    assert.equal(meter.duration, '0s')
+    assert.equal(meter.turns, '0')
+    assert.equal(meter.longest, '0s')
     assert.match(meter.since, /first recorded turn/u)
 
     const legacyUsage = {
@@ -3925,22 +4168,16 @@ async function main() {
     meter = await readMeter()
     assert.equal(meter.state, 'active')
     assert.equal(meter.total, '35.9M')
-    assert.equal(meter.totalTitle, '35,900,800 total agent tokens')
+    assert.match(meter.totalTitle, /35,900,800 total agent tokens/)
     assert.equal(meter.cost, '$18.42')
     assert.match(meter.costTitle, /\$18\.420000 USD/u)
-    assert.equal(meter.turns, '284 turns')
-    assert.equal(meter.input, '8.4M')
-    assert.equal(meter.cacheRead, '22.8M')
-    assert.equal(meter.cacheWrite, '1.2M')
-    assert.equal(meter.output, '3.4M')
-    assert.equal(meter.reasoningHidden, false)
-    assert.equal(meter.reasoning, '1.3M')
-    assert.ok(Math.abs(meter.widths.reduce((sum, width) => sum + width, 0) - 100) < 0.0001)
-    assert.match(meter.aria, /35,900,800 total agent tokens/u)
-    assert.match(meter.aria, /Cached reads: 22,840,500/u)
+    assert.equal(meter.ratio, '23% / 10% / 67%')
+    assert.equal(meter.duration, '30m 45s')
+    assert.equal(meter.turns, '284')
+    assert.equal(meter.longest, '4m 05s')
     assert.match(meter.since, /Tracking since/u)
     assert.match(meter.since, /watcher tokens are reported separately/u)
-    assert.equal(meter.contentOverflow.length, 0, `the meter content fits its card: ${JSON.stringify(meter.contentOverflow)}`)
+    assert.equal(meter.contentOverflow.length, 0, `the Stats grid fits its card: ${JSON.stringify(meter.contentOverflow)}`)
     await shot('lifetime')
 
     await page.send('Page.reload')
@@ -3954,26 +4191,51 @@ async function main() {
     const restored = await readMeter()
     assert.equal(restored.total, meter.total, 'reconnect restores the authoritative total without adding it again')
     assert.equal(restored.cost, '$18.42')
-    assert.equal(restored.turns, '284 turns')
+    assert.equal(restored.turns, '284')
+    assert.equal(restored.duration, '30m 45s')
+    assert.equal(restored.longest, '4m 05s')
     await setWidth(320)
     await showMeter()
     const narrow = await readMeter()
-    assert.equal(narrow.contentOverflow.length, 0, `the meter fits a narrow sidebar: ${JSON.stringify(narrow.contentOverflow)}`)
+    assert.equal(narrow.contentOverflow.length, 0, `the Stats grid fits a narrow sidebar: ${JSON.stringify(narrow.contentOverflow)}`)
+    assert.equal(narrow.ratioClipped, false, 'In / Out / Cache ratio must not truncate at 320px')
     await shot('lifetime-narrow')
   } else if (SCENARIO === 'modals') {
     await page.evaluate(`window.__mockBatch(${JSON.stringify(HELLO_FRAMES)})`)
     await sleep(400)
     await page.evaluate(`document.getElementById('settings').click()`)
     await sleep(300)
-    const settingsSections = await page.evaluate(`[...document.querySelectorAll('#settings-modal .settings-body > .settings-section > h3')].map(node => node.textContent)`)
-    assert.deepEqual(settingsSections, ['Model', 'Safety', 'Diary', 'Interface', 'About'], 'Settings sections follow Lifetime usage in order')
-    assert.equal(await page.evaluate(`document.querySelector('#settings-modal .settings-body').firstElementChild?.classList.contains('settings-usage')`), true, 'Lifetime usage sits at the very top of Settings')
-    assert.equal(await page.evaluate(`document.getElementById('usage-label').textContent`), 'Lifetime usage')
+    const settingsSections = await page.evaluate(`[...document.querySelectorAll('#settings-modal .settings-body > .settings-section h3')].map(node => node.textContent)`)
+    assert.deepEqual(settingsSections, ['Stats', 'Providers', 'Safety', 'Diary', 'Interface', 'About'], 'Settings sections follow Stats in order')
+    assert.equal(await page.evaluate(`document.querySelector('#settings-modal .settings-body').firstElementChild?.classList.contains('settings-usage')`), true, 'Stats sits at the very top of Settings')
+    assert.equal(await page.evaluate(`document.getElementById('usage-label').textContent`), 'Stats')
     assert.equal(await page.evaluate(`document.querySelector('#settings-modal .settings-body').lastElementChild?.classList.contains('settings-debug-log')`), true, 'Debug log sits at the very bottom of Settings')
     assert.equal(await page.evaluate(`document.getElementById('settings-advanced').open`), false, 'Advanced settings are collapsed by default')
     assert.equal(await page.evaluate(`document.getElementById('settings-debug-log').open`), false, 'Debug log is collapsed by default')
     assert.equal(await page.evaluate(`document.getElementById('setting-diary-auto-suggest').checked`), true, 'diary auto-suggest defaults on')
-    assert.equal(await page.evaluate(`document.getElementById('setting-verbose-activity').checked`), false, 'verbose live activity defaults off')
+    assert.equal(await page.evaluate(`document.getElementById('settings-save')`), null, 'autosaving Settings removes Save button')
+    assert.equal(await page.evaluate(`['setting-model', 'setting-effort', 'provider-select'].some(id => document.getElementById(id) !== null)`), false, 'Model, Effort, and Provider dropdown are removed from Settings')
+    const safetyLabels = await page.evaluate(`[...document.querySelectorAll('#settings-modal [aria-labelledby="safety-label"] .check > span')].map(el => el.textContent)`)
+    assert.deepEqual(safetyLabels, ['Ask before irreversible action', 'Self-correcting runs'])
+    const verbosityState = await page.evaluate(`(() => {
+      const compact = document.querySelector('#setting-verbose-activity [data-verbose="false"]');
+      const verbose = document.querySelector('#setting-verbose-activity [data-verbose="true"]');
+      return {
+        compactPressed: compact.getAttribute('aria-pressed'),
+        verbosePressed: verbose.getAttribute('aria-pressed'),
+        compactBg: getComputedStyle(compact).backgroundColor,
+      };
+    })()`)
+    assert.equal(verbosityState.compactPressed, 'true')
+    assert.equal(verbosityState.verbosePressed, 'false')
+    assert.equal(verbosityState.compactBg, 'rgb(255, 195, 0)', 'selected Compact side of pill is yellow')
+    await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="true"]').click()`)
+    await sleep(240)
+    assert.equal(await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="true"]').getAttribute('aria-pressed')`), 'true')
+    assert.equal(await page.evaluate(`getComputedStyle(document.querySelector('#setting-verbose-activity [data-verbose="true"]')).backgroundColor`), 'rgb(255, 195, 0)')
+    assert.equal(await page.evaluate(`document.getElementById('settings-status').textContent`), 'Saved')
+    await page.evaluate(`document.querySelector('#setting-verbose-activity [data-verbose="false"]').click()`)
+    await sleep(240)
     const settingsScroll = await page.evaluate(`(() => {
       const body = document.querySelector('#settings-modal .settings-body');
       const usage = document.getElementById('usage-card').getBoundingClientRect();
@@ -3981,11 +4243,8 @@ async function main() {
       return { scrollTop: body.scrollTop, usageTop: usage.top, usageBottom: usage.bottom, frameTop: frame.top, frameBottom: frame.bottom, active: document.activeElement.id };
     })()`)
     assert.equal(settingsScroll.scrollTop, 0, 'Settings should open at the top')
-    assert.ok(settingsScroll.usageTop >= settingsScroll.frameTop - 1 && settingsScroll.usageBottom <= settingsScroll.frameBottom + 1, 'Lifetime usage should be visible at the top of the settings body')
-    assert.equal(settingsScroll.active, 'setting-apikey', 'A configured setup should focus without scrolling away from the top')
-    assert.equal(await page.evaluate(`document.querySelector('[data-effort][aria-pressed="true"]').dataset.effort`), 'medium', 'the saved explicit Medium choice survives the Auto default')
-    await page.evaluate(`document.querySelector('[data-effort="auto"]').click()`)
-    assert.equal(await page.evaluate(`document.getElementById('effort-hint').textContent`), 'Minimal for actions; low for inspection; medium for synthesis')
+    assert.ok(settingsScroll.usageTop >= settingsScroll.frameTop - 1 && settingsScroll.usageBottom <= settingsScroll.frameBottom + 1, 'Stats should be visible at the top of the settings body')
+    assert.equal(settingsScroll.active, 'settings-close', 'A configured setup keeps focus near top without scrolling away from Stats')
     const initialAbout = await page.evaluate(`(() => ({
       version: document.getElementById('settings-version').textContent,
       manifest: chrome.runtime.getManifest().version,
@@ -4068,11 +4327,19 @@ async function main() {
     await page.evaluate(`document.getElementById('advanced-settings-toggle').click()`)
     await sleep(200)
     assert.equal(await page.evaluate(`document.getElementById('settings-advanced').open`), true, 'Advanced settings expand on click')
-    const advancedIds = await page.evaluate(`['setting-url', 'setting-token', 'setting-base-url', 'setting-width', 'setting-quality', 'setting-autocapture', 'test-capture'].every(id => document.getElementById('settings-advanced').contains(document.getElementById(id)))`)
+    const advancedIds = await page.evaluate(`['setting-url', 'setting-token', 'setting-width', 'setting-quality', 'setting-autocapture', 'test-capture'].every(id => document.getElementById('settings-advanced').contains(document.getElementById(id)))`)
     assert.equal(advancedIds, true, 'Advanced contains connection and capture controls')
+    assert.equal(await page.evaluate(`['setting-apikey', 'setting-base-url', 'setting-remember-key', 'key-status'].some(id => document.getElementById(id) !== null)`), false, 'Settings has no standalone OpenRouter key or base URL field')
     await page.evaluate(`document.getElementById('setting-autocapture').click()`)
     await sleep(100)
     assert.equal(await page.evaluate(`document.getElementById('settings-status').textContent`), 'Saved', 'toggling auto-capture auto-saves')
+    await page.evaluate(`(() => {
+      const q = document.getElementById('setting-quality');
+      q.value = '80';
+      q.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await sleep(100)
+    assert.equal(await page.evaluate(`document.getElementById('settings-status').textContent`), 'Saved', 'changing JPEG quality auto-saves')
     await page.evaluate(`document.getElementById('advanced-settings-toggle').click()`)
     await sleep(100)
     await page.evaluate(`document.getElementById('debug-log-toggle').scrollIntoView({ block: 'start' })`)
@@ -4299,16 +4566,19 @@ async function main() {
     assert.equal(configured.model, 'anthropic/claude-sonnet-4.5')
     assert.equal(await page.evaluate(`document.activeElement.id`), 'input', 'selecting a model must return focus to the composer')
     await page.evaluate(`window.__mockReceive({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true }, reasoningEffort: 'medium' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })`)
-    await page.evaluate(`document.getElementById('settings').click()`)
-    await page.evaluate(`document.querySelector('[data-effort="high"]').click()`)
-    await page.evaluate(`document.getElementById('settings-save').click()`)
+    await page.evaluate(`document.getElementById('composer-model').click()`)
+    await sleep(100)
+    await page.evaluate(`document.getElementById('model-effort-toggle').click()`)
+    await sleep(100)
+    await page.evaluate(`document.querySelector('#model-effort-slider [data-effort="high"]').click()`)
+    assert.equal(await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1).reasoningEffort`), 'high')
+    await page.evaluate(`window.__mockReceive({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true }, reasoningEffort: 'high' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })`)
+    await page.evaluate(`document.getElementById('model-menu-close').click()`)
     assert.equal(
       await page.evaluate(`document.activeElement.id`),
       'input',
-      'saving settings must return focus to the composer',
+      'closing model menu must return focus to the composer',
     )
-    assert.equal(await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1).reasoningEffort`), 'high')
-    await page.evaluate(`window.__mockReceive({ v: 1, type: 'llm.configured', ok: true, llm: { provider: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true }, reasoningEffort: 'high' }, credentials: { configured: true, source: 'stored' }, dsh: { state: 'ready' } })`)
     await page.evaluate(`document.getElementById('settings').click()`)
     await sleep(200)
     await page.evaluate(`document.getElementById('debug-log-toggle').click()`)
@@ -4567,6 +4837,8 @@ async function main() {
     await playDiaryScenario(page, shot, setWidth)
   } else if (SCENARIO === 'deadturn') {
     await playDeadTurnScenario(page, shot)
+  } else if (SCENARIO === 'providers') {
+    await playProvidersScenario(page, shot)
   } else {
     await playTurn(page)
     await sleep(400)

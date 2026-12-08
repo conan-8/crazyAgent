@@ -86,8 +86,8 @@ const DEFAULT_TIMEOUT_MS = 10_000
 const CONNECT_WAIT_MS = 3_000
 const MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 // Mid-turn image pruning tolerates this many live images above imageHistoryKeep
-// before one batched offload runs; batching keeps prompt-cache invalidation rare.
-const MID_TURN_IMAGE_GAP = 16
+// before one batched offload runs; keeping the gap small caps re-prefill and upload payload bloat.
+const MID_TURN_IMAGE_GAP = 4
 /** Clipboard contract mirrored by the extension executor. */
 const CLIPBOARD_ACTIONS = ['copy', 'read', 'write', 'paste', 'clear']
 const CLIPBOARD_TARGETS = ['virtual', 'system']
@@ -466,6 +466,10 @@ class BridgeClient {
         const hold = number(args.hold_ms) ?? 0
         const repeats = number(args.repeat) ?? 0
         return Math.max(base, hold + repeats * KEY_REPEAT_INTERVAL_MS + 20_000)
+      }
+      case 'click': {
+        const repeats = number(args.repeat) ?? 1
+        return repeats > 1 ? Math.max(base, repeats * 1_500 + 15_000) : base
       }
       default:
         return base
@@ -1197,9 +1201,12 @@ function labelsDeltaLines(result) {
   const addedValue = delta.added ?? delta.addedLabels
   const removedValue = delta.removed ?? delta.removedCount
   const added = Array.isArray(addedValue) ? addedValue : Array.isArray(delta.addedLabels) ? delta.addedLabels : []
-  const addedCount = Array.isArray(addedValue)
-    ? addedValue.length
-    : Number.isFinite(Number(addedValue)) ? Math.max(0, Math.floor(Number(addedValue))) : added.length
+  const explicitAddedCount = Number(delta.addedCount)
+  const addedCount = Number.isFinite(explicitAddedCount) && explicitAddedCount >= added.length
+    ? Math.floor(explicitAddedCount)
+    : Array.isArray(addedValue)
+      ? addedValue.length
+      : Number.isFinite(explicitAddedCount) ? Math.max(0, Math.floor(explicitAddedCount)) : added.length
   const removedCount = Array.isArray(removedValue)
     ? removedValue.length
     : Number.isFinite(Number(removedValue)) ? Math.max(0, Math.floor(Number(removedValue))) : 0
@@ -1211,8 +1218,15 @@ function labelsDeltaLines(result) {
   const summary = [`labels +${addedCount}/-${removedCount}`]
   if (unchanged !== undefined) summary.push(`${unchanged} unchanged`)
   const lines = [summary.join(', ')]
-  for (const label of added.slice(0, 20)) lines.push(addedLabelLine(label))
-  if (added.length > 20) lines.push(`... ${added.length - 20} more added labels`)
+  const shown = added.slice(0, 20)
+  for (const label of shown) lines.push(addedLabelLine(label))
+  const omitted = Math.max(addedCount, added.length) - shown.length
+  if (omitted > 0 && added.length > 0) {
+    const note = delta.prioritized === true && Number.isFinite(Number(delta.prioritizedCount)) && Number(delta.prioritizedCount) > 0
+      ? ` (${Math.floor(Number(delta.prioritizedCount))} popup/menu/dialog labels prioritized)`
+      : ''
+    lines.push(`... ${omitted} more added labels${note}`)
+  }
   return lines
 }
 
@@ -1681,6 +1695,14 @@ function clickContent(result) {
   ]
   const note = reResolvedNote(result)
   if (note !== undefined) lines.push(note)
+  const repeatRequested = Number(result?.repeatRequested)
+  if (Number.isSafeInteger(repeatRequested) && repeatRequested > 1) {
+    const completed = Number.isSafeInteger(Number(result?.clicksCompleted)) ? Number(result.clicksCompleted) : 1
+    const stopped = typeof result?.repeatStoppedReason === 'string' && result.repeatStoppedReason.length > 0
+      ? ` (stopped: ${result.repeatStoppedReason})`
+      : ''
+    lines.push(`repeat: ${completed}/${repeatRequested} clicks${stopped}`)
+  }
   if (result?.changed === true) {
     const signals = Array.isArray(result?.signals) && result.signals.length > 0 ? result.signals.join(', ') : 'page changed'
     lines.push(`result: changed (${signals})${result?.navigated ? ' · navigated' : ''}`)
@@ -2148,7 +2170,7 @@ const BATCH_GUARD_TOOL_ARGS = ['before', 'after', 'expect']
  * refuses it pre-dispatch for the ops that cannot measure it.
  */
 const BATCH_OP_TOOL_ARGS = Object.freeze({
-  click: ['label', 'wait_enabled_ms', 'view'],
+  click: ['label', 'wait_enabled_ms', 'repeat', 'view'],
   click_at: ['x', 'y', 'points', 'space', 'view_id', 'settle_ms', 'view'],
   drag: [...DRAG_TOOL_ARGS, 'from', 'to'],
   hover: ['label', 'view'],
@@ -2238,8 +2260,19 @@ function batchChangeWord(entry) {
 function batchOutcomeParts(entry, args) {
   const op = entry?.op ?? args?.op
   switch (op) {
-    case 'click':
-      return { head: '', rest: [batchChangeWord(entry)] }
+    case 'click': {
+      const rest = []
+      const repeatRequested = Number(entry?.repeatRequested ?? args?.repeat)
+      if (Number.isSafeInteger(repeatRequested) && repeatRequested > 1) {
+        const completed = Number.isSafeInteger(Number(entry?.clicksCompleted)) ? Number(entry.clicksCompleted) : repeatRequested
+        rest.push(`${completed}/${repeatRequested} clicks`)
+        if (typeof entry?.repeatStoppedReason === 'string' && entry.repeatStoppedReason.length > 0) {
+          rest.push(`stopped: ${entry.repeatStoppedReason}`)
+        }
+      }
+      rest.push(batchChangeWord(entry))
+      return { head: '', rest }
+    }
     case 'type': {
       const typed = entry?.typed ?? {}
       const text = typeof args?.text === 'string' ? args.text : typeof typed.text === 'string' ? typed.text : ''
@@ -3080,6 +3113,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       properties: {
         label: { type: 'integer', minimum: 1, description: 'Label id from the current view.' },
         wait_enabled_ms: { type: 'integer', minimum: 0, maximum: 3000, description: 'Optional bounded wait (0-3000ms) for a currently disabled button to become enabled in the live DOM before clicking.' },
+        repeat: { type: 'integer', minimum: 1, maximum: 20, description: 'Optional repeat count (1-20, default 1) on one ordinary DOM control (e.g. stepper/zoom button) with one shared settle. Rejected on canvas editors; stops early on navigation, dialog, or disabled/detached/obscured target.' },
         view: { type: 'string', enum: ['auto', 'full', 'compact', 'none'], description: 'View mode. auto (default) confirms compactly and escalates to full when the page changes; full returns a screenshot; compact/none return text only. Ask for full when you need to see.' },
         expect: actionExpectSchemaForOperation('click'),
       },
@@ -3095,6 +3129,14 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         }
         waitEnabledMs = parsed
       }
+      let repeat
+      if (args.repeat !== undefined) {
+        const parsed = Number(args.repeat)
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 20) {
+          throw new Error('browser_click repeat must be an integer from 1 to 20')
+        }
+        repeat = parsed
+      }
       const view = checkedView(args.view)
       const expect = checkedActionExpect(args.expect, 'click', 'browser_click.expect')
       const result = await bridge.request({
@@ -3102,6 +3144,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         args: {
           label,
           ...waitEnabledMs === undefined ? {} : { wait_enabled_ms: waitEnabledMs },
+          ...repeat !== undefined && repeat > 1 ? { repeat } : {},
           ...view === undefined ? {} : { view },
           ...expect === undefined ? {} : { expect },
         },
@@ -4721,6 +4764,19 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           actionArgs = { ...actionArgs, wait_enabled_ms: waitEnabled }
           declaredWaitMs += waitEnabled
         }
+        if (op === 'click' && actionArgs.repeat !== undefined) {
+          const parsedRepeat = Number(actionArgs.repeat)
+          if (!Number.isSafeInteger(parsedRepeat) || parsedRepeat < 1 || parsedRepeat > 20) {
+            throw new Error(`browser_batch actions[${index}] click repeat must be an integer from 1 to 20`)
+          }
+          if (parsedRepeat > 1) {
+            actionArgs = { ...actionArgs, repeat: parsedRepeat }
+            declaredHoldMs += (parsedRepeat - 1) * 1_500
+          } else {
+            const { repeat: _repeat, ...withoutRepeat } = actionArgs
+            actionArgs = withoutRepeat
+          }
+        }
         if (op === 'wait_for') {
           const { before: _before, after: _after, expect: _expect, ...waitArgs } = actionArgs
           actionArgs = {
@@ -4807,6 +4863,9 @@ export function apply(ctx, config = {}) {
   const imageHistoryKeep = Number.isFinite(config.imageHistoryKeep)
     ? Math.max(1, Math.min(8, Math.floor(Number(config.imageHistoryKeep))))
     : 2
+  const midTurnImageGap = Number.isFinite(config.midTurnImageGap)
+    ? Math.max(0, Math.min(16, Math.floor(Number(config.midTurnImageGap))))
+    : MID_TURN_IMAGE_GAP
   const reasoningPolicy = str(config.reasoningPolicy ?? process.env.CRAZYAGENT_REASONING_POLICY, 'auto')
   // No per-turn call limit by design; only identical-call repeats are policed.
   const maxRepeatedCalls = Number.isFinite(config.maxRepeatedCalls)
@@ -5005,10 +5064,10 @@ export function apply(ctx, config = {}) {
     // screenshots stay live and the rest get an `image/offload` decision; later
     // requests send placeholder text for those occurrences and attachments
     // stay on disk. Mid-turn pruning uses hysteresis: only when the live
-    // history is more than MID_TURN_IMAGE_GAP images past `keep`, then it drops
+    // history is more than midTurnImageGap images past `keep`, then it drops
     // all the way back to `keep`. Each `image/offload` batch invalidates the
-    // provider prompt cache once, so batching is deliberate: one cache miss per
-    // MID_TURN_IMAGE_GAP + 1 new screenshots instead of unbounded context growth.
+    // provider prompt cache once, so keeping midTurnImageGap bounded (default 4)
+    // limits live image upload bloat without thrashing on every single step.
     let pruning = false
     let pruneScheduled = false
     /** @type {Map<object, 'turn' | 'mid'>} */
@@ -5023,7 +5082,7 @@ export function apply(ctx, config = {}) {
       try {
         const entries = collectImageEntries(targetSession)
         if (mode === 'mid') {
-          const plan = planMidTurnOffload(entries, imageHistoryKeep, MID_TURN_IMAGE_GAP)
+          const plan = planMidTurnOffload(entries, imageHistoryKeep, midTurnImageGap)
           if (!plan.triggered) return
           targetSession.append('image/offload', { targets: plan.targets })
           bridge.logEvent('image.budget.midturn', {
@@ -5031,7 +5090,7 @@ export function apply(ctx, config = {}) {
             after: plan.after,
             offloaded: plan.offloaded,
             keep: imageHistoryKeep,
-            threshold: MID_TURN_IMAGE_GAP,
+            threshold: midTurnImageGap,
             targets: plan.targets.length,
           }, 'info')
           return
@@ -5346,7 +5405,7 @@ export function apply(ctx, config = {}) {
             return
           }
           state.nudged = true
-          const text = 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.'
+          const text = 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards; if you make further generic UI/key/menu edits after this read, call browser_docs_read once more after your final edit so the final state is verified. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.'
           const message = Object.freeze({
             id: randomUUID(),
             role: 'user',
@@ -5516,7 +5575,7 @@ export function apply(ctx, config = {}) {
       bridgeUrl,
       tools: toolNames,
       guard: { maxRepeatedCalls, maxObservationRepeats, maxNavigationRepeats },
-      imageBudget: { imageHistoryKeep, midTurnGap: MID_TURN_IMAGE_GAP },
+      imageBudget: { imageHistoryKeep, midTurnGap: midTurnImageGap },
     }, 'info')
     ctx.systemPrompt.section({
       name: 'browser-use:extension-current-window',

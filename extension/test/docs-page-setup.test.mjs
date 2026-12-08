@@ -11,8 +11,11 @@ const REQUEST = {
 }
 
 function fakePageSetup(options = {}) {
+  const allowMenuSearch = 'fileClickMissesDialog' in options || 'menuSearchOpensDialog' in options
   const state = {
     fileOpen: false,
+    menuSearchOpen: false,
+    menuSearchQuery: '',
     open: options.open === true,
     paperSize: options.paperSize ?? 'Letter',
     portrait: options.orientation ? options.orientation === 'portrait' : true,
@@ -38,8 +41,13 @@ function fakePageSetup(options = {}) {
       events.push(`click:${x}`)
       if (x === 1) state.fileOpen = true
       else if (x === 2) {
-        state.open = true
-        state.fileOpen = false
+        if (!options.fileClickMissesDialog) {
+          state.open = true
+          state.fileOpen = false
+        }
+      } else if (x === 8) {
+        state.menuSearchOpen = false
+        if (options.menuSearchOpensDialog) state.open = true
       } else if (x === 4) state.paperSize = 'Letter'
       else if (x === 5) {
         state.portrait = true
@@ -52,9 +60,15 @@ function fakePageSetup(options = {}) {
         else state.open = false
       }
     },
-    dispatchTrustedKey: async (_tabId, spec) => {
-      events.push(`key:${spec?.key}`)
-      if (spec?.key === 'Escape') state.fileOpen = false
+    dispatchTrustedKey: async (_tabId, spec, modifiers = 0) => {
+      events.push(`key:${modifiers ? `${modifiers}+` : ''}${spec?.key}`)
+      if (spec?.key === 'Escape') {
+        state.fileOpen = false
+        state.menuSearchOpen = false
+      } else if (allowMenuSearch && spec?.key === '/' && modifiers === 1) {
+        state.menuSearchOpen = true
+        state.menuSearchQuery = ''
+      }
     },
     runInTab: async (_tabId, _func, [command, args]) => {
       events.push(`probe:${command}${args?.side ? `:${args.side}` : ''}`)
@@ -77,6 +91,17 @@ function fakePageSetup(options = {}) {
         if (options.failMargin) return { ok: true, readback: false, value: state.margins[args.side].value }
         state.margins[args.side].value = args.value
         return { ok: true, readback: true, value: args.value }
+      }
+      if (allowMenuSearch && command === 'menuSearch') {
+        return { ok: true, present: state.menuSearchOpen, enabled: true, focused: state.menuSearchOpen, value: state.menuSearchQuery }
+      }
+      if (allowMenuSearch && command === 'setMenuSearch') {
+        state.menuSearchQuery = String(args?.value ?? '')
+        return { ok: true, value: state.menuSearchQuery, readback: true }
+      }
+      if (allowMenuSearch && command === 'tableMenuItem') {
+        const hit = state.menuSearchOpen && state.menuSearchQuery === args?.name
+        return { ok: true, present: hit, disabled: false, point: hit ? { x: 8, y: 20 } : undefined }
       }
       throw new Error(`unexpected probe ${command}`)
     },
@@ -164,8 +189,38 @@ test('Docs page setup validates every argument before tab access', async () => {
 
 test('Docs page setup dismisses an open File menu with Escape if opening Page setup times out', async () => {
   const fake = fakePageSetup({ hideMenuItem: true })
-  await assert.rejects(docsPageSetup({}, REQUEST, fake.io), error => error.code === 'DOCS_WAIT_TIMEOUT' && error.stage === 'page-setup-open')
+  await assert.rejects(
+    docsPageSetup({}, REQUEST, fake.io),
+    error => error.code === 'DOCS_WAIT_TIMEOUT' && error.stage === 'page-setup-open' && error.mutationPossible === false,
+  )
   assert.equal(fake.events.includes('click:1'), true)
   assert.equal(fake.events.includes('key:Escape'), true)
   assert.equal(fake.state.fileOpen, false)
+})
+
+test('Docs page setup falls back to Alt+/ menu search when clicking File > Page setup leaves dialog closed', async () => {
+  const fake = fakePageSetup({ fileClickMissesDialog: true, menuSearchOpensDialog: true, margin: 0.5 })
+  const result = await docsPageSetup({}, REQUEST, fake.io)
+  assert.equal(result.docs.action, 'page_setup')
+  assert.equal(result.docs.status, 'completed')
+  assert.equal(result.docs.verifiedBy, 'page-setup-dialog')
+  assert.deepEqual(Object.values(fake.state.margins).map(field => field.value), ['1', '1', '1', '1'])
+  assert.equal(fake.events.includes('key:Escape'), true)
+  assert.equal(fake.events.includes('key:1+/'), true)
+  assert.equal(fake.events.includes('click:8'), true)
+  assert.equal(fake.events.includes('click:7'), true)
+  assert.equal(fake.state.open, false)
+})
+
+test('Docs page setup fails closed with mutationPossible:false when both File menu and Alt+/ fallback cannot open dialog', async () => {
+  const fake = fakePageSetup({ fileClickMissesDialog: true, menuSearchOpensDialog: false })
+  await assert.rejects(
+    docsPageSetup({}, REQUEST, fake.io),
+    error => error.code === 'DOCS_WAIT_TIMEOUT' && error.stage === 'page-setup-dialog' && error.mutationPossible === false,
+  )
+  assert.equal(fake.events.includes('key:1+/'), true)
+  assert.equal(fake.events.includes('click:7'), false)
+  assert.equal(fake.state.open, false)
+  assert.equal(fake.state.fileOpen, false)
+  assert.equal(fake.state.menuSearchOpen, false)
 })

@@ -83,9 +83,9 @@ Generated state is under ignored `.dsh-home/`:
 | `browser-agent/logs/<runId>/` | Events, screenshots, summaries, and exported debug bundles |
 | `profiles/sdk-minimal/` | Generated DSH profile and package links |
 
-The extension stores bridge settings, pairing token, capture preferences, and auto-view preference in `chrome.storage.local`. The virtual clipboard uses `chrome.storage.session`.
+The extension stores bridge settings, pairing token, capture preferences, auto-view preference, and the saved provider list (base URLs, API keys, optional display names, and manual model ids) in `chrome.storage.local`. The virtual clipboard uses `chrome.storage.session`.
 
-The API key travels over the loopback WebSocket, remains in companion memory, and enters DSH through `CRAZYAGENT_API_KEY`. It is not written to extension storage or generated model configuration. It may instead come from `CRAZYAGENT_API_KEY`, `OPENROUTER_API_KEY`, or the configured DSH credential store.
+A provider API key entered in **Settings → Providers** is stored in that browser profile's `chrome.storage.local` under `crazyagent.providers`, is sent to the companion over the loopback WebSocket, remains in companion memory, and enters DSH through `CRAZYAGENT_API_KEY`. It is never logged, never included in a debug-log export, and never sent to the remote API; the panel renders only a masked tail. It is also not written to generated model configuration. A key may instead come from `CRAZYAGENT_API_KEY`, `OPENROUTER_API_KEY`, or the configured DSH credential store, in which case it is not stored in the browser profile at all. Removing the provider in Settings deletes the stored key.
 
 ## Debug logs and sharing
 

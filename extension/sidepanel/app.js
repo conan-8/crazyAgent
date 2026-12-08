@@ -16,8 +16,9 @@ import { watchNotice, watchNoticeFromOpen, watchStatus as normalizeWatchStatus, 
 import { PROTOCOL_VERSION, truncate, errorMessage, formatBytes, classifyBridgeClose } from './protocol.js'
 import { matchSlashCommands, nextSlashIndex, resolveSlashCommand, slashQuery } from './slash.js'
 import { completedUpdateNotice, settingsUpdateAction, settingsUpdateDetails, updateNotice } from './update-notice.js'
-import { formatCompactTokenCount, formatUsdCost, lifetimeUsageSegments, normalizeLifetimeUsage, resolveLifetimeCost } from './usage-meter.js'
+import { formatCompactTokenCount, formatLifetimeDuration, formatLifetimeDurationLong, formatTokenRatio, formatUsdCost, normalizeLifetimeUsage, resolveLifetimeCost } from './usage-meter.js'
 import { DIARY_CONTENT_MAX_CHARS, filterDiaryEntries, formatDiaryAppliedText, formatDiaryHeaderPill, mergeDiaryAppliedEntries, normalizeDiarySnapshot, normalizeDiarySuggestions, parseSitesInput, siteFromTabUrl } from './diary-panel.js'
+import { PROVIDERS_KEY, PROVIDER_PRESETS, PROVIDER_PRESET_OTHER, addManualModel, addProvider, defaultProviderPreset, findProviderByBaseUrl, maskApiKey, normalizeProviderBaseUrl, normalizeProviders, providerDisplayName, providerLabel, removeManualModel, removeProvider, resolveProviderBaseUrl } from './providers.js'
 import { createInteractiveAuraState, createSpeechAuraState, estimateCaretFocusX, measureAudioFrame, stepInteractiveAura, stepSpeechAura, transcriptImpulse } from './speech-aura.js'
 import { browserErrorSummary, browserResultSummary, browserRunningText, chatErrorSummary, reasoningActivityText, toolResultSummary, toolRunningText } from './activity-presenter.js'
 import { createStreamBatcher } from './stream-batcher.js'
@@ -28,8 +29,6 @@ const DISCLAIMER_KEY = 'crazyagent.disclaimerPending'
 const UPDATE_NOTICE_PREFS_KEY = 'crazyagent.updateNoticePrefs'
 const RECONNECT_MS = 2_500
 const STOP_CONFIRM_TIMEOUT_MS = 15_000
-const DEFAULT_MODEL_BASE_URL = 'https://openrouter.ai/api/v1'
-const RECOMMENDED_MODEL_ID = 'deepseek/deepseek-v4.1-flash-1017'
 const HISTORY_KEY = 'crazyagent.history'
 const MAX_HISTORY = 12
 const MAX_RECENT_SESSIONS = 3
@@ -37,7 +36,6 @@ const MAX_IMAGES = 4
 const MAX_IMAGE_BYTES = 5_000_000
 const MAX_TOTAL_IMAGE_BYTES = 12_000_000
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-let settingsDraftEffort = 'medium'
 let conversationHistory = []
 let currentConversationId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 let newChatOnNextConnect = true
@@ -110,13 +108,15 @@ let currentLogStats = null
 let currentLogPath = ''
 let copySummaryRequested = false
 /** @type {{provider: string, baseUrl: string, model: Record<string, any> | null, reasoningEffort?: string | null}} */
-let llmState = { provider: 'openrouter', baseUrl: DEFAULT_MODEL_BASE_URL, model: null }
+let llmState = { provider: 'openrouter', baseUrl: '', model: null }
 /** @type {{configured: boolean, source: string}} */
 let credentialState = { configured: false, source: 'none' }
 /** Companion-owned behavior settings, mirrored from chat.hello / settings.updated. */
 let companionSettings = { confirmIrreversible: false, watchAutoSteer: true, diaryAutoSuggest: true }
 let sentCompanionSettings = {}
 let settingsStatusTimer = null
+/** Saved custom providers (base URL + API key), stored in this browser profile. */
+let customProviders = []
 /** The open approval request shown in the confirm card, if any. */
 let confirmRequest = null
 /** Diary state mirrored from companion. */
@@ -139,8 +139,18 @@ let diaryEditorAwaitingSave = false
 let diarySuggestEditingId = null
 const diarySuggestPendingIds = new Set()
 const diarySuggestPinnedIds = new Set()
-/** @type {{baseUrl: string, models: Array<Record<string, any>>, loading: boolean, error: string}} */
-let modelsState = { baseUrl: '', models: [], loading: false, error: '' }
+/** Per-provider scanned catalog cache, keyed by normalized baseUrl. */
+const providerCatalogs = new Map()
+/** Tracks the last API key sent to the companion per normalized baseUrl (in-memory only). */
+const lastConfiguredKeyByBaseUrl = new Map()
+/** Whether the Thinking slider panel inside #model-menu is expanded. */
+let modelEffortOpen = false
+/** Provider id whose inline "+ Model" form is currently open in Settings. */
+let openManualModelProviderId = ''
+/** Inline error message for the open manual-model form. */
+let manualModelError = ''
+/** Debounce timer for autosaving text/number inputs in Advanced settings. */
+let settingsAutosaveTimer = null
 let latestContextTokens = 0
 /** Live streaming + last-step token throughput tracker for the compact bottom TPS badge. */
 const tpsState = {
@@ -158,8 +168,9 @@ const tpsState = {
 }
 /** @type {Record<string, any> | null} */
 let pendingLlmConfig = null
+/** Key/URL pair sent in the active llm.configure request, cached only on ok:true. */
+let inFlightConfigureCredentials = null
 let setupPrompted = false
-let modelsTimer = null
 let activityTurnStart = 0
 /** @type {{entry: HTMLElement, textEl: HTMLElement, kind: string, id?: string, toolName?: string} | null} */
 let lastStreamEntry = null
@@ -262,17 +273,18 @@ const els = {
   settingsAdvanced: $('settings-advanced'),
   settingUrl: $('setting-url'),
   settingToken: $('setting-token'),
-  settingApiKey: $('setting-apikey'),
-  settingBaseUrl: $('setting-base-url'),
-  settingModel: $('setting-model'),
-  modelOptions: $('model-options'),
-  refreshModels: $('refresh-models'),
-  keyStatus: $('key-status'),
-  modelStatus: $('model-status'),
-  settingRememberKey: $('setting-remember-key'),
-  settingEffort: $('setting-effort'),
-  effortStatus: $('effort-status'),
-  effortHint: $('effort-hint'),
+  providerAdd: $('provider-add'),
+  providerStatus: $('provider-status'),
+  providerForm: $('provider-form'),
+  providerName: $('provider-name'),
+  providerBaseUrlPreset: $('provider-base-url-preset'),
+  providerBaseUrlHint: $('provider-base-url-hint'),
+  providerBaseUrlCustomField: $('provider-base-url-custom-field'),
+  providerBaseUrl: $('provider-base-url'),
+  providerApiKey: $('provider-api-key'),
+  providerSave: $('provider-save'),
+  providerCancel: $('provider-cancel'),
+  providerList: $('provider-list'),
   settingWidth: $('setting-width'),
   settingQuality: $('setting-quality'),
   settingAutoCapture: $('setting-autocapture'),
@@ -290,13 +302,9 @@ const els = {
   settingsUsageTurns: $('settings-usage-turns'),
   settingsUsageTotal: $('settings-usage-total'),
   settingsUsageCost: $('settings-usage-cost'),
-  settingsUsageBar: $('settings-usage-bar'),
-  settingsUsageInput: $('settings-usage-input'),
-  settingsUsageCacheRead: $('settings-usage-cache-read'),
-  settingsUsageCacheWrite: $('settings-usage-cache-write'),
-  settingsUsageOutput: $('settings-usage-output'),
-  settingsUsageReasoningRow: $('settings-usage-reasoning-row'),
-  settingsUsageReasoning: $('settings-usage-reasoning'),
+  settingsUsageRatio: $('settings-usage-ratio'),
+  settingsUsageDuration: $('settings-usage-duration'),
+  settingsUsageLongest: $('settings-usage-longest'),
   settingsUsageSince: $('settings-usage-since'),
   watchCard: $('watch-card'),
   confirmCard: $('confirm-card'),
@@ -305,7 +313,6 @@ const els = {
   confirmApprove: $('confirm-approve'),
   confirmDeny: $('confirm-deny'),
   diarySuggestCard: $('diary-suggest-card'),
-  settingsSave: $('settings-save'),
   testCapture: $('test-capture'),
   imageModal: $('image-modal'),
   imageModalImg: $('image-modal-img'),
@@ -362,8 +369,14 @@ const els = {
   composerContextUsage: $('composer-context-usage'),
   composerContextPercent: $('composer-context-percent'),
   modelMenu: $('model-menu'),
+  modelMenuClose: $('model-menu-close'),
   modelMenuList: $('model-menu-list'),
   modelSearch: $('model-search'),
+  modelEffortSection: $('model-effort-section'),
+  modelEffortToggle: $('model-effort-toggle'),
+  modelEffortValue: $('model-effort-value'),
+  modelEffortPanel: $('model-effort-panel'),
+  modelEffortSlider: $('model-effort-slider'),
   slashMenu: $('slash-menu'),
   slashMenuList: $('slash-menu-list'),
   mic: $('mic'),
@@ -410,14 +423,25 @@ function isVerboseActivity() {
   return settings.verboseActivity === true
 }
 
+function renderVerboseToggle() {
+  if (!els.settingVerboseActivity) return
+  const verbose = isVerboseActivity()
+  for (const button of els.settingVerboseActivity.querySelectorAll('[data-verbose]')) {
+    const selected = (button.dataset.verbose === 'true') === verbose
+    button.classList.toggle('active', selected)
+    button.setAttribute('aria-pressed', String(selected))
+  }
+}
+
 function applyVerboseActivityMode() {
   els.app?.classList.toggle('verbose-activity', isVerboseActivity())
+  renderVerboseToggle()
   syncCompactTickerScroll(currentTurn)
 }
 
 async function loadSettings() {
   try {
-    const stored = await chrome.storage.local.get([SETTINGS_KEY, UPDATE_NOTICE_PREFS_KEY])
+    const stored = await chrome.storage.local.get([SETTINGS_KEY, UPDATE_NOTICE_PREFS_KEY, PROVIDERS_KEY])
     const value = stored?.[SETTINGS_KEY]
     if (value && typeof value === 'object') {
       settings = { ...DEFAULT_SETTINGS, ...value }
@@ -429,8 +453,10 @@ async function loadSettings() {
         dismissed: typeof prefs.dismissed === 'string' ? prefs.dismissed : '',
       }
     }
+    customProviders = normalizeProviders(stored?.[PROVIDERS_KEY])
   } catch {
     settings = { ...DEFAULT_SETTINGS }
+    customProviders = []
   }
   const clearLegacyPause = settings.paused === true
   settings.paused = false
@@ -446,27 +472,23 @@ async function saveSettings() {
   }
 }
 
+async function saveProviders() {
+  try {
+    await chrome.storage.local.set({ [PROVIDERS_KEY]: customProviders })
+    return true
+  } catch (error) {
+    toast(`Could not save providers: ${errorMessage(error)}`)
+    return false
+  }
+}
+
 function populateSettings() {
   els.settingUrl.value = settings.bridgeUrl
   els.settingToken.value = settings.token
   els.settingWidth.value = String(settings.captureWidth)
   els.settingQuality.value = String(settings.quality)
   els.settingAutoCapture.checked = settings.autoCapture !== false
-  if (els.settingVerboseActivity) els.settingVerboseActivity.checked = isVerboseActivity()
-}
-
-function setEffortSelection(value) {
-  settingsDraftEffort = EFFORT_LABELS[value] ? value : 'auto'
-  if (els.effortHint) {
-    els.effortHint.textContent = settingsDraftEffort === 'auto'
-      ? 'Minimal for actions; low for inspection; medium for synthesis'
-      : `Every turn requests ${effortLabel(settingsDraftEffort).toLowerCase()}`
-  }
-  for (const button of els.settingEffort.querySelectorAll('[data-effort]')) {
-    const selected = button.dataset.effort === settingsDraftEffort
-    button.classList.toggle('active', selected)
-    button.setAttribute('aria-pressed', String(selected))
-  }
+  renderVerboseToggle()
 }
 
 function stripNitroSuffix(id) {
@@ -497,10 +519,6 @@ function isAgentModel(model) {
   return model?.imageInput !== false && model?.tools !== false
 }
 
-function modelLimitations(model) {
-  return [model?.imageInput === false ? 'text only' : '', model?.tools === false ? 'no tool calls' : ''].filter(Boolean).join(' · ')
-}
-
 function contextWindowBadge(model) {
   const tokens = Number(model?.contextWindow)
   return {
@@ -509,10 +527,112 @@ function contextWindowBadge(model) {
   }
 }
 
-function renderComposerModel() {
+function providerCatalog(baseUrl) {
+  const normalized = normalizeProviderBaseUrl(baseUrl)
+  if (!normalized) return { models: [], loading: false, error: '', fetchedAt: 0, timer: null }
+  return providerCatalogs.get(normalized) ?? { models: [], loading: false, error: '', fetchedAt: 0, timer: null }
+}
+
+function findCatalogModel(baseUrl, modelId) {
+  if (!baseUrl || !modelId) return undefined
+  const baseId = stripNitroSuffix(modelId)
+  const catalog = providerCatalog(baseUrl)
+  return catalog.models.find(item => item.id === modelId || (baseId && item.id === baseId))
+}
+
+function buildManualModelDescriptor(manualModel, catalogModel) {
+  if (catalogModel && isAgentModel(catalogModel)) {
+    return {
+      ...catalogModel,
+      id: manualModel.id,
+      name: manualModel.name || catalogModel.name,
+      manual: true,
+    }
+  }
+  return {
+    id: manualModel.id,
+    name: manualModel.name || manualModel.id,
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+    reasoning: true,
+    reasoningEfforts: ['off', 'low', 'medium', 'high'],
+    reasoningMandatory: false,
+    imageInput: true,
+    tools: true,
+    pricing: {},
+    manual: true,
+  }
+}
+
+function usableModelsAcrossProviders() {
+  /** @type {Array<{provider: any, providerName: string, model: Record<string, any>, displayName: string, manual: boolean}>} */
+  const out = []
+  for (const provider of customProviders) {
+    const providerName = providerDisplayName(provider)
+    const catalogModels = providerCatalog(provider.baseUrl).models.filter(isAgentModel)
+    const catalogById = new Map(catalogModels.map(item => [item.id, item]))
+    const manualModels = Array.isArray(provider.manualModels) ? provider.manualModels : []
+    const manualIds = new Set()
+    for (const manual of manualModels) {
+      manualIds.add(manual.id)
+      const catalogMatch = catalogById.get(manual.id)
+      const model = buildManualModelDescriptor(manual, catalogMatch)
+      out.push({
+        provider,
+        providerName,
+        model,
+        displayName: manual.name || shortModelName(model),
+        manual: true,
+      })
+    }
+    for (const model of catalogModels) {
+      if (manualIds.has(model.id)) continue
+      out.push({
+        provider,
+        providerName,
+        model,
+        displayName: shortModelName(model),
+        manual: false,
+      })
+    }
+  }
+  const activeProvider = appliedProvider()
+  const activeBaseId = stripNitroSuffix(llmState.model?.id)
+  if (activeProvider && llmState.model && isAgentModel(llmState.model)) {
+    const exists = out.some(entry =>
+      entry.provider.baseUrl === activeProvider.baseUrl && stripNitroSuffix(entry.model.id) === activeBaseId,
+    )
+    if (!exists) {
+      const displayName = llmState.model.manual
+        ? (llmState.model.name || activeBaseId)
+        : shortModelName(llmState.model)
+      out.unshift({
+        provider: activeProvider,
+        providerName: providerDisplayName(activeProvider),
+        model: llmState.model,
+        displayName,
+        manual: llmState.model.manual === true,
+      })
+    }
+  }
+  return out
+}
+
+function activeComposerEntry() {
+  const activeProvider = appliedProvider()
   const currentId = llmState.model?.id
   const baseId = stripNitroSuffix(currentId)
-  const model = modelsState.models.find(item => item.id === currentId || (baseId && item.id === baseId)) ?? llmState.model
+  if (!activeProvider || !baseId) return null
+  return usableModelsAcrossProviders().find(entry =>
+    entry.provider.baseUrl === activeProvider.baseUrl && stripNitroSuffix(entry.model.id) === baseId,
+  ) ?? null
+}
+
+function renderComposerModel() {
+  const currentId = llmState.model?.id
+  const activeProvider = appliedProvider()
+  const activeEntry = activeComposerEntry()
+  const model = activeEntry?.model ?? llmState.model
   const policy = llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
   const context = contextWindowBadge(model)
   const nitroOn = isNitroModelId(currentId)
@@ -530,8 +650,13 @@ function renderComposerModel() {
   const percentText = percentage > 0 && percentage < 0.1 ? '<0.1' : percentage.toFixed(1)
   const circumference = 2 * Math.PI * 7
   const progressRatio = Math.min(1, Math.max(0, ratio))
-  els.composerModelName.textContent = shortModelName(llmState.model ?? model)
-  els.composerModelName.title = currentId || 'Select a model in Settings'
+  const displayName = activeEntry?.displayName
+    || (llmState.model?.manual ? llmState.model.name : shortModelName(llmState.model ?? model))
+    || 'Select model'
+  els.composerModelName.textContent = displayName
+  els.composerModelName.title = currentId
+    ? `${displayName}${activeProvider ? ` · ${providerDisplayName(activeProvider)}` : ''}`
+    : customProviders.length === 0 ? 'Add a provider in Settings' : 'Choose a model'
   els.composerModelEffort.textContent = model ? `· ${effortText}` : ''
   els.composerModelEffort.hidden = !model
   els.composerModelEffort.title = effortTitle
@@ -543,8 +668,8 @@ function renderComposerModel() {
   els.composerModelContext.hidden = !context.tokens
   els.composerModelContext.setAttribute('aria-label', `${used.toLocaleString('en-US')} of ${context.tokens.toLocaleString('en-US')} tokens used, ${percentText}%`)
   els.composerModel.title = model
-    ? `${currentId || model.id} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
-    : 'Choose a model in Settings'
+    ? `${displayName}${activeProvider ? ` · ${providerDisplayName(activeProvider)}` : ''} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
+    : customProviders.length === 0 ? 'Add a provider in Settings' : 'Choose a model'
   els.composerModel.disabled = busy
   if (els.composerNitro) {
     els.composerNitro.hidden = !nitroSupported
@@ -555,6 +680,7 @@ function renderComposerModel() {
       ? 'Nitro routing: ON (faster OpenRouter providers · click to turn off)'
       : 'Nitro routing: OFF (click to enable faster OpenRouter providers)'
   }
+  renderModelEffortControl()
 }
 
 function renderComposerTps() {
@@ -688,9 +814,19 @@ function closeModelMenu({ focusComposer = false } = {}) {
   if (focusComposer || hadFocus) els.input.focus({ preventScroll: true })
 }
 
+function syncModelEffortPanelVisibility() {
+  if (!els.modelEffortSection) return
+  els.modelEffortSection.classList.toggle('open', modelEffortOpen)
+  els.modelEffortToggle?.setAttribute('aria-expanded', String(modelEffortOpen))
+  els.modelEffortPanel?.setAttribute('aria-hidden', String(!modelEffortOpen))
+}
+
 function openModelMenu() {
   closeSlashMenu()
   els.modelSearch.value = ''
+  modelEffortOpen = false
+  syncModelEffortPanelVisibility()
+  if (connected) void scanAllProviders()
   renderModelMenu()
   els.modelMenu.classList.remove('hidden')
   els.composerModel.setAttribute('aria-expanded', 'true')
@@ -710,105 +846,154 @@ function modelOfferedEfforts(model) {
   return ordered.length > 0 ? ['auto', ...ordered] : []
 }
 
+function applyConfiguredModelChoice(entry, effort) {
+  const currentPolicy = llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
+  const offeredEfforts = modelOfferedEfforts(entry.model)
+  const nextPolicy = effort ?? (offeredEfforts.includes(currentPolicy) ? currentPolicy : 'auto')
+  const needsKey = lastConfiguredKeyByBaseUrl.get(entry.provider.baseUrl) !== entry.provider.apiKey
+    || normalizeProviderBaseUrl(llmState.baseUrl) !== entry.provider.baseUrl
+    || !credentialState.configured
+  sendLlmConfigure({
+    baseUrl: entry.provider.baseUrl,
+    model: entry.model.id,
+    remember: true,
+    reasoningEffort: nextPolicy,
+    ...(needsKey ? { apiKey: entry.provider.apiKey } : {}),
+    ...(entry.manual ? { manual: true, displayName: entry.displayName } : {}),
+  })
+}
+
+function renderModelEffortControl() {
+  if (!els.modelEffortSection || !els.modelEffortToggle || !els.modelEffortSlider || !els.modelEffortValue) return
+  const activeEntry = activeComposerEntry()
+  const activeModel = activeEntry?.model ?? (appliedProvider() ? llmState.model : null)
+  const offered = modelOfferedEfforts(activeModel)
+  const currentPolicy = pendingLlmConfig?.reasoningEffort ?? llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
+  els.modelEffortSlider.replaceChildren()
+  if (!activeModel) {
+    modelEffortOpen = false
+    els.modelEffortToggle.disabled = true
+    els.modelEffortValue.textContent = 'Select a model'
+    syncModelEffortPanelVisibility()
+    return
+  }
+  if (offered.length === 0) {
+    modelEffortOpen = false
+    els.modelEffortToggle.disabled = true
+    els.modelEffortValue.textContent = 'Not supported'
+    syncModelEffortPanelVisibility()
+    return
+  }
+  const resolvedPolicy = offered.includes(currentPolicy) ? currentPolicy : 'auto'
+  els.modelEffortToggle.disabled = false
+  els.modelEffortValue.textContent = EFFORT_DISPLAY_LABELS[resolvedPolicy] ?? resolvedPolicy
+  for (const effort of offered) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.effort = effort
+    const active = effort === resolvedPolicy
+    button.classList.toggle('active', active)
+    button.setAttribute('aria-pressed', String(active))
+    button.textContent = EFFORT_CHIP_LABELS[effort] ?? effort
+    button.title = effortLabel(effort)
+    button.disabled = busy
+    button.addEventListener('click', event => {
+      event.stopPropagation()
+      if (busy || effort === resolvedPolicy) return
+      const provider = appliedProvider()
+      if (!provider) {
+        toast('Add a provider in Settings before changing thinking effort')
+        return
+      }
+      const needsKey = lastConfiguredKeyByBaseUrl.get(provider.baseUrl) !== provider.apiKey
+        || normalizeProviderBaseUrl(llmState.baseUrl) !== provider.baseUrl
+        || !credentialState.configured
+      // Optimistically show the chosen yellow pill while llm.configure applies.
+      for (const sibling of els.modelEffortSlider.querySelectorAll('[data-effort]')) {
+        const match = sibling.dataset.effort === effort
+        sibling.classList.toggle('active', match)
+        sibling.setAttribute('aria-pressed', String(match))
+      }
+      els.modelEffortValue.textContent = EFFORT_DISPLAY_LABELS[effort] ?? effort
+      sendLlmConfigure({
+        baseUrl: provider.baseUrl,
+        model: llmState.model.id,
+        remember: true,
+        reasoningEffort: effort,
+        ...(needsKey ? { apiKey: provider.apiKey } : {}),
+        ...(activeEntry?.manual || activeModel?.manual
+          ? { manual: true, displayName: activeEntry?.displayName ?? activeModel?.name }
+          : {}),
+      })
+    })
+    els.modelEffortSlider.appendChild(button)
+  }
+  syncModelEffortPanelVisibility()
+}
+
 function renderModelMenu() {
   const query = els.modelSearch.value.trim().toLowerCase()
-  const available = [...modelsState.models]
+  const available = usableModelsAcrossProviders()
+  const activeBaseUrl = normalizeProviderBaseUrl(llmState.baseUrl) ?? ''
   const activeBaseId = stripNitroSuffix(llmState.model?.id)
-  const activeNitro = isNitroModelId(llmState.model?.id)
-  if (llmState.model && !available.some(item => item.id === llmState.model.id || item.id === activeBaseId)) available.unshift(llmState.model)
-  const models = available.filter(model => !query || model.id.toLowerCase().includes(query) || model.name?.toLowerCase().includes(query))
+  const models = available.filter(entry =>
+    !query
+    || entry.displayName.toLowerCase().includes(query)
+    || entry.model.id.toLowerCase().includes(query)
+    || entry.providerName.toLowerCase().includes(query),
+  )
   els.modelMenuList.replaceChildren()
   if (models.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'model-menu-empty'
-    empty.textContent = query ? 'No models match your search' : connected ? 'Loading models…' : 'Connect to load models'
+    if (query) {
+      empty.textContent = 'No models match your search'
+    } else if (customProviders.length === 0) {
+      empty.textContent = 'Add a provider in Settings to load models'
+    } else if (!connected) {
+      empty.textContent = 'Connect to the companion to load models'
+    } else if (customProviders.some(provider => providerCatalog(provider.baseUrl).loading)) {
+      empty.textContent = 'Scanning providers…'
+    } else {
+      empty.textContent = 'No models found — add one manually in Settings'
+    }
     els.modelMenuList.appendChild(empty)
-    if (!query && connected && !modelsState.loading) void refreshModels()
+    renderModelEffortControl()
     return
   }
-  const currentPolicy = llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
-  for (const model of models.slice(0, 80)) {
-    const compatible = isAgentModel(model)
-    const limitations = modelLimitations(model)
-    const offeredEfforts = modelOfferedEfforts(model)
-    const selected = stripNitroSuffix(model.id) === activeBaseId
+  for (const entry of models.slice(0, 100)) {
+    const selected = entry.provider.baseUrl === activeBaseUrl && stripNitroSuffix(entry.model.id) === activeBaseId
 
     const row = document.createElement('div')
     row.className = 'model-menu-row'
-    row.classList.toggle('unavailable', !compatible)
     row.classList.toggle('selected', selected)
-    row.classList.toggle('has-efforts', offeredEfforts.length > 0)
-    row.dataset.modelId = model.id
+    row.dataset.modelId = entry.model.id
+    row.dataset.providerUrl = entry.provider.baseUrl
 
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'model-menu-item'
-    button.disabled = !compatible
-    button.classList.toggle('unavailable', !compatible)
-    button.title = compatible ? model.id : `${model.id} · ${limitations}; browser-agent models require images and tool calls`
+    button.title = `${entry.displayName} · ${entry.providerName}`
     button.setAttribute('role', 'option')
     button.setAttribute('aria-selected', String(selected))
     const copy = document.createElement('span')
     const name = document.createElement('span')
-    name.textContent = shortModelName(model)
-    const id = document.createElement('small')
-    id.textContent = limitations ? `${model.id} · ${limitations}` : model.id
-    copy.append(name, id)
+    name.textContent = entry.displayName
+    const providerSub = document.createElement('small')
+    providerSub.textContent = entry.providerName
+    copy.append(name, providerSub)
     const check = document.createElement('span')
     check.textContent = selected ? '✓' : ''
     button.append(copy, check)
     button.addEventListener('click', () => {
-      if (!compatible) return
       closeModelMenu({ focusComposer: true })
       if (selected || busy) return
-      const nextPolicy = offeredEfforts.includes(currentPolicy) ? currentPolicy : 'auto'
-      sendLlmConfigure({
-        baseUrl: llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL,
-        model: model.id,
-        remember: true,
-        reasoningEffort: nextPolicy,
-      })
+      applyConfiguredModelChoice(entry)
     })
     row.appendChild(button)
-
-    if (offeredEfforts.length > 0) {
-      const effortsWrap = document.createElement('div')
-      effortsWrap.className = 'model-menu-efforts-wrap'
-      const efforts = document.createElement('div')
-      efforts.className = 'model-menu-efforts'
-      efforts.setAttribute('role', 'group')
-      efforts.setAttribute('aria-label', `${shortModelName(model)} reasoning effort`)
-      for (const effort of offeredEfforts) {
-        const chip = document.createElement('button')
-        chip.type = 'button'
-        chip.className = 'model-effort-chip'
-        if (effort === 'auto') chip.classList.add('is-auto')
-        const active = selected && effort === currentPolicy
-        if (active) chip.classList.add('is-active')
-        chip.setAttribute('aria-pressed', String(active))
-        chip.dataset.effort = effort
-        chip.textContent = EFFORT_CHIP_LABELS[effort] ?? effort
-        chip.title = `${shortModelName(model)} · ${EFFORT_LABELS[effort] ?? effort}`
-        chip.addEventListener('click', event => {
-          event.stopPropagation()
-          if (!compatible) return
-          closeModelMenu({ focusComposer: true })
-          if (busy || (selected && effort === currentPolicy)) return
-          sendLlmConfigure({
-            baseUrl: llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL,
-            model: selected && activeNitro && canToggleNitro(model) ? `${stripNitroSuffix(model.id)}:nitro` : model.id,
-            remember: true,
-            reasoningEffort: effort,
-          })
-        })
-        efforts.appendChild(chip)
-      }
-      effortsWrap.appendChild(efforts)
-      row.appendChild(effortsWrap)
-    }
-
     els.modelMenuList.appendChild(row)
   }
+  renderModelEffortControl()
 }
 
 /* ------------------------------------------------------------------ */
@@ -1576,217 +1761,510 @@ const EFFORT_CHIP_LABELS = {
   max: 'Max',
 }
 
+const EFFORT_DISPLAY_LABELS = {
+  auto: 'Auto',
+  off: 'Off',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+}
+
 function effortLabel(value) {
   return EFFORT_LABELS[value] ?? EFFORT_LABELS.auto
 }
 
-function renderEffortStatus() {
-  if (!els.effortStatus) return
-  const policy = llmState.reasoningEffort ?? 'auto'
-  if (!llmState.model) {
-    els.effortStatus.textContent = 'Select a model to configure reasoning.'
-    return
-  }
-  if (!llmState.model.reasoning) {
-    els.effortStatus.textContent = 'This model has no reasoning support; effort is not sent.'
-    return
-  }
-  els.effortStatus.textContent = policy === 'auto'
-    ? 'Auto: low for action/navigation/reactive turns; medium for inspection/synthesis.'
-    : `Every turn requests ${effortLabel(policy).toLowerCase()}.`
+function newProviderId() {
+  const random = globalThis.crypto?.randomUUID?.()
+    ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return `prov-${random}`
 }
 
-function modelLabel(model) {
-  if (!model) return ''
-  const context = model.contextWindow ? `${Math.round(model.contextWindow / 1000)}k ctx` : ''
-  const pricing = model.pricing?.prompt === 0 && model.pricing?.completion === 0
-    ? 'free'
-    : Number.isFinite(model.pricing?.prompt)
-      ? `$${(Number(model.pricing.prompt) * 1_000_000).toFixed(2)}/M in`
-      : ''
-  return [model.name || model.id, model.id, context, pricing, model.reasoning ? 'reasoning' : '']
-    .filter(Boolean)
-    .join(' · ')
+function setProviderStatus(text, isError = false) {
+  if (!els.providerStatus) return
+  els.providerStatus.textContent = text
+  els.providerStatus.classList.toggle('error', isError)
 }
 
-function selectedModelInfo() {
-  const id = els.settingModel.value.trim()
-  return modelsState.models.find(model => model.id === id)
-    ?? (llmState.model?.id === id ? llmState.model : null)
+/** The saved provider the companion is configured with right now. */
+function appliedProvider() {
+  return findProviderByBaseUrl(customProviders, llmState.baseUrl) ?? null
 }
 
-function credentialSourceLabel(source) {
-  switch (source) {
-    case 'environment': return 'CRAZYAGENT_API_KEY environment variable'
-    case 'stored': return 'saved on this machine'
-    case 'legacy-environment': return 'OPENROUTER_API_KEY environment variable'
-    case 'credentials-file': return 'DSH credential file'
-    case 'manual': return 'entered this session'
-    default: return 'not configured'
+function syncProviderBaseUrlField({ focusCustom = false } = {}) {
+  const preset = els.providerBaseUrlPreset?.value ?? PROVIDER_PRESET_OTHER
+  const isOther = preset === PROVIDER_PRESET_OTHER
+  els.providerBaseUrlCustomField?.classList.toggle('hidden', !isOther)
+  if (els.providerBaseUrlHint) {
+    els.providerBaseUrlHint.textContent = isOther ? '' : preset
+    els.providerBaseUrlHint.classList.toggle('hidden', isOther)
+  }
+  if (isOther && focusCustom) els.providerBaseUrl?.focus()
+}
+
+function populateProviderPresets() {
+  if (!els.providerBaseUrlPreset) return
+  els.providerBaseUrlPreset.replaceChildren()
+  for (const preset of PROVIDER_PRESETS) {
+    const option = document.createElement('option')
+    option.value = preset.baseUrl
+    option.textContent = preset.label
+    els.providerBaseUrlPreset.appendChild(option)
+  }
+  const other = document.createElement('option')
+  other.value = PROVIDER_PRESET_OTHER
+  other.textContent = 'Other'
+  els.providerBaseUrlPreset.appendChild(other)
+  syncProviderBaseUrlField()
+}
+
+function setProviderFormOpen(open) {
+  if (!els.providerForm) return
+  els.providerForm.classList.toggle('hidden', !open)
+  els.providerAdd?.setAttribute('aria-expanded', String(open))
+  // Never leave a typed key sitting in a hidden input.
+  if (els.providerName) els.providerName.value = ''
+  els.providerBaseUrl.value = ''
+  els.providerApiKey.value = ''
+  if (els.providerBaseUrlPreset) {
+    els.providerBaseUrlPreset.value = open
+      ? defaultProviderPreset(customProviders)
+      : (PROVIDER_PRESETS[0]?.baseUrl ?? PROVIDER_PRESET_OTHER)
+  }
+  syncProviderBaseUrlField({ focusCustom: false })
+  if (open) {
+    const focusTarget = els.providerBaseUrlPreset?.value === PROVIDER_PRESET_OTHER
+      ? els.providerBaseUrl
+      : (els.providerBaseUrlPreset ?? els.providerBaseUrl)
+    focusTarget?.focus()
   }
 }
 
-function renderProviderStatus() {
-  if (!els.keyStatus) return
-  if (credentialState.configured) {
-    els.keyStatus.textContent = `API key configured (${credentialSourceLabel(credentialState.source)}). Enter a new key to replace it.`
-    els.keyStatus.className = 'hint configured'
-    els.settingApiKey.placeholder = 'Configured — enter a new key to replace'
-  } else {
-    els.keyStatus.textContent = 'No OpenRouter API key configured. Paste one above.'
-    els.keyStatus.className = 'hint'
-    els.settingApiKey.placeholder = 'sk-or-v1-…'
-  }
-
-  renderEffortStatus()
-  const selected = selectedModelInfo()
-  const compatibleCount = modelsState.models.filter(isAgentModel).length
-  let text
-  let kind = 'hint'
-  if (modelsState.loading) {
-    text = 'Loading OpenRouter models…'
-  } else if (modelsState.error) {
-    text = `Model list: ${modelsState.error}`
-    kind = 'hint error'
-  } else if (selected) {
-    text = modelLabel(selected)
-      + (selected.reasoning ? ` · effort ${effortLabel(llmState.reasoningEffort ?? 'auto')}` : ' · no reasoning')
-      + (compatibleCount > 0 ? ` · ${compatibleCount} agent-compatible models loaded` : '')
-  } else if (compatibleCount > 0) {
-    text = `${compatibleCount} agent-compatible models loaded. Choose one above.`
-  } else if (connected) {
-    text = 'OpenRouter models have not been loaded. Click Refresh.'
-  } else {
-    text = 'Connect to the companion, then click Refresh to load models.'
-  }
-  els.modelStatus.textContent = text
-  els.modelStatus.className = kind
-  renderComposerModel()
-}
-
-function fillModelOptions() {
-  const query = els.settingModel.value.trim().toLowerCase()
-  const compatibleModels = modelsState.models.filter(isAgentModel)
-  const matches = compatibleModels.filter(model => !query || model.id.toLowerCase().includes(query) || model.name?.toLowerCase().includes(query))
-  els.modelOptions.replaceChildren()
-  for (const model of matches.slice(0, 60)) {
-    const option = document.createElement('button')
-    option.type = 'button'
-    option.className = 'model-option'
-    const name = document.createElement('span')
-    name.textContent = model.name || model.id
-    const detail = document.createElement('small')
-    detail.textContent = modelLabel(model)
-    option.append(name, detail)
-    option.addEventListener('mousedown', event => event.preventDefault())
-    option.addEventListener('click', () => {
-      els.settingModel.value = model.id
-      els.modelOptions.classList.add('hidden')
-      renderProviderStatus()
-    })
-    els.modelOptions.appendChild(option)
-  }
-  if (matches.length === 0) {
+function renderProviders() {
+  if (!els.providerList) return
+  els.providerList.replaceChildren()
+  if (customProviders.length === 0) {
+    setProviderStatus('Add a provider to auto-scan its models.')
     const empty = document.createElement('div')
-    empty.className = 'model-menu-empty'
-    empty.textContent = 'No models match'
-    els.modelOptions.appendChild(empty)
+    empty.className = 'provider-empty'
+    empty.textContent = 'No providers added yet. Click + Add to connect a model gateway.'
+    els.providerList.appendChild(empty)
+    return
   }
-  if (els.settingModel.value.trim().length === 0) {
-    const preferred = [RECOMMENDED_MODEL_ID, settings.modelId, llmState.model?.id]
-      .find(id => id && compatibleModels.some(model => model.id === id))
-    if (preferred) els.settingModel.value = preferred
-    else if (compatibleModels[0]) els.settingModel.value = compatibleModels[0].id
+  setProviderStatus('')
+  for (const provider of customProviders) {
+    const catalog = providerCatalog(provider.baseUrl)
+    const compatibleCount = catalog.models.filter(isAgentModel).length
+    const manualModels = Array.isArray(provider.manualModels) ? provider.manualModels : []
+
+    const card = document.createElement('div')
+    card.className = 'provider-card'
+    card.dataset.providerId = provider.id
+
+    const head = document.createElement('div')
+    head.className = 'provider-card-head'
+
+    const info = document.createElement('div')
+    info.className = 'provider-card-info'
+    const nameEl = document.createElement('div')
+    nameEl.className = 'provider-card-name'
+    nameEl.textContent = providerDisplayName(provider)
+    const metaEl = document.createElement('div')
+    metaEl.className = 'provider-card-meta'
+    metaEl.textContent = `${providerLabel(provider)} · key ${maskApiKey(provider.apiKey)}`
+    metaEl.title = provider.baseUrl
+    const scanEl = document.createElement('div')
+    scanEl.className = 'provider-card-scan'
+    if (catalog.loading) {
+      scanEl.textContent = 'Scanning models…'
+    } else if (catalog.error) {
+      scanEl.classList.add('error')
+      scanEl.textContent = `Scan failed: ${catalog.error}`
+    } else if (catalog.fetchedAt > 0) {
+      const baseText = `${compatibleCount} ${compatibleCount === 1 ? 'model' : 'models'} scanned`
+      scanEl.textContent = manualModels.length > 0 ? `${baseText} · ${manualModels.length} manual` : baseText
+    } else if (!connected) {
+      scanEl.textContent = manualModels.length > 0
+        ? `Offline · ${manualModels.length} manual`
+        : 'Connect to companion to scan models'
+    } else {
+      scanEl.textContent = manualModels.length > 0 ? `Waiting to scan… · ${manualModels.length} manual` : 'Waiting to scan…'
+    }
+    info.append(nameEl, metaEl, scanEl)
+
+    const actions = document.createElement('div')
+    actions.className = 'provider-card-actions'
+
+    const rescanBtn = document.createElement('button')
+    rescanBtn.type = 'button'
+    rescanBtn.className = 'provider-mini-btn provider-mini-icon provider-rescan'
+    rescanBtn.title = 'Rescan models'
+    rescanBtn.setAttribute('aria-label', `Rescan models for ${providerDisplayName(provider)}`)
+    rescanBtn.disabled = !connected || catalog.loading
+    rescanBtn.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-refresh" /></svg>'
+    rescanBtn.addEventListener('click', () => {
+      void scanProviderModels(provider, { force: true })
+    })
+
+    const addModelBtn = document.createElement('button')
+    addModelBtn.type = 'button'
+    addModelBtn.className = 'provider-mini-btn provider-add-model'
+    addModelBtn.title = 'Add model manually'
+    addModelBtn.textContent = '+ Model'
+    addModelBtn.setAttribute('aria-expanded', String(openManualModelProviderId === provider.id))
+    addModelBtn.addEventListener('click', () => {
+      manualModelError = ''
+      openManualModelProviderId = openManualModelProviderId === provider.id ? '' : provider.id
+      renderProviders()
+      if (openManualModelProviderId === provider.id) {
+        const input = els.providerList.querySelector(`[data-provider-id="${provider.id}"] .provider-manual-id-input`)
+        input?.focus()
+      }
+    })
+
+    const removeBtn = document.createElement('button')
+    removeBtn.type = 'button'
+    removeBtn.className = 'provider-mini-btn provider-mini-icon provider-card-remove'
+    removeBtn.title = 'Remove provider'
+    removeBtn.setAttribute('aria-label', `Remove ${providerDisplayName(provider)}`)
+    removeBtn.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-close" /></svg>'
+    removeBtn.addEventListener('click', () => {
+      void handleRemoveProvider(provider.id)
+    })
+
+    actions.append(rescanBtn, addModelBtn, removeBtn)
+    head.append(info, actions)
+    card.appendChild(head)
+
+    if (manualModels.length > 0) {
+      const list = document.createElement('div')
+      list.className = 'provider-manual-models'
+      for (const manual of manualModels) {
+        const row = document.createElement('div')
+        row.className = 'provider-manual-row'
+        const copy = document.createElement('div')
+        copy.className = 'provider-manual-copy'
+        const mName = document.createElement('span')
+        mName.className = 'provider-manual-name'
+        mName.textContent = manual.name || manual.id
+        const mId = document.createElement('span')
+        mId.className = 'provider-manual-id'
+        mId.textContent = manual.id
+        copy.append(mName, mId)
+        const del = document.createElement('button')
+        del.type = 'button'
+        del.className = 'provider-manual-remove'
+        del.title = `Remove ${manual.name || manual.id}`
+        del.setAttribute('aria-label', `Remove ${manual.name || manual.id}`)
+        del.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-close" /></svg>'
+        del.addEventListener('click', () => {
+          void handleRemoveManualModel(provider.id, manual.id)
+        })
+        row.append(copy, del)
+        list.appendChild(row)
+      }
+      card.appendChild(list)
+    }
+
+    if (openManualModelProviderId === provider.id) {
+      const form = document.createElement('div')
+      form.className = 'provider-model-form'
+      const grid = document.createElement('div')
+      grid.className = 'provider-model-form-grid'
+
+      const idField = document.createElement('label')
+      idField.className = 'field'
+      const idSpan = document.createElement('span')
+      idSpan.textContent = 'Model name'
+      const idInput = document.createElement('input')
+      idInput.type = 'text'
+      idInput.className = 'provider-manual-id-input'
+      idInput.spellcheck = false
+      idInput.autocomplete = 'off'
+      idInput.placeholder = 'e.g. gpt-4o'
+      idField.append(idSpan, idInput)
+
+      const nameField = document.createElement('label')
+      nameField.className = 'field'
+      const nameSpan = document.createElement('span')
+      nameSpan.textContent = 'Display name'
+      const nameInput = document.createElement('input')
+      nameInput.type = 'text'
+      nameInput.className = 'provider-manual-name-input'
+      nameInput.spellcheck = false
+      nameInput.autocomplete = 'off'
+      nameInput.placeholder = 'e.g. GPT-4o'
+      nameField.append(nameSpan, nameInput)
+
+      grid.append(idField, nameField)
+      form.appendChild(grid)
+
+      const errEl = document.createElement('p')
+      errEl.className = `provider-model-error${manualModelError ? '' : ' hidden'}`
+      errEl.textContent = manualModelError
+      form.appendChild(errEl)
+
+      const formActions = document.createElement('div')
+      formActions.className = 'provider-model-form-actions'
+      const submitBtn = document.createElement('button')
+      submitBtn.type = 'button'
+      submitBtn.className = 'primary provider-manual-save'
+      submitBtn.textContent = 'Add model'
+      const cancelBtn = document.createElement('button')
+      cancelBtn.type = 'button'
+      cancelBtn.className = 'secondary provider-manual-cancel'
+      cancelBtn.textContent = 'Cancel'
+      formActions.append(submitBtn, cancelBtn)
+      form.appendChild(formActions)
+
+      const submitManual = () => {
+        void handleAddManualModel(provider.id, idInput.value, nameInput.value)
+      }
+      submitBtn.addEventListener('click', submitManual)
+      cancelBtn.addEventListener('click', () => {
+        openManualModelProviderId = ''
+        manualModelError = ''
+        renderProviders()
+      })
+      for (const input of [idInput, nameInput]) {
+        input.addEventListener('keydown', event => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            submitManual()
+          }
+        })
+      }
+      card.appendChild(form)
+    }
+
+    els.providerList.appendChild(card)
   }
-  renderProviderStatus()
 }
 
-async function refreshModels() {
-  if (!connected) {
-    modelsState = { ...modelsState, loading: false, error: 'Connect to the companion first' }
-    renderProviderStatus()
+async function handleAddProvider() {
+  const result = addProvider(
+    customProviders,
+    {
+      name: els.providerName?.value ?? '',
+      baseUrl: resolveProviderBaseUrl(els.providerBaseUrlPreset?.value ?? PROVIDER_PRESET_OTHER, els.providerBaseUrl.value),
+      apiKey: els.providerApiKey.value,
+    },
+    newProviderId(),
+  )
+  if (!result.ok) {
+    setProviderStatus(result.error, true)
     return
   }
-  if (modelsState.loading) return
-  const baseUrl = (els.settingBaseUrl.value.trim() || DEFAULT_MODEL_BASE_URL)
-  if (!/^https?:\/\//u.test(baseUrl)) {
-    modelsState = { ...modelsState, loading: false, error: 'Base URL must start with http:// or https://' }
-    renderProviderStatus()
+  customProviders = result.providers
+  if (result.replaced) {
+    lastConfiguredKeyByBaseUrl.delete(result.provider.baseUrl)
+  }
+  const saved = await saveProviders()
+  logger.log('provider.add', {
+    baseUrl: result.provider.baseUrl,
+    replaced: result.replaced,
+    count: customProviders.length,
+    saved,
+  }, 'info')
+  setProviderFormOpen(false)
+  renderProviders()
+  renderComposerModel()
+  if (saved) flashSettingsStatus('Saved')
+  else setProviderStatus('Added, but saving to this browser profile failed.', true)
+  if (connected) void scanProviderModels(result.provider, { force: true })
+}
+
+async function handleRemoveProvider(id) {
+  const provider = customProviders.find(item => item.id === id)
+  if (!provider) return
+  const existingCatalog = providerCatalogs.get(provider.baseUrl)
+  if (existingCatalog?.timer) clearTimeout(existingCatalog.timer)
+  providerCatalogs.delete(provider.baseUrl)
+  lastConfiguredKeyByBaseUrl.delete(provider.baseUrl)
+  if (openManualModelProviderId === provider.id) {
+    openManualModelProviderId = ''
+    manualModelError = ''
+  }
+  customProviders = removeProvider(customProviders, provider.id)
+  const saved = await saveProviders()
+  logger.log('provider.remove', {
+    baseUrl: provider.baseUrl,
+    count: customProviders.length,
+    saved,
+  }, 'info')
+  renderProviders()
+  renderComposerModel()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
+  if (saved) flashSettingsStatus('Saved')
+  else setProviderStatus('Removed, but saving to this browser profile failed.', true)
+}
+
+async function handleAddManualModel(providerId, modelId, displayName) {
+  const result = addManualModel(customProviders, providerId, { id: modelId, name: displayName })
+  if (!result.ok) {
+    manualModelError = result.error
+    renderProviders()
     return
   }
-  modelsState = { ...modelsState, baseUrl, loading: true, error: '' }
-  els.refreshModels.disabled = true
-  renderProviderStatus()
-  clearTimeout(modelsTimer)
-  modelsTimer = setTimeout(() => {
-    if (!modelsState.loading) return
-    modelsState = { ...modelsState, loading: false, error: 'Timed out waiting for the companion' }
-    els.refreshModels.disabled = false
-    renderProviderStatus()
+  customProviders = result.providers
+  openManualModelProviderId = ''
+  manualModelError = ''
+  const saved = await saveProviders()
+  logger.log('provider.manual_model.add', {
+    modelId: result.model.id,
+    replaced: result.replaced,
+    saved,
+  }, 'info')
+  renderProviders()
+  renderComposerModel()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
+  if (saved) flashSettingsStatus('Saved')
+}
+
+async function handleRemoveManualModel(providerId, modelId) {
+  customProviders = removeManualModel(customProviders, providerId, modelId)
+  const saved = await saveProviders()
+  logger.log('provider.manual_model.remove', { modelId, saved }, 'info')
+  renderProviders()
+  renderComposerModel()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
+  if (saved) flashSettingsStatus('Saved')
+}
+
+async function scanProviderModels(provider, { force = false } = {}) {
+  const baseUrl = normalizeProviderBaseUrl(provider?.baseUrl)
+  if (!baseUrl || !connected) return
+  const prev = providerCatalogs.get(baseUrl)
+  if (!force && prev && (prev.loading || (prev.fetchedAt > 0 && Date.now() - prev.fetchedAt < 5 * 60 * 1000))) {
+    return
+  }
+  if (prev?.timer) clearTimeout(prev.timer)
+  const timer = setTimeout(() => {
+    const current = providerCatalogs.get(baseUrl)
+    if (!current || !current.loading) return
+    providerCatalogs.set(baseUrl, {
+      ...current,
+      loading: false,
+      error: 'Timed out waiting for model list',
+      timer: null,
+    })
+    renderProviders()
+    if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
   }, 30_000)
-  const sent = sendFrame({ v: PROTOCOL_VERSION, type: 'llm.models', baseUrl })
+  providerCatalogs.set(baseUrl, {
+    models: prev?.models ?? [],
+    loading: true,
+    error: '',
+    fetchedAt: prev?.fetchedAt ?? 0,
+    timer,
+  })
+  renderProviders()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
+  const sent = sendFrame({
+    v: PROTOCOL_VERSION,
+    type: 'llm.models',
+    baseUrl,
+    apiKey: provider.apiKey,
+    force,
+  })
   if (!sent) {
-    clearTimeout(modelsTimer)
-    els.refreshModels.disabled = false
-    modelsState = { ...modelsState, loading: false, error: 'Not connected to the companion' }
-    renderProviderStatus()
+    clearTimeout(timer)
+    providerCatalogs.set(baseUrl, {
+      models: prev?.models ?? [],
+      loading: false,
+      error: 'Not connected to companion',
+      fetchedAt: prev?.fetchedAt ?? 0,
+      timer: null,
+    })
+    renderProviders()
+    if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
     return
   }
   logger.log('llm.models.request', { baseUrl }, 'info')
 }
 
+async function scanAllProviders({ force = false } = {}) {
+  if (!connected) return
+  for (const provider of customProviders) {
+    void scanProviderModels(provider, { force })
+  }
+}
+
 /** @param {Record<string, any>} frame */
 function handleModelsResult(frame) {
-  clearTimeout(modelsTimer)
-  els.refreshModels.disabled = false
-  if (frame.ok !== true) {
-    modelsState = { ...modelsState, loading: false, error: String(frame.error ?? 'model list request failed') }
-    renderProviderStatus()
-    logger.log('llm.models.result', { ok: false, error: frame.error }, 'error')
+  const frameBaseUrl = normalizeProviderBaseUrl(frame.baseUrl)
+  if (!frameBaseUrl) return
+  const prev = providerCatalogs.get(frameBaseUrl)
+  if (prev?.timer) clearTimeout(prev.timer)
+  if (!findProviderByBaseUrl(customProviders, frameBaseUrl)) {
+    providerCatalogs.delete(frameBaseUrl)
     return
   }
-  modelsState = {
-    baseUrl: typeof frame.baseUrl === 'string' ? frame.baseUrl : els.settingBaseUrl.value.trim(),
-    models: Array.isArray(frame.models) ? frame.models : [],
+  if (frame.ok !== true) {
+    const error = String(frame.error ?? 'model list request failed')
+    providerCatalogs.set(frameBaseUrl, {
+      models: prev?.models ?? [],
+      loading: false,
+      error,
+      fetchedAt: prev?.fetchedAt ?? 0,
+      timer: null,
+    })
+    renderProviders()
+    if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
+    logger.log('llm.models.result', { ok: false, baseUrl: frameBaseUrl, error: frame.error }, 'error')
+    return
+  }
+  const models = Array.isArray(frame.models) ? frame.models : []
+  providerCatalogs.set(frameBaseUrl, {
+    models,
     loading: false,
     error: '',
-  }
-  fillModelOptions()
-  renderProviderStatus()
+    fetchedAt: Date.now(),
+    timer: null,
+  })
+  renderProviders()
+  renderComposerModel()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
   renderLifetimeUsage()
-  logger.log('llm.models.result', { ok: true, count: modelsState.models.length, baseUrl: modelsState.baseUrl }, 'info')
+  logger.log('llm.models.result', { ok: true, count: models.length, baseUrl: frameBaseUrl }, 'info')
 }
 
 /** @param {Record<string, any>} frame */
 function handleLlmConfigured(frame) {
   pendingLlmConfig = null
   inFlightLlmConfig = null
+  const configuredCreds = inFlightConfigureCredentials
+  inFlightConfigureCredentials = null
   setBusy(false)
   if (frame.llm && typeof frame.llm === 'object') llmState = { ...llmState, ...frame.llm }
   if (frame.credentials && typeof frame.credentials === 'object') credentialState = { ...credentialState, ...frame.credentials }
   if (llmState.baseUrl) {
     settings.modelBaseUrl = llmState.baseUrl
-    els.settingBaseUrl.value = llmState.baseUrl
   }
   if (llmState.model?.id) {
     settings.modelId = llmState.model.id
-    els.settingModel.value = llmState.model.id
     els.sessionInfo.dataset.model = llmState.model.id
   }
   if (llmState.reasoningEffort) {
     settings.reasoningEffort = llmState.reasoningEffort
-    setEffortSelection(llmState.reasoningEffort)
   }
-  renderEffortStatus()
   if (frame.dsh?.state) dshState = frame.dsh.state
-  renderProviderStatus()
+  renderProviders()
+  renderComposerModel()
+  if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
   renderLifetimeUsage()
   if (frame.ok === true) {
+    if (configuredCreds?.baseUrl && configuredCreds?.apiKey) {
+      lastConfiguredKeyByBaseUrl.set(configuredCreds.baseUrl, configuredCreds.apiKey)
+    }
     hideBanner()
     void saveSettings()
-    const name = llmState.model?.name ?? llmState.model?.id ?? 'model'
+    const activeEntry = activeComposerEntry()
+    const name = activeEntry?.displayName ?? llmState.model?.name ?? llmState.model?.id ?? 'model'
     setActivityPhase('Ready', 'online')
-    toast(`OpenRouter ready: ${name}`)
+    toast(`Provider ready: ${name}`)
     logger.log('llm.configured', {
       ok: true,
       model: llmState.model?.id,
@@ -1798,10 +2276,10 @@ function handleLlmConfigured(frame) {
     if (dshState === 'error') showBanner(`DSH error: ${frame.dsh?.message ?? 'unknown'}`, 'Open settings', openSettings)
   } else {
     const message = String(frame.error ?? 'configuration failed')
-    pushActivity('error', 'error', `OpenRouter setup failed: ${message}`)
+    pushActivity('error', 'error', `Provider setup failed: ${message}`)
     setActivityPhase('Model setup failed', 'error')
-    toast(`OpenRouter setup failed: ${message}`)
-    showBanner(`OpenRouter setup failed: ${message}`, 'Open settings', openSettings)
+    toast(`Provider setup failed: ${message}`)
+    showBanner(`Provider setup failed: ${message}`, 'Open settings', openSettings)
     logger.log('llm.configured', { ok: false, error: message }, 'error')
     setStatus('error', 'Model setup failed')
   }
@@ -1815,7 +2293,7 @@ function handleLlmConfigured(frame) {
  */
 let inFlightLlmConfig = null
 
-/** @param {{baseUrl: string, model: string, remember: boolean, apiKey?: string} | null} update */
+/** @param {{baseUrl: string, model: string, remember: boolean, apiKey?: string, reasoningEffort?: string, manual?: boolean, displayName?: string} | null} update */
 function sendLlmConfigure(update) {
   if (!update) {
     refreshStatus()
@@ -1827,6 +2305,8 @@ function sendLlmConfigure(update) {
     update.remember,
     update.reasoningEffort ?? null,
     Boolean(update.apiKey),
+    update.manual === true,
+    update.displayName ?? null,
   ])
   if (inFlightLlmConfig === signature) {
     logger.log('llm.configure.request.deduped', { model: update.model }, 'info')
@@ -1837,7 +2317,7 @@ function sendLlmConfigure(update) {
     return
   }
   setBusy(true, { stoppable: false })
-  setStatus('busy', 'Configuring OpenRouter…')
+  setStatus('busy', 'Configuring provider…')
   pendingLlmConfig = update
   const frame = {
     v: PROTOCOL_VERSION,
@@ -1845,7 +2325,9 @@ function sendLlmConfigure(update) {
     baseUrl: update.baseUrl,
     model: update.model,
     remember: update.remember,
-    ...update.reasoningEffort === undefined ? {} : { reasoningEffort: update.reasoningEffort },
+    ...(update.reasoningEffort === undefined ? {} : { reasoningEffort: update.reasoningEffort }),
+    ...(update.manual === true ? { manual: true } : {}),
+    ...(typeof update.displayName === 'string' && update.displayName.length > 0 ? { displayName: update.displayName } : {}),
   }
   if (update.apiKey) frame.apiKey = update.apiKey
   const sent = sendFrame(frame)
@@ -1855,30 +2337,23 @@ function sendLlmConfigure(update) {
     return
   }
   inFlightLlmConfig = signature
+  inFlightConfigureCredentials = update.apiKey
+    ? { baseUrl: normalizeProviderBaseUrl(update.baseUrl) ?? update.baseUrl, apiKey: update.apiKey }
+    : null
   logger.log('llm.configure.request', {
     baseUrl: update.baseUrl,
     model: update.model,
     keyUpdated: Boolean(update.apiKey),
     keyLength: update.apiKey?.length ?? 0,
     remember: update.remember,
+    manual: update.manual === true,
   }, 'info')
-  toast('Applying OpenRouter settings…')
-}
-
-function syncProviderInputs() {
-  if (llmState.baseUrl) els.settingBaseUrl.value = llmState.baseUrl
-  if (llmState.model?.id) els.settingModel.value = llmState.model.id
-  renderProviderStatus()
-}
-
-function setUsageMetric(element, value) {
-  element.textContent = formatCompactTokenCount(value)
-  element.title = `${value.toLocaleString('en-US')} tokens`
+  toast('Applying provider settings…')
 }
 
 function activeModelPricing() {
-  const baseId = stripNitroSuffix(llmState.model?.id)
-  const catalogModel = modelsState.models.find(item => item.id === llmState.model?.id || (baseId && item.id === baseId))
+  const baseUrl = normalizeProviderBaseUrl(llmState.baseUrl)
+  const catalogModel = baseUrl ? findCatalogModel(baseUrl, llmState.model?.id) : undefined
   const catalogPricing = catalogModel?.pricing
   if (catalogPricing && (Number.isFinite(Number(catalogPricing.prompt)) || Number.isFinite(Number(catalogPricing.completion)))) {
     return catalogPricing
@@ -1888,37 +2363,39 @@ function activeModelPricing() {
 
 function renderLifetimeUsage() {
   const usage = lifetimeUsage
-  const segments = lifetimeUsageSegments(usage)
   els.usageCard.dataset.state = usage.turns > 0 ? 'active' : 'empty'
-  els.settingsUsageTurns.textContent = `${usage.turns.toLocaleString('en-US')} ${usage.turns === 1 ? 'turn' : 'turns'}`
   els.settingsUsageTotal.textContent = formatCompactTokenCount(usage.totalTokens)
-  els.settingsUsageTotal.title = `${usage.totalTokens.toLocaleString('en-US')} total agent tokens`
+  els.settingsUsageTotal.title = `${usage.totalTokens.toLocaleString('en-US')} total agent tokens (input: ${usage.inputTokens.toLocaleString('en-US')}, output: ${usage.outputTokens.toLocaleString('en-US')}, cache read: ${usage.cacheReadTokens.toLocaleString('en-US')}, cache write: ${usage.cacheWriteTokens.toLocaleString('en-US')})`
   if (els.settingsUsageCost) {
     const resolved = resolveLifetimeCost(usage, activeModelPricing())
     els.settingsUsageCost.textContent = `${resolved.estimated && resolved.costUsd > 0 ? '~' : ''}${formatUsdCost(resolved.costUsd)}`
     if (resolved.estimated && resolved.costUsd > 0) {
       els.settingsUsageCost.title = `Estimated from token counts using current model rates: $${resolved.costUsd.toFixed(6)} USD`
     } else if (resolved.costUsd > 0) {
-      els.settingsUsageCost.title = `Estimated total cost: $${resolved.costUsd.toFixed(6)} USD (OpenRouter model rates)`
+      els.settingsUsageCost.title = `Estimated total cost: $${resolved.costUsd.toFixed(6)} USD`
     } else if (usage.totalTokens > 0 && !resolved.hasRates) {
       els.settingsUsageCost.title = 'Select or load a model with pricing to estimate token cost'
     } else {
       els.settingsUsageCost.title = 'Estimated total cost: $0.00 USD'
     }
   }
-  setUsageMetric(els.settingsUsageInput, usage.inputTokens)
-  setUsageMetric(els.settingsUsageCacheRead, usage.cacheReadTokens)
-  setUsageMetric(els.settingsUsageCacheWrite, usage.cacheWriteTokens)
-  setUsageMetric(els.settingsUsageOutput, usage.outputTokens)
-  for (const segment of segments) {
-    const element = els.settingsUsageBar.querySelector(`[data-usage-segment="${segment.key}"]`)
-    element.style.width = `${segment.percent}%`
+  if (els.settingsUsageRatio) {
+    els.settingsUsageRatio.textContent = formatTokenRatio(usage)
+    const cacheTotal = usage.cacheReadTokens + usage.cacheWriteTokens
+    els.settingsUsageRatio.title = usage.totalTokens === 0
+      ? 'No token breakdown recorded yet'
+      : `Input ${usage.inputTokens.toLocaleString('en-US')} · Output ${usage.outputTokens.toLocaleString('en-US')} · Cache ${cacheTotal.toLocaleString('en-US')}`
   }
-  els.settingsUsageBar.setAttribute('aria-label', usage.totalTokens === 0
-    ? 'No agent token usage recorded'
-    : `${usage.totalTokens.toLocaleString('en-US')} total agent tokens. ${segments.map(segment => `${segment.label}: ${segment.value.toLocaleString('en-US')}`).join('. ')}`)
-  els.settingsUsageReasoningRow.classList.toggle('hidden', usage.reasoningTokens === 0)
-  setUsageMetric(els.settingsUsageReasoning, usage.reasoningTokens)
+  if (els.settingsUsageDuration) {
+    els.settingsUsageDuration.textContent = formatLifetimeDuration(usage.totalDurationMs)
+    els.settingsUsageDuration.title = `Total time running: ${formatLifetimeDurationLong(usage.totalDurationMs)}`
+  }
+  els.settingsUsageTurns.textContent = usage.turns.toLocaleString('en-US')
+  els.settingsUsageTurns.title = `${usage.turns.toLocaleString('en-US')} ${usage.turns === 1 ? 'turn' : 'turns'}`
+  if (els.settingsUsageLongest) {
+    els.settingsUsageLongest.textContent = formatLifetimeDuration(usage.longestRunMs)
+    els.settingsUsageLongest.title = `Longest run: ${formatLifetimeDurationLong(usage.longestRunMs)}`
+  }
   if (usage.turns === 0) {
     els.settingsUsageSince.textContent = 'Your first recorded turn will appear here. Restarts and updates preserve this history.'
     els.settingsUsageSince.removeAttribute('title')
@@ -1971,39 +2448,42 @@ function openSettings() {
   renderLifetimeUsage()
   if (els.settingsAdvanced) els.settingsAdvanced.open = !settings.token || authFailed
   if (els.settingsDebugLog) els.settingsDebugLog.open = false
-  if (els.settingsStatus) els.settingsStatus.textContent = ''
+  if (els.settingsStatus) {
+    els.settingsStatus.textContent = ''
+    els.settingsStatus.classList.remove('error')
+  }
   clearTimeout(settingsStatusTimer)
   settingsStatusTimer = null
-  els.settingApiKey.value = ''
-  els.settingBaseUrl.value = llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL
-  els.settingModel.value = llmState.model?.id || settings.modelId || ''
-  els.settingRememberKey.checked = true
+  openManualModelProviderId = ''
+  manualModelError = ''
+  setProviderFormOpen(false)
+  renderProviders()
   els.settingConfirmIrreversible.checked = companionSettings.confirmIrreversible
   if (els.settingWatchAutoSteer) els.settingWatchAutoSteer.checked = companionSettings.watchAutoSteer !== false
   if (els.settingDiaryAutoSuggest) els.settingDiaryAutoSuggest.checked = companionSettings.diaryAutoSuggest !== false
-  setEffortSelection(llmState.reasoningEffort ?? 'auto')
-  renderProviderStatus()
   els.settingsModal.classList.remove('hidden')
-  // Lifetime usage sits at the very top of Settings. On an already-configured
-  // setup, focus without scrolling so scrollTop stays 0 and the usage card is visible.
+  // Stats sits at the very top of Settings. On an already-configured setup,
+  // focus without scrolling so scrollTop stays 0 and Stats remains visible.
   setTimeout(() => {
     if (!settings.token || authFailed) {
       els.settingToken.focus()
-    } else if (!credentialState.configured || !llmState.model) {
-      els.settingApiKey.focus()
+    } else if (customProviders.length === 0) {
+      els.providerAdd?.focus({ preventScroll: true })
+      els.settingsBody.scrollTo({ top: 0, behavior: 'instant' })
     } else {
-      els.settingApiKey.focus({ preventScroll: true })
+      els.settingsClose.focus({ preventScroll: true })
       els.settingsBody.scrollTo({ top: 0, behavior: 'instant' })
     }
   }, 10)
-  if (connected && (modelsState.models.length === 0 || modelsState.baseUrl !== els.settingBaseUrl.value.trim())) {
-    void refreshModels()
-  } else if (modelsState.models.length > 0) {
-    fillModelOptions()
-  }
+  if (connected) void scanAllProviders()
 }
 
 function closeSettings() {
+  if (settingsAutosaveTimer !== null) {
+    clearTimeout(settingsAutosaveTimer)
+    settingsAutosaveTimer = null
+    autosaveAdvancedSettings({ showEmptyTokenError: false })
+  }
   const hadFocus = els.settingsModal.contains(document.activeElement)
   els.settingsModal.classList.add('hidden')
   if (hadFocus) els.input.focus({ preventScroll: true })
@@ -2383,8 +2863,16 @@ function connect() {
     setActivity(false)
     setActivityPhase(closed.phase, 'offline')
     finalizeStreamActivity()
-    els.refreshModels.disabled = false
-    if (modelsState.loading) modelsState = { ...modelsState, loading: false, error: 'Companion disconnected' }
+    for (const [baseUrl, catalog] of providerCatalogs.entries()) {
+      clearTimeout(catalog.timer)
+      if (catalog.loading) {
+        providerCatalogs.set(baseUrl, { ...catalog, loading: false, error: 'Companion disconnected', timer: null })
+      } else if (catalog.timer) {
+        providerCatalogs.set(baseUrl, { ...catalog, timer: null })
+      }
+    }
+    if (!els.settingsModal.classList.contains('hidden')) renderProviders()
+    if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
     logger.log('bridge.closed', { code: event.code, reason: event.reason, wasAuthFailure: event.code === 4001 }, event.code === 4001 ? 'warn' : 'info')
     logger.setReady(false)
     setDiaryBusy(false)
@@ -3752,7 +4240,6 @@ function handleFrame(frame) {
       }
       if (!els.settingsModal.classList.contains('hidden')) {
         renderSettingsAbout()
-        if (connected && modelsState.models.length === 0) void refreshModels()
       }
       if (!els.diaryModal.classList.contains('hidden')) renderDiaryModal()
       return
@@ -3764,6 +4251,8 @@ function handleFrame(frame) {
       if (typeof frame.companion === 'string') companionVersion = frame.companion
       if (frame.llm && typeof frame.llm === 'object') llmState = { ...llmState, ...frame.llm }
       if (frame.credentials && typeof frame.credentials === 'object') credentialState = { ...credentialState, ...frame.credentials }
+      renderProviders()
+      renderComposerModel()
       if (frame.settings && typeof frame.settings === 'object') {
         companionSettings = {
           confirmIrreversible: frame.settings.confirmIrreversible === true,
@@ -3807,25 +4296,29 @@ function handleFrame(frame) {
         runId: frame.log?.runId,
         logPath: frame.log?.path,
       }, 'info')
-      if (!llmState.model || !credentialState.configured) setActivityPhase('Setup needed', 'error')
+      if (customProviders.length === 0) setActivityPhase('Setup needed', 'error')
+      else if (!llmState.model || !appliedProvider()) setActivityPhase('Choose model', 'idle')
       else if (dshState === 'ready') setActivityPhase('Ready', 'online')
       else if (dshState === 'error') setActivityPhase('Model setup failed', 'error')
-      renderProviderStatus()
+      renderProviders()
+      renderComposerModel()
       if (!els.settingsModal.classList.contains('hidden')) {
-        syncProviderInputs()
-        if (connected && modelsState.models.length === 0 && !modelsState.loading) void refreshModels()
         if (connected && els.settingsDebugLog?.open) sendFrame({ v: PROTOCOL_VERSION, type: 'log.stats' })
       }
-      if (!setupPrompted && (!llmState.model || !credentialState.configured)) {
+      if (connected) void scanAllProviders()
+      if (!setupPrompted && customProviders.length === 0) {
         setupPrompted = true
-        showBanner('Enter your OpenRouter API key and select a model to start.', 'Open settings', openSettings)
+        showBanner('Add a provider in Settings to start.', 'Open settings', openSettings)
         openSettings()
+      } else if (!setupPrompted && (!llmState.model || !appliedProvider())) {
+        setupPrompted = true
+        showBanner('Choose a model to start.', 'Choose model', openModelMenu)
       }
       if (dshState === 'error') {
         showBanner(`DSH failed to start: ${frame.dsh?.message ?? 'unknown error'}`, 'Open settings', openSettings)
       } else if (dshState === 'disabled') {
         showBanner('DSH is disabled (companion started with --no-dsh).', 'Reconnect', () => connect())
-      } else {
+      } else if (customProviders.length > 0 && llmState.model && appliedProvider()) {
         hideBanner()
       }
       // A reconnect after a dropped bridge must not revive a stale /new draft.
@@ -4856,6 +5349,7 @@ function startInteractiveAuraLoop() {
 }
 
 function handleComposerAuraPointer(event) {
+  if (els.modelMenu?.contains(event.target)) return
   const shell = els.composerShell
   if (!shell) return
   const rect = shell.getBoundingClientRect()
@@ -5243,9 +5737,14 @@ function dispatchMessage(item) {
     showBanner('Not connected to the companion. Start it with npm run dev and reconnect.', 'Reconnect', () => connect())
     return false
   }
-  if (!llmState.model || !credentialState.configured) {
-    showBanner('Enter your OpenRouter API key and select a model before asking.', 'Open settings', openSettings)
+  if (customProviders.length === 0) {
+    showBanner('Add a provider in Settings before asking.', 'Open settings', openSettings)
     openSettings()
+    return false
+  }
+  if (!llmState.model || !appliedProvider()) {
+    showBanner('Choose a model before asking.', 'Choose model', openModelMenu)
+    openModelMenu()
     return false
   }
   clearTimeout(stopTimer)
@@ -5379,9 +5878,14 @@ function sendMessage() {
     showBanner('Not connected to the companion. Start it with npm run dev and reconnect.', 'Reconnect', () => connect())
     return
   }
-  if (!llmState.model || !credentialState.configured) {
-    showBanner('Enter your OpenRouter API key and select a model before asking.', 'Open settings', openSettings)
+  if (customProviders.length === 0) {
+    showBanner('Add a provider in Settings before asking.', 'Open settings', openSettings)
     openSettings()
+    return
+  }
+  if (!llmState.model || !appliedProvider()) {
+    showBanner('Choose a model before asking.', 'Choose model', openModelMenu)
+    openModelMenu()
     return
   }
   if (busy) {
@@ -6415,14 +6919,78 @@ async function copyText(text) {
 /* events                                                              */
 /* ------------------------------------------------------------------ */
 
-function flashSettingsStatus(text) {
+function flashSettingsStatus(text, isError = false) {
   if (!els.settingsStatus) return
   els.settingsStatus.textContent = text
+  els.settingsStatus.classList.toggle('error', isError)
   clearTimeout(settingsStatusTimer)
   settingsStatusTimer = setTimeout(() => {
-    if (els.settingsStatus) els.settingsStatus.textContent = ''
+    if (els.settingsStatus) {
+      els.settingsStatus.textContent = ''
+      els.settingsStatus.classList.remove('error')
+    }
     settingsStatusTimer = null
   }, 1_800)
+}
+
+function autosaveAdvancedSettings({ showEmptyTokenError = true } = {}) {
+  const url = els.settingUrl.value.trim()
+  const token = els.settingToken.value.trim()
+  const width = Number(els.settingWidth.value)
+  const quality = Number(els.settingQuality.value)
+  if (!/^wss?:\/\//u.test(url)) {
+    flashSettingsStatus('Bridge URL must start with ws:// or wss://', true)
+    return false
+  }
+  if (token.length === 0) {
+    if (showEmptyTokenError) flashSettingsStatus('Paste the pairing token printed by npm run dev', true)
+    return false
+  }
+  if (!Number.isFinite(width) || width < 640 || width > 2048) {
+    flashSettingsStatus('Capture width must be 640–2048', true)
+    return false
+  }
+  if (!Number.isFinite(quality) || quality < 40 || quality > 90) {
+    flashSettingsStatus('JPEG quality must be 40–90', true)
+    return false
+  }
+  const roundedWidth = Math.round(width)
+  const roundedQuality = Math.round(quality)
+  const reconnectNeeded = settings.bridgeUrl !== url || settings.token !== token
+  if (!reconnectNeeded && settings.captureWidth === roundedWidth && settings.quality === roundedQuality) {
+    return true
+  }
+  if (reconnectNeeded && busy) {
+    flashSettingsStatus('Finish the current turn before reconnecting', true)
+    return false
+  }
+  settings = {
+    ...settings,
+    bridgeUrl: url,
+    token,
+    captureWidth: roundedWidth,
+    quality: roundedQuality,
+  }
+  logger.log('settings.autosave', {
+    bridgeUrl: url,
+    captureWidth: settings.captureWidth,
+    quality: settings.quality,
+    tokenLength: token.length,
+    reconnectNeeded,
+  }, 'info')
+  logger.setContext(clientContext())
+  void saveSettings()
+  flashSettingsStatus('Saved')
+  if (reconnectNeeded || !connected) connect()
+  return true
+}
+
+function scheduleAdvancedAutosave() {
+  clearTimeout(settingsAutosaveTimer)
+  settingsAutosaveTimer = setTimeout(() => {
+    settingsAutosaveTimer = null
+    autosaveAdvancedSettings({ showEmptyTokenError: false })
+  }, 450)
 }
 
 function syncCompanionToggle(key, value) {
@@ -6449,128 +7017,49 @@ els.settingAutoCapture.addEventListener('change', () => {
   void saveSettings()
   flashSettingsStatus('Saved')
 })
-els.settingVerboseActivity?.addEventListener('change', () => {
-  settings = { ...settings, verboseActivity: els.settingVerboseActivity.checked }
+els.settingVerboseActivity?.addEventListener('click', event => {
+  const button = event.target.closest('[data-verbose]')
+  if (!button) return
+  const verbose = button.dataset.verbose === 'true'
+  if (verbose === isVerboseActivity()) return
+  settings = { ...settings, verboseActivity: verbose }
   applyVerboseActivityMode()
   void saveSettings()
   flashSettingsStatus('Saved')
 })
+for (const input of [els.settingUrl, els.settingToken, els.settingWidth, els.settingQuality]) {
+  input?.addEventListener('input', scheduleAdvancedAutosave)
+  input?.addEventListener('change', () => {
+    clearTimeout(settingsAutosaveTimer)
+    settingsAutosaveTimer = null
+    autosaveAdvancedSettings({ showEmptyTokenError: true })
+  })
+}
 
-els.settingsSave.addEventListener('click', () => {
-  const url = els.settingUrl.value.trim()
-  const token = els.settingToken.value.trim()
-  const apiKey = els.settingApiKey.value.trim()
-  const baseUrl = (els.settingBaseUrl.value.trim() || DEFAULT_MODEL_BASE_URL).replace(/\/+$/u, '')
-  const model = els.settingModel.value.trim()
-  const remember = els.settingRememberKey.checked
-  const reasoningEffort = settingsDraftEffort
-  const width = Number(els.settingWidth.value)
-  const quality = Number(els.settingQuality.value)
-  if (!/^wss?:\/\//u.test(url)) {
-    if (els.settingsAdvanced) els.settingsAdvanced.open = true
-    toast('Bridge URL must start with ws:// or wss://')
-    return
-  }
-  if (token.length === 0) {
-    if (els.settingsAdvanced) els.settingsAdvanced.open = true
-    toast('Paste the pairing token printed by npm run dev')
-    return
-  }
-  if (!/^https?:\/\//u.test(baseUrl)) {
-    if (els.settingsAdvanced) els.settingsAdvanced.open = true
-    toast('Model base URL must start with http:// or https://')
-    return
-  }
-  if (model.length === 0) {
-    toast('Select an OpenRouter model (click Refresh if the list is empty)')
-    return
-  }
-  if (apiKey.length === 0 && !credentialState.configured) {
-    toast('Enter your OpenRouter API key')
-    return
-  }
-  if (!Number.isFinite(width) || width < 640 || width > 2048) {
-    if (els.settingsAdvanced) els.settingsAdvanced.open = true
-    toast('Capture width must be between 640 and 2048')
-    return
-  }
-  if (!Number.isFinite(quality) || quality < 40 || quality > 90) {
-    if (els.settingsAdvanced) els.settingsAdvanced.open = true
-    toast('JPEG quality must be between 40 and 90')
-    return
-  }
-  const reconnectNeeded = settings.bridgeUrl !== url || settings.token !== token
-  const modelChanged = model !== (llmState.model?.id ?? '') || baseUrl !== (llmState.baseUrl ?? settings.modelBaseUrl)
-  const effortChanged = reasoningEffort !== (llmState.reasoningEffort ?? 'auto')
-  const llmUpdate = (modelChanged || effortChanged || apiKey.length > 0)
-    ? { baseUrl, model, remember, reasoningEffort, ...(apiKey.length > 0 ? { apiKey } : {}) }
-    : null
-  // Reconfiguring the provider mid-turn flips the panel into a non-stoppable
-  // "Configuring…" state and then reports idle when llm.configured lands, while
-  // the turn keeps streaming. Keep the live turn in charge instead.
-  if (busy && (llmUpdate !== null || reconnectNeeded)) {
-    toast('Wait for the current turn to finish before changing the connection, model, or key')
-    return
-  }
-
-  settings = {
-    ...settings,
-    bridgeUrl: url,
-    token,
-    captureWidth: Math.round(width),
-    quality: Math.round(quality),
-    autoCapture: els.settingAutoCapture.checked,
-    verboseActivity: els.settingVerboseActivity ? els.settingVerboseActivity.checked : isVerboseActivity(),
-    modelBaseUrl: baseUrl,
-    modelId: model,
-  }
-  applyVerboseActivityMode()
-  logger.log('settings.save', {
-    bridgeUrl: url,
-    captureWidth: settings.captureWidth,
-    quality: settings.quality,
-    autoCapture: settings.autoCapture,
-    tokenLength: token.length,
-    modelBaseUrl: baseUrl,
-    modelId: model,
-    reasoningEffort,
-    apiKeyUpdated: apiKey.length > 0,
-    apiKeyLength: apiKey.length,
-    remember,
-    reconnectNeeded,
-  }, 'info')
-  logger.setContext(clientContext())
-  void saveSettings()
-  els.settingApiKey.value = ''
-  closeSettings()
-  // Behavior settings live in the companion, not in local storage.
-  const confirmChanged = els.settingConfirmIrreversible.checked !== (sentCompanionSettings.confirmIrreversible ?? companionSettings.confirmIrreversible)
-  const watchAutoSteerChecked = els.settingWatchAutoSteer ? els.settingWatchAutoSteer.checked : companionSettings.watchAutoSteer
-  const watchSteerChanged = watchAutoSteerChecked !== (sentCompanionSettings.watchAutoSteer ?? companionSettings.watchAutoSteer)
-  const diaryAutoSuggestChecked = els.settingDiaryAutoSuggest ? els.settingDiaryAutoSuggest.checked : companionSettings.diaryAutoSuggest
-  const diaryAutoSuggestChanged = diaryAutoSuggestChecked !== (sentCompanionSettings.diaryAutoSuggest ?? companionSettings.diaryAutoSuggest)
-  if (confirmChanged || watchSteerChanged || diaryAutoSuggestChanged) {
-    if (connected) {
-      sendFrame({
-        v: PROTOCOL_VERSION,
-        type: 'settings.update',
-        ...(confirmChanged ? { confirmIrreversible: els.settingConfirmIrreversible.checked } : {}),
-        ...(watchSteerChanged ? { watchAutoSteer: watchAutoSteerChecked } : {}),
-        ...(diaryAutoSuggestChanged ? { diaryAutoSuggest: diaryAutoSuggestChecked } : {}),
-      })
-    } else {
-      toast('Connect to the companion to change behavior settings')
-    }
-  }
-  if (reconnectNeeded || !connected) {
-    pendingLlmConfig = llmUpdate
-    connect()
-  } else if (llmUpdate) {
-    sendLlmConfigure(llmUpdate)
-  } else {
-    refreshStatus()
-  }
+populateProviderPresets()
+els.providerBaseUrlPreset?.addEventListener('change', () => {
+  syncProviderBaseUrlField({ focusCustom: true })
 })
+els.providerAdd?.addEventListener('click', () => {
+  if (!els.providerForm) return
+  setProviderFormOpen(els.providerForm.classList.contains('hidden'))
+  if (els.providerForm.classList.contains('hidden')) renderProviders()
+})
+els.providerCancel?.addEventListener('click', () => {
+  setProviderFormOpen(false)
+  renderProviders()
+})
+els.providerSave?.addEventListener('click', () => {
+  void handleAddProvider()
+})
+for (const input of [els.providerName, els.providerBaseUrl, els.providerApiKey]) {
+  input?.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      void handleAddProvider()
+    }
+  })
+}
 
 els.testCapture.addEventListener('click', async () => {
   clearToast()
@@ -6723,32 +7212,6 @@ els.diaryClearSuppressed.addEventListener('click', () => {
 els.logExport.addEventListener('click', exportLog)
 els.logCopySummary.addEventListener('click', copySummary)
 els.logCopyPath.addEventListener('click', copyLogPath)
-els.refreshModels.addEventListener('click', () => { void refreshModels() })
-els.settingBaseUrl.addEventListener('change', () => {
-  if (connected) void refreshModels()
-})
-els.settingModel.addEventListener('input', () => {
-  fillModelOptions()
-  els.modelOptions.classList.remove('hidden')
-})
-els.settingModel.addEventListener('focus', () => {
-  els.settingModel.select()
-  fillModelOptions()
-  els.modelOptions.classList.remove('hidden')
-})
-els.settingModel.addEventListener('keydown', event => {
-  if (event.key === 'Enter') {
-    const first = els.modelOptions.querySelector('.model-option')
-    if (first && !els.modelOptions.classList.contains('hidden')) {
-      event.preventDefault()
-      first.click()
-    }
-  }
-})
-els.settingEffort.addEventListener('click', event => {
-  const button = event.target.closest('[data-effort]')
-  if (button) setEffortSelection(button.dataset.effort)
-})
 els.history.addEventListener('click', openHistory)
 els.recentSessionsAll.addEventListener('click', openHistory)
 els.historyClose.addEventListener('click', closeHistory)
@@ -6761,6 +7224,12 @@ els.composerModel.addEventListener('click', () => {
   if (els.modelMenu.classList.contains('hidden')) openModelMenu()
   else closeModelMenu()
 })
+els.modelMenuClose?.addEventListener('click', () => closeModelMenu({ focusComposer: true }))
+els.modelEffortToggle?.addEventListener('click', () => {
+  if (els.modelEffortToggle.disabled) return
+  modelEffortOpen = !modelEffortOpen
+  syncModelEffortPanelVisibility()
+})
 if (els.composerNitro) {
   els.composerNitro.addEventListener('click', () => {
     if (busy || !canToggleNitro(llmState.model)) return
@@ -6768,11 +7237,23 @@ if (els.composerNitro) {
     const currentId = llmState.model.id
     const baseId = stripNitroSuffix(currentId)
     const nextModel = isNitroModelId(currentId) ? baseId : `${baseId}:nitro`
+    const provider = appliedProvider()
+    if (!provider) {
+      toast('Add a provider in Settings before changing routing')
+      return
+    }
+    const activeManual = provider.manualModels?.find(item => item.id === currentId || (baseId && item.id === baseId))
+    const needsKey = lastConfiguredKeyByBaseUrl.get(provider.baseUrl) !== provider.apiKey
+      || !credentialState.configured
     sendLlmConfigure({
-      baseUrl: llmState.baseUrl || settings.modelBaseUrl || DEFAULT_MODEL_BASE_URL,
+      baseUrl: provider.baseUrl,
       model: nextModel,
       remember: true,
       reasoningEffort: llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto',
+      ...(needsKey ? { apiKey: provider.apiKey } : {}),
+      ...(activeManual || llmState.model?.manual
+        ? { manual: true, displayName: activeManual?.name ?? llmState.model?.name }
+        : {}),
     })
   })
 }
@@ -6822,7 +7303,6 @@ document.addEventListener('click', event => {
   if (outsideModelMenu && !els.modelMenu.classList.contains('hidden')) {
     closeModelMenu({ focusComposer: true })
   }
-  if (!event.target.closest('.model-field')) els.modelOptions.classList.add('hidden')
   if (slashMenuOpen && !els.slashMenu.contains(event.target) && event.target !== els.input) closeSlashMenu()
 })
 els.imageClose.addEventListener('click', closeImage)
@@ -6955,7 +7435,6 @@ document.addEventListener('keydown', event => {
       dismissDisclaimer()
     } else if (slashMenuOpen) closeSlashMenu()
     else if (!els.modelMenu.classList.contains('hidden')) closeModelMenu({ focusComposer: true })
-    else if (!els.modelOptions.classList.contains('hidden')) els.modelOptions.classList.add('hidden')
     else if (!els.imageModal.classList.contains('hidden')) closeImage()
     else if (!els.historyModal.classList.contains('hidden')) closeHistory()
     else if (!els.diaryModal.classList.contains('hidden')) {
@@ -6999,7 +7478,6 @@ async function boot() {
   await loadSettings()
   await loadHistory()
   populateSettings()
-  setEffortSelection(settings.reasoningEffort ?? 'auto')
   renderComposerModel()
   renderImageChips()
   updateComposerDraftState()

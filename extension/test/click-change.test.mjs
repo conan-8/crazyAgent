@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clickLabelled, execute, hoverLabelled, LATE_MODAL_POLL_MS, reconcileClickViewChange } from '../sidepanel/browser.js'
+import {
+  clickLabelled,
+  execute,
+  hoverLabelled,
+  isRepeatNavigationUrlChange,
+  LATE_MODAL_POLL_MS,
+  reconcileClickViewChange,
+} from '../sidepanel/browser.js'
 import { deriveObservedChange } from '../sidepanel/action-evidence.js'
 
 function setupClickEnv(t, { tag = 'button', type = 'submit', form = null, mutateOnClick = true } = {}) {
@@ -456,4 +463,101 @@ test('S4b clickLabelled checks live DOM disabled state and supports bounded wait
     () => execute('click', { label: 1, view: 'none' }, {}),
     error => error.code === 'DISABLED' && /is disabled and cannot be clicked\.$/u.test(error.message),
   )
+})
+
+test('click supports bounded repeat on ordinary controls, stops fail-closed on disabled/nav, and rejects canvas editors', async t => {
+  // 1) Full repeat of 4 clicks dispatches 4 trusted clicks with one shared settle & view.
+  const fullEnv = setupFullClickHoverEnv(t, { text: '+' })
+  await execute('snapshot', {}, {})
+  const ok = await execute('click', { label: 1, repeat: 4, view: 'none' }, {})
+  assert.equal(ok.clicksCompleted, 4)
+  assert.equal(ok.repeatRequested, 4)
+  assert.equal(ok.repeatStoppedReason, undefined)
+  assert.equal(ok.changed, true)
+  assert.equal(fullEnv.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased').length, 4)
+
+  // 2) Target becomes disabled after click 2 -> stops before click 3 and preserves 2/4 result.
+  const stopEnv = setupFullClickHoverEnv(t, { text: '+' })
+  let presses = 0
+  const origSendCommand = globalThis.chrome.debugger.sendCommand
+  globalThis.chrome.debugger.sendCommand = async (target, method, params) => {
+    const out = await origSendCommand(target, method, params)
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      presses += 1
+      if (presses === 2) globalThis.__crazyagent.byId.get(1).disabled = true
+    }
+    return out
+  }
+  await execute('snapshot', {}, {})
+  const partial = await execute('click', { label: 1, repeat: 4, view: 'none' }, {})
+  assert.equal(partial.clicksCompleted, 2)
+  assert.equal(partial.repeatRequested, 4)
+  assert.equal(partial.repeatStoppedReason, 'DISABLED')
+  assert.equal(partial.changed, true)
+  assert.equal(stopEnv.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased').length, 2)
+
+  // 3) Canvas editor (Google Docs) rejects repeat > 1 fail-closed with zero dispatches.
+  const docsEnv = setupFullClickHoverEnv(t, { url: 'https://docs.google.com/document/d/DOC/edit', text: '+' })
+  await execute('snapshot', {}, {})
+  await assert.rejects(
+    () => execute('click', { label: 1, repeat: 2, view: 'none' }, {}),
+    error => error.code === 'CANVAS_REPEAT_UNSUPPORTED',
+  )
+  assert.equal(docsEnv.cdpCalls.length, 0)
+})
+
+test('isRepeatNavigationUrlChange and click repeat allow same-page query updates while stopping on route/path changes', async t => {
+  assert.equal(isRepeatNavigationUrlChange('https://www.rapidtables.com/tools/click-counter.html?c1=0', 'https://www.rapidtables.com/tools/click-counter.html?c1=0'), false)
+  assert.equal(isRepeatNavigationUrlChange('https://www.rapidtables.com/tools/click-counter.html?c1=0', 'https://www.rapidtables.com/tools/click-counter.html?c1=1'), false)
+  assert.equal(isRepeatNavigationUrlChange('https://example.test/page#a', 'https://example.test/page#b'), false)
+  assert.equal(isRepeatNavigationUrlChange('https://example.test/page', 'https://example.test/next'), true)
+  assert.equal(isRepeatNavigationUrlChange('https://a.example.test/page', 'https://b.example.test/page'), true)
+  assert.equal(isRepeatNavigationUrlChange('https://example.test/#/inbox', 'https://example.test/#/sent'), true)
+  assert.equal(isRepeatNavigationUrlChange('not a url', 'https://example.test/page'), true)
+
+  // 1) Rewriting ?c1=1..4 via history.replaceState completes all 4/4 clicks.
+  const queryEnv = setupFullClickHoverEnv(t, { url: 'https://www.rapidtables.com/tools/click-counter.html', text: 'Add to counter 1' })
+  let count = 0
+  const baseTabsGet = globalThis.chrome.tabs.get
+  const origQuerySend = globalThis.chrome.debugger.sendCommand
+  globalThis.chrome.debugger.sendCommand = async (target, method, params) => {
+    const out = await origQuerySend(target, method, params)
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      count += 1
+    }
+    return out
+  }
+  globalThis.chrome.tabs.get = async id => {
+    const cur = await baseTabsGet(id)
+    return { ...cur, url: count === 0 ? cur.url : `${cur.url}?c1=${count}` }
+  }
+  await execute('snapshot', {}, {})
+  const ok = await execute('click', { label: 1, repeat: 4, view: 'none' }, {})
+  assert.equal(ok.clicksCompleted, 4)
+  assert.equal(ok.repeatRequested, 4)
+  assert.equal(ok.repeatStoppedReason, undefined)
+  assert.equal(queryEnv.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased').length, 4)
+
+  // 2) Pathname change after click 2 stops repeat fail-closed with navigation.
+  const pathEnv = setupFullClickHoverEnv(t, { url: 'https://example.test/step-1', text: 'Next' })
+  let pathStep = 0
+  const origPathGet = globalThis.chrome.tabs.get
+  const origPathSend = globalThis.chrome.debugger.sendCommand
+  globalThis.chrome.debugger.sendCommand = async (target, method, params) => {
+    const out = await origPathSend(target, method, params)
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      pathStep += 1
+    }
+    return out
+  }
+  globalThis.chrome.tabs.get = async id => {
+    const cur = await origPathGet(id)
+    return { ...cur, url: pathStep >= 2 ? 'https://example.test/step-2' : cur.url }
+  }
+  await execute('snapshot', {}, {})
+  const navStopped = await execute('click', { label: 1, repeat: 4, view: 'none' }, {})
+  assert.equal(navStopped.clicksCompleted, 2)
+  assert.equal(navStopped.repeatRequested, 4)
+  assert.equal(navStopped.repeatStoppedReason, 'navigation')
+  assert.equal(pathEnv.cdpCalls.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased').length, 2)
 })

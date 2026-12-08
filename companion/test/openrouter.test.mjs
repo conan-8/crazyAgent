@@ -40,6 +40,8 @@ test('mapModel carries metadata and image/tool capabilities for the full text-ch
   assert.equal(model.imageInput, true)
   assert.equal(model.tools, true)
   assert.equal(mapModel({ ...RAW_VISION, architecture: { input_modalities: ['text'] } }).imageInput, false)
+  assert.equal(mapModel({ id: 'gpt-4o', name: 'GPT-4o' }).imageInput, true)
+  assert.equal(mapModel({ id: 'gpt-4o', name: 'GPT-4o' }).tools, true)
   assert.equal(mapModel({ ...RAW_VISION, supported_parameters: ['temperature'] }).tools, false)
   assert.equal(mapModel({ ...RAW_VISION, architecture: { ...RAW_VISION.architecture, output_modalities: ['image'] } }), undefined)
   assert.deepEqual(mapModel({
@@ -83,6 +85,10 @@ test('fetchModels returns and sorts every text-chat model with capability flags'
   assert.equal(models[1].id, 'vendor/vision-tools')
   assert.equal(models[2].id, 'zzz/another-vision')
   assert.equal(calls[0].url, 'https://openrouter.ai/api/v1/models')
+  assert.equal('authorization' in calls[0].options.headers, false)
+
+  await fetchModels('https://gateway.test/v1', { fetchImpl, apiKey: 'sk-gateway-test' })
+  assert.equal(calls[1].options.headers.authorization, 'Bearer sk-gateway-test')
 })
 
 test('validateApiKey rejects 401/403 and tolerates a missing /key endpoint', async () => {
@@ -172,6 +178,11 @@ test('llm config persists non-secret model metadata', async t => {
   assert.deepEqual(loaded.model.reasoningEfforts, ['low', 'high', 'max'])
   assert.equal(loaded.model.reasoningMandatory, true)
   assert.ok(!JSON.stringify(loaded).includes('sk-or-'))
+
+  const manualPath = join(root, 'llm-manual.json')
+  writeLlmConfig(manualPath, buildLlmConfig('https://gateway.test/v1', { ...model, manual: true }, 'high'))
+  const manualLoaded = readLlmConfig(manualPath)
+  assert.equal(manualLoaded.model.manual, true)
 })
 
 test('normalizeSupportedEfforts maps none to off, honors mandatory, orders levels, and falls back', () => {
@@ -228,4 +239,17 @@ test('findModel resolves OpenRouter :nitro/:floor/:online routing suffixes while
 
   const patch = yaml.load(buildLlmPatch(buildLlmConfig('https://openrouter.ai/api/v1', resolved, 'auto')))
   assert.equal(patch[0].config.providers.openrouter.models[0].id, 'deepseek/deepseek-v4.1-flash-1017:nitro')
+})
+
+test('buildLlmPatch uses proxyBaseUrl when provided while keeping openrouter identity intact', () => {
+  const model = mapModel(RAW_VISION)
+  const config = buildLlmConfig('https://openrouter.ai/api/v1', model, 'auto')
+  const proxyUrl = 'http://127.0.0.1:41234/or/deadbeef/v1/'
+  const parsed = yaml.load(buildLlmPatch(config, { proxyBaseUrl: proxyUrl }))
+  const provider = parsed[0].config.providers.openrouter
+  assert.equal(provider.baseURL, 'http://127.0.0.1:41234/or/deadbeef/v1')
+  assert.equal(provider.compat.thinkingFormat, 'openrouter')
+  assert.equal(provider.compat.supportsReasoningEffort, true)
+  assert.equal(provider.apiKeyEnv, 'CRAZYAGENT_API_KEY')
+  assert.equal(buildLlmPatch(config).includes('http://127.0.0.1:41234'), false)
 })

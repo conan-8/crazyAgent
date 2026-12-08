@@ -83,6 +83,8 @@ function emptyState(now) {
     ...normalizeTokenUsage(),
     totalCostUsd: 0,
     costedTokens: 0,
+    totalDurationMs: 0,
+    longestRunMs: 0,
     startedAt: now().toISOString(),
     updatedAt: null,
     processedTurnIds: [],
@@ -110,6 +112,8 @@ function readState(file, now) {
     ...usage,
     totalCostUsd,
     costedTokens,
+    totalDurationMs: count(parsed.totalDurationMs),
+    longestRunMs: count(parsed.longestRunMs),
     startedAt: timestamp(parsed.startedAt, now().toISOString()),
     updatedAt: timestamp(parsed.updatedAt),
     processedTurnIds,
@@ -135,6 +139,8 @@ export class LifetimeUsageStore {
       totalTokens: this.state.totalTokens,
       totalCostUsd: this.state.totalCostUsd,
       costedTokens: this.state.costedTokens,
+      totalDurationMs: this.state.totalDurationMs,
+      longestRunMs: this.state.longestRunMs,
       startedAt: this.state.startedAt,
       updatedAt: this.state.updatedAt,
     }
@@ -151,6 +157,7 @@ export class LifetimeUsageStore {
       && (validRate(options.pricing.prompt) !== null || validRate(options.pricing.completion) !== null)
     const hasPricing = hasExplicitCost || hasRates
     const turnCost = validCost(options?.costUsd) ?? validCost(value?.costUsd) ?? estimateUsageCostUsd(usage, options?.pricing)
+    const durationMs = count(options?.durationMs ?? value?.durationMs)
     const next = {
       turns: add(this.state.turns, 1),
       inputTokens: add(this.state.inputTokens, usage.inputTokens),
@@ -161,6 +168,8 @@ export class LifetimeUsageStore {
       totalTokens: add(this.state.totalTokens, usage.totalTokens),
       totalCostUsd: roundUsd(this.state.totalCostUsd + (turnCost ?? 0)),
       costedTokens: hasPricing ? add(this.state.costedTokens, usage.totalTokens) : this.state.costedTokens,
+      totalDurationMs: add(this.state.totalDurationMs, durationMs),
+      longestRunMs: Math.max(this.state.longestRunMs, durationMs),
       startedAt: this.state.startedAt,
       updatedAt: this.now().toISOString(),
       processedTurnIds: [...this.state.processedTurnIds, turnId].slice(-MAX_TRACKED_TURN_IDS),

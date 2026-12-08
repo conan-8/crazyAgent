@@ -1,3 +1,59 @@
+# crazyAgent v2.7.3
+
+Changes since **v2.7.2**. This patch is a provider and model-selection release: you bring your own OpenAI-compatible gateway, pick the model and Thinking effort right in the composer, and get latency-sorted OpenRouter routing by default. It also shortens the wait budgets, prunes mid-turn images, and adds a bounded single-control click repeat.
+
+The extension and companion use version `2.7.3`. Android source is unchanged and remains `0.8.0 (7)`; the release carries the same signed APK as v2.7.2, SHA-256 `3c6b02bb216328cdb65fcb8a793c13099fb1a44842d3061b3fd0f665b7998828`.
+
+## Your own providers
+
+- **No built-in provider.** Settings now leads with a `Providers` section instead of a hard-coded OpenRouter key field. `+ Add` creates a gateway from a Base URL preset (`OpenRouter`, `DeepSeek`, `OpenAI`, `Google Gemini`) or `Other` for a custom Base URL, plus an API key and an optional display name. Each card auto-scans that gateway's models, accepts manually added models (model id + display name), and can be removed with `×`.
+- **Provider list is local.** Providers live in `chrome.storage.local` (`crazyagent.providers`, this browser profile only), capped at 12 providers and 50 manual models each. Keys are never logged, exported, or sent to the remote API; the panel renders only a masked tail.
+- **The companion tracks catalogs per base URL.** `getModels` caches by normalized base URL instead of a single catalog, `llm.configure` accepts a manual model with an optional display name, and the same base URL replaces its key instead of creating a duplicate.
+
+## Model and Thinking in the composer
+
+- **Selection moved out of Settings.** The composer model button opens a full-width panel that rises from behind the glowing composer box, with a search field, a round `×` close button, and only agent-usable models (scanned plus manual) listed with their provider name.
+- **Thinking effort lives under the model list** in a collapsible `Thinking` dropdown that expands full-width to the effort pill slider. The control only offers efforts the selected model actually supports, and shows `Not supported` or `Select a model` otherwise.
+- **Fail closed, no silent fallback.** With no saved provider matching the companion's base URL, chat turns, the composer model selector, and Nitro routing refuse instead of dropping back to a default gateway.
+
+## Latency-routed OpenRouter
+
+- **A companion-owned loopback proxy** (`companion/openrouter-proxy.mjs`) injects `{ provider: { sort: 'latency' } }` into plain OpenRouter `/chat/completions` calls, which the catalog layer withholds and OpenRouter accepts only in the request body. SSE streaming, API keys, `x-session-id`, and cost accounting stay intact, and DSH core is not forked.
+- **Bypasses are explicit.** `:nitro`, `:floor`, an explicit `provider`, a non-OpenRouter gateway, and `CRAZYAGENT_OPENROUTER_ROUTING=off` all skip the proxy. The new `--openrouter-routing <latency|off>` CLI flag and the env var select the mode, and `dsh.startup`/`dsh.ready` log the effective routing (`latency`/`nitro`/`floor`/`direct`).
+
+## Faster waits and leaner context
+
+- **Mid-turn images are pruned harder:** `MID_TURN_IMAGE_GAP` drops `16 → 4` (configurable `0..16` via `config.midTurnImageGap`), so live screenshots cap at `keep + gap` and mid-turn re-prefill/upload payload shrinks.
+- **Menus settle faster:** `waitForPaint` uses `90 ms`/`250 ms` for quiet menus, `260 ms`/`440 ms` for active comboboxes, and keeps `750 ms` strictly for modal `<iframe>`s; `BATCH_SETTLE_QUIET_MS` drops `200 → 90` and `BATCH_SETTLE_MAX_MS` `500 → 350`.
+- **Blinking carets and spinners no longer pin the wait:** inline `kix-cursor`/caret/spinner `style`/`class` ticks are filtered out of the DOM-quiet window, so a blinking caret cannot hold the batch settle open.
+
+## Bounded click repeat
+
+- **`browser_click` and `browser_batch` accept `repeat` (`1..20`, default `1`)** on one ordinary DOM control with a single shared settle — useful for steppers and zoom buttons. Canvas editors refuse with `CANVAS_REPEAT_UNSUPPORTED`, and the repeat stops cleanly (keeping completed clicks) on a loading page, an origin/pathname or `#/`/`#!` route change, a pending dialog, or a disabled/detached/obscured target. Same-document query/anchor updates such as `?c1=1` do not stop it.
+
+## View deltas and Docs
+
+- **Newly opened overlays win the 20-label cap.** When a delta carries more than 20 added labels, newly appeared `popup`/`dialog` controls are prioritized within the cap while DOM order is preserved, and the full `addedCount` is reported instead of a truncated count.
+- **Docs Page Setup falls back instead of failing.** `File → Page setup` now waits 2 s and then falls back once to the `Alt+/` menu search, `tableMenuItem` matching handles shortcut/badge stripping in `Alt+/` and table menus, and a pre-mutation open failure reports `mutationPossible:false` so the final-check wording stays honest.
+
+## Settings and Stats
+
+- **Settings autosaves.** Every control saves immediately; there is no Save button. A `Compact` / `Verbose` pill toggle switches live activity verbosity.
+- **Stats replaces the lifetime-usage breakdown.** A 2×3 grid reports total tokens, total price, In / Out / Cache, total time running, total turns, and longest run. Lifetime usage now records `totalDurationMs` and `longestRunMs` alongside the token counters.
+
+## Also in this release
+
+`CRAZY>TUFF PLAN.md` records the TuffAgent-adoption plan: the code-verified mechanisms in TuffAgent that crazyAgent does not yet have, the capabilities crazyAgent already leads on, and the non-negotiable boundaries for the reverse port. It is a plan document, not shipped behavior.
+
+## Verification
+
+- `npm test` passes **2002/2002** Node tests at the release head, and the mock-bridge `ui-preview` scenarios (`providers`, `composer`, `usage`, `modals`) pass.
+- The provider/model-selection UI, the OpenRouter latency proxy, the tighter wait budgets, the click `repeat`, and the Docs fallbacks are **not yet exercised in a live browser**: reload the unpacked extension, reopen the side panel, restart the companion, then soak it live before treating it as accepted.
+- Android source is unchanged; the release carries the previously signature-verified APK noted above. No new live-model acceptance was run during final packaging.
+- Activation remains: reload the unpacked extension and reopen its panel, then restart the companion.
+
+---
+
 # crazyAgent v2.7.2
 
 Changes since **v2.7.1**. This patch is a reliability and hardening release: it ends bridge eviction loops and runaway stops, makes slow or broken pages report honestly, hardens cursor/Docs/canvas safety, and cleans up logging and evidence accounting.

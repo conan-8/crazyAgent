@@ -102,7 +102,7 @@ log('profile composes with config/browser.patch.yml')
 
 if (!existsSync(CREDENTIALS)) {
   log(`note: no DSH credential file at ${CREDENTIALS}`)
-  log('      enter your OpenRouter API key in the side panel Settings after loading the extension')
+  log('      add your provider and API key in the side panel Settings after loading the extension')
 }
 
 process.stdout.write(`
@@ -112,7 +112,7 @@ Next:
   1. npm run dev
   2. Open chrome://extensions, enable Developer mode, Load unpacked -> extension/
   3. Click the crazyAgent toolbar icon and paste the pairing token
-  4. Enter your OpenRouter API key, click Refresh models, select an image-capable model, and Save
+  4. In Settings, add your provider and API key, then pick a model under the composer
   5. Visit a normal website and ask "What is on this page?"
 
 The companion is local-only (127.0.0.1). Screenshots are sent to the configured

@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execute } from '../sidepanel/browser.js'
+import {
+  BATCH_SETTLE_MAX_MS,
+  BATCH_SETTLE_QUIET_MS,
+  execute,
+  settleQuietWindowPage,
+} from '../sidepanel/browser.js'
 import { parseDragArgs } from '../sidepanel/drag.js'
 
 let nextTabId = 100
@@ -596,7 +601,7 @@ test('batch keeps every documented per-op argument and stays aligned with drag.j
   // action proves the first action's keys passed without dispatching anything.
   const straySecond = { op: 'click', args: { label: 1, text: 'stray' } }
   const documented = [
-    { op: 'click', args: { label: 1, wait_enabled_ms: 0, view: 'none', before: { ms: 0 }, after: { idle: true } } },
+    { op: 'click', args: { label: 1, wait_enabled_ms: 0, repeat: 2, view: 'none', before: { ms: 0 }, after: { idle: true } } },
     { op: 'click_at', args: { x: 1, y: 2, space: 'css', view_id: 1, settle_ms: 0, view: 'none' } },
     { op: 'type', args: { label: 1, text: 'x', mode: 'replace', submit: false, view: 'none' } },
     { op: 'hover', args: { label: 1, view: 'none' } },
@@ -633,4 +638,56 @@ test('batch keeps every documented per-op argument and stays aligned with drag.j
     )
   }
   assert.throws(() => parseDragArgs({ x: 1, y: 2, to_x: 3, to_y: 4, text: 'x' }), /unknown argument "text"/u)
+})
+
+test('settleQuietWindowPage tightens post-batch timing, ignores caret/spinner noise, and resets on real DOM activity', async t => {
+  assert.equal(BATCH_SETTLE_QUIET_MS, 90)
+  assert.equal(BATCH_SETTLE_MAX_MS, 350)
+
+  const prev = {
+    document: globalThis.document,
+    MutationObserver: globalThis.MutationObserver,
+  }
+  t.after(() => {
+    globalThis.document = prev.document
+    globalThis.MutationObserver = prev.MutationObserver
+  })
+
+  const observers = []
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; this.active = false }
+    observe() { this.active = true; observers.push(this) }
+    disconnect() { this.active = false }
+  }
+  globalThis.document = { documentElement: {} }
+
+  // Blinking caret & progressbar ticks do not extend the 90ms quiet window.
+  const caretNode = { nodeType: 1, className: 'kix-cursor-caret', getAttribute: () => null, parentElement: null }
+  const spinnerNode = { nodeType: 1, className: '', getAttribute: name => (name === 'role' ? 'progressbar' : null), parentElement: null }
+  const noiseInterval = setInterval(() => {
+    for (const obs of observers) {
+      if (obs.active) {
+        obs.cb([
+          { type: 'attributes', attributeName: 'style', target: caretNode },
+          { type: 'attributes', attributeName: 'class', target: spinnerNode },
+        ])
+      }
+    }
+  }, 20)
+  t.after(() => clearInterval(noiseInterval))
+
+  const quietRes = await settleQuietWindowPage(BATCH_SETTLE_QUIET_MS, BATCH_SETTLE_MAX_MS)
+  assert.equal(quietRes.settled, true)
+  assert.ok(quietRes.waitedMs >= 80 && quietRes.waitedMs < 200, `expected ~90ms settle ignoring noise, got ${quietRes.waitedMs}ms`)
+  clearInterval(noiseInterval)
+
+  // Genuine childList DOM activity extends the quiet window until mutations stop.
+  setTimeout(() => {
+    for (const obs of observers) {
+      if (obs.active) obs.cb([{ type: 'childList', target: { nodeType: 1 }, addedNodes: [], removedNodes: [] }])
+    }
+  }, 55)
+  const realRes = await settleQuietWindowPage(BATCH_SETTLE_QUIET_MS, BATCH_SETTLE_MAX_MS)
+  assert.equal(realRes.settled, true)
+  assert.ok(realRes.waitedMs >= 135, `genuine DOM mutation at 55ms must extend settle past 135ms (got ${realRes.waitedMs}ms)`)
 })

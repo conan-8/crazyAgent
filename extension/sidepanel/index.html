@@ -121,6 +121,32 @@
         </div>
         <div id="diary-suggest-card" class="diary-suggest-card hidden" role="region" aria-label="Diary suggestions"></div>
         <div class="composer-shell">
+          <div id="model-menu" class="model-menu hidden" role="dialog" aria-label="Choose model">
+            <div class="model-menu-header">
+              <div class="model-menu-search">
+                <svg class="icon" aria-hidden="true"><use href="#icon-search" /></svg>
+                <input id="model-search" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off" aria-label="Search models" />
+              </div>
+              <button id="model-menu-close" class="icon-btn model-menu-close" type="button" title="Close" aria-label="Close model selector">
+                <svg class="icon"><use href="#icon-close" /></svg>
+              </button>
+            </div>
+            <div id="model-menu-list" class="model-menu-list" role="listbox" aria-label="Models"></div>
+            <div id="model-effort-section" class="model-effort-section">
+              <button id="model-effort-toggle" class="model-effort-trigger" type="button" aria-expanded="false" aria-controls="model-effort-panel">
+                <span class="model-effort-label">Thinking</span>
+                <span class="model-effort-meta">
+                  <span id="model-effort-value" class="model-effort-value">Auto</span>
+                  <svg class="icon model-effort-chevron" aria-hidden="true"><use href="#icon-chevron" /></svg>
+                </span>
+              </button>
+              <div id="model-effort-panel" class="model-effort-panel" aria-hidden="true">
+                <div class="model-effort-panel-inner">
+                  <div id="model-effort-slider" class="pill-toggle model-effort-slider" role="group" aria-label="Thinking effort"></div>
+                </div>
+              </div>
+            </div>
+          </div>
           <div id="composer-aura" class="composer-aura" aria-hidden="true">
             <div class="composer-aura-glow"></div>
             <div class="composer-aura-surge"></div>
@@ -146,7 +172,7 @@
                   <strong id="composer-context-percent"></strong>
                 </span>
               </span>
-              <button id="composer-model" class="composer-model" type="button" aria-haspopup="listbox" aria-expanded="false" title="Choose model">
+              <button id="composer-model" class="composer-model" type="button" aria-haspopup="dialog" aria-expanded="false" title="Choose model">
                 <span id="composer-model-name">Select model</span>
                 <span id="composer-model-effort" class="composer-model-effort" hidden></span>
                 <svg class="icon"><use href="#icon-chevron" /></svg>
@@ -165,13 +191,6 @@
           <div id="slash-menu-list" class="slash-menu-list" role="listbox" aria-label="Slash commands"></div>
           <div class="slash-menu-hint" aria-hidden="true">↑↓ navigate · Enter run · Esc dismiss</div>
         </div>
-        <div id="model-menu" class="model-menu hidden">
-          <div class="model-menu-search">
-            <svg class="icon" aria-hidden="true"><use href="#icon-search" /></svg>
-            <input id="model-search" type="search" placeholder="Search models…" spellcheck="false" autocomplete="off" aria-label="Search models" />
-          </div>
-          <div id="model-menu-list" class="model-menu-list" role="listbox" aria-label="Models"></div>
-        </div>
       </form>
 
       <footer class="footer">
@@ -184,104 +203,98 @@
       <div class="modal-card">
         <div class="modal-head">
           <h2 id="settings-title">Settings</h2>
+          <span id="settings-status" class="settings-status" role="status"></span>
           <button id="settings-close" class="icon-btn close-btn" type="button" title="Close" aria-label="Close settings"><svg class="icon"><use href="#icon-close" /></svg></button>
         </div>
         <div class="modal-body settings-body">
           <section class="settings-section settings-usage" aria-labelledby="usage-label">
             <div id="usage-card" class="usage-card">
               <div class="usage-heading">
-                <h3 id="usage-label">Lifetime usage</h3>
-                <span id="settings-usage-turns" class="usage-turns">0 turns</span>
+                <h3 id="usage-label">Stats</h3>
               </div>
-              <div class="usage-total-line">
-                <div class="usage-total-primary">
-                  <strong id="settings-usage-total">0</strong>
-                  <span>total tokens</span>
+              <dl class="stats-grid">
+                <div class="stat-cell">
+                  <dt>Total tokens</dt>
+                  <dd id="settings-usage-total">0</dd>
                 </div>
-                <span id="settings-usage-cost" class="usage-cost">$0.00</span>
-              </div>
-              <div id="settings-usage-bar" class="usage-bar" role="img" aria-label="No agent token usage recorded">
-                <span class="usage-segment usage-input" data-usage-segment="input"></span>
-                <span class="usage-segment usage-cache-read" data-usage-segment="cache-read"></span>
-                <span class="usage-segment usage-cache-write" data-usage-segment="cache-write"></span>
-                <span class="usage-segment usage-output" data-usage-segment="output"></span>
-              </div>
-              <dl class="usage-breakdown">
-                <div class="usage-metric">
-                  <dt><span class="usage-dot usage-input"></span>Uncached input</dt>
-                  <dd id="settings-usage-input">0</dd>
+                <div class="stat-cell">
+                  <dt>Total price</dt>
+                  <dd id="settings-usage-cost" class="stat-cost">$0.00</dd>
                 </div>
-                <div class="usage-metric">
-                  <dt><span class="usage-dot usage-cache-read"></span>Cached reads</dt>
-                  <dd id="settings-usage-cache-read">0</dd>
+                <div class="stat-cell">
+                  <dt>In / Out / Cache</dt>
+                  <dd id="settings-usage-ratio" class="stat-ratio">—</dd>
                 </div>
-                <div class="usage-metric">
-                  <dt><span class="usage-dot usage-cache-write"></span>Cache writes</dt>
-                  <dd id="settings-usage-cache-write">0</dd>
+                <div class="stat-cell">
+                  <dt>Total time running</dt>
+                  <dd id="settings-usage-duration">0s</dd>
                 </div>
-                <div class="usage-metric">
-                  <dt><span class="usage-dot usage-output"></span>Output</dt>
-                  <dd id="settings-usage-output">0</dd>
+                <div class="stat-cell">
+                  <dt>Total turns</dt>
+                  <dd id="settings-usage-turns">0</dd>
+                </div>
+                <div class="stat-cell">
+                  <dt>Longest run</dt>
+                  <dd id="settings-usage-longest">0s</dd>
                 </div>
               </dl>
-              <div id="settings-usage-reasoning-row" class="usage-reasoning hidden">
-                <span>Reasoning <small>included in output</small></span>
-                <strong id="settings-usage-reasoning">0</strong>
-              </div>
               <p id="settings-usage-since" class="usage-footnote">Your first recorded turn will appear here. Restarts and updates preserve this history.</p>
             </div>
           </section>
 
-          <section class="settings-section" aria-labelledby="model-label">
-            <h3 id="model-label">Model</h3>
-            <label class="field">
-              <span>OpenRouter API key</span>
-              <input id="setting-apikey" type="password" spellcheck="false" autocomplete="new-password" placeholder="sk-or-v1-…" />
-            </label>
-            <p class="hint status-hint" id="key-status">No OpenRouter API key configured.</p>
-            <div class="field model-field">
-              <span>Model</span>
-              <div class="model-row">
-                <div class="model-picker">
-                  <svg class="icon input-icon"><use href="#icon-search" /></svg>
-                  <input id="setting-model" type="text" spellcheck="false" placeholder="Search OpenRouter models…" autocomplete="off" aria-controls="model-options" />
-                  <svg class="icon picker-chevron"><use href="#icon-chevron" /></svg>
-                  <div id="model-options" class="model-options hidden" role="listbox" aria-label="Available models"></div>
-                </div>
-                <button id="refresh-models" class="secondary refresh-models" type="button"><svg class="icon"><use href="#icon-refresh" /></svg><span>Refresh</span></button>
+          <section class="settings-section settings-providers" aria-labelledby="providers-label">
+            <div class="providers-head">
+              <h3 id="providers-label">Providers</h3>
+              <button id="provider-add" class="secondary provider-add-btn" type="button" title="Add provider" aria-label="Add provider" aria-expanded="false">
+                <svg class="icon" aria-hidden="true"><use href="#icon-plus" /></svg>
+                <span>Add</span>
+              </button>
+            </div>
+            <p id="provider-status" class="hint status-hint" role="status"></p>
+            <div id="provider-form" class="provider-form hidden">
+              <label class="field">
+                <span>Base URL</span>
+                <select id="provider-base-url-preset">
+                  <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+                  <option value="https://api.deepseek.com/v1">DeepSeek</option>
+                  <option value="https://api.openai.com/v1">OpenAI</option>
+                  <option value="https://generativelanguage.googleapis.com/v1beta/openai">Google Gemini</option>
+                  <option value="other">Other</option>
+                </select>
+                <span id="provider-base-url-hint" class="provider-url-hint">https://openrouter.ai/api/v1</span>
+              </label>
+              <label id="provider-base-url-custom-field" class="field hidden">
+                <span>Custom base URL</span>
+                <input id="provider-base-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://api.example.com/v1" />
+              </label>
+              <label class="field">
+                <span>API key</span>
+                <input id="provider-api-key" type="password" spellcheck="false" autocomplete="new-password" placeholder="sk-…" />
+              </label>
+              <label class="field">
+                <span>Name (optional)</span>
+                <input id="provider-name" type="text" maxlength="60" spellcheck="false" autocomplete="off" placeholder="e.g. Work OpenRouter, Local" />
+              </label>
+              <div class="provider-form-actions">
+                <button id="provider-save" class="primary" type="button">Add provider</button>
+                <button id="provider-cancel" class="secondary" type="button">Cancel</button>
               </div>
             </div>
-            <p class="hint status-hint" id="model-status">OpenRouter models have not been loaded yet.</p>
-            <div class="field">
-              <span>Reasoning effort</span>
-              <div id="setting-effort" class="effort-options" role="group" aria-label="Reasoning effort">
-                <button class="active" type="button" data-effort="auto" aria-pressed="true">Auto</button>
-                <button type="button" data-effort="off" aria-pressed="false">Off</button>
-                <button type="button" data-effort="low" aria-pressed="false">Low</button>
-                <button type="button" data-effort="medium" aria-pressed="false">Medium</button>
-                <button type="button" data-effort="high" aria-pressed="false">High</button>
-              </div>
-              <span id="effort-hint" class="hint">Low for actions; medium for reading and synthesis</span>
-              <p class="hint status-hint" id="effort-status">Auto: low for action/navigation/reactive turns; medium for inspection/synthesis.</p>
-            </div>
-            <label class="check">
-              <span>Remember the API key on this machine</span>
-              <input id="setting-remember-key" type="checkbox" checked />
-            </label>
+            <div id="provider-list" class="provider-list"></div>
           </section>
 
           <section class="settings-section" aria-labelledby="safety-label">
             <h3 id="safety-label">Safety</h3>
             <label class="check">
-              <span>Ask before submitting, sending, paying, or deleting</span>
+              <span>Ask before irreversible action</span>
               <input id="setting-confirm-irreversible" type="checkbox" />
             </label>
-            <p class="hint">The agent ends its turn and waits for your Approve or Deny before an irreversible action. Applies to every turn, including turns started from the phone.</p>
+            <p class="hint">Wait for your approval before submitting, sending, paying, or deleting.</p>
             <label class="check">
-              <span>Let watcher nudge stuck turns automatically</span>
+              <span>Self-correcting runs</span>
               <input id="setting-watch-auto-steer" type="checkbox" checked />
             </label>
-            <p class="hint">When the watcher confirms the agent has been stuck on the same step for 2–3 minutes, it alerts you and sends a bounded course-correction hint (max 2 per turn). It cannot override your goal or confirmation gates.</p>
+            <p class="hint">Nudge the agent back on track if a run stalls for a couple minutes.</p>
           </section>
 
           <section class="settings-section" aria-labelledby="diary-settings-label">
@@ -295,11 +308,14 @@
 
           <section class="settings-section" aria-labelledby="interface-settings-label">
             <h3 id="interface-settings-label">Interface</h3>
-            <label class="check">
-              <span>Verbose live activity</span>
-              <input id="setting-verbose-activity" type="checkbox" />
-            </label>
-            <p class="hint">Show full thinking text, tool details, and every step while running instead of the compact scrolling ticker.</p>
+            <div class="field">
+              <span>Activity verbosity</span>
+              <div id="setting-verbose-activity" class="pill-toggle verbosity-toggle" role="group" aria-label="Activity verbosity">
+                <button class="active" type="button" data-verbose="false" aria-pressed="true">Compact</button>
+                <button type="button" data-verbose="true" aria-pressed="false">Verbose</button>
+              </div>
+            </div>
+            <p class="hint">Compact shows a single-line live ticker; Verbose shows full thinking and tool details.</p>
           </section>
 
           <section class="settings-section settings-about" aria-labelledby="about-label">
@@ -336,10 +352,6 @@
                   <label class="field">
                     <span>Pairing token</span>
                     <input id="setting-token" type="password" spellcheck="false" placeholder="Printed by npm run dev" />
-                  </label>
-                  <label class="field">
-                    <span>Model base URL</span>
-                    <input id="setting-base-url" type="url" spellcheck="false" placeholder="https://openrouter.ai/api/v1" />
                   </label>
                 </div>
                 <div class="log-subsection">
@@ -402,10 +414,6 @@
               </div>
             </details>
           </section>
-        </div>
-        <div class="modal-actions">
-          <span id="settings-status" class="settings-status" role="status"></span>
-          <button id="settings-save" class="primary" type="button">Save</button>
         </div>
       </div>
     </div>

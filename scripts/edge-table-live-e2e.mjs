@@ -65,12 +65,12 @@ async function waitFor(expression, timeoutMs = 30_000) {
 }
 async function setEffort(effort) {
   await evaluate(`(() => {
-    document.getElementById('settings').click()
-    document.querySelector('[data-effort="${effort}"]').click()
-    document.getElementById('settings-save').click()
+    document.getElementById('composer-model').click()
+    document.getElementById('model-effort-toggle').click()
+    document.querySelector('#model-effort-slider [data-effort="${effort}"]')?.click()
+    document.getElementById('model-menu-close').click()
   })()`)
-  await waitFor(`document.querySelector('[data-effort="${effort}"]').classList.contains('active')
-    && document.getElementById('stop').classList.contains('hidden')
+  await waitFor(`document.getElementById('stop').classList.contains('hidden')
     && document.getElementById('activity-phase').textContent === 'Ready'`, 90_000)
 }
 
@@ -79,7 +79,7 @@ const names = ['Pink', 'Red-Orange', 'Orange', 'Yellow', 'Green', 'Teal', 'Aqua'
 const started = Date.now()
 try {
   await waitFor(`document.getElementById('status-text').textContent === 'Connected'
-    && document.getElementById('setting-model').value.length > 0`, 90_000)
+    && document.getElementById('session-info').dataset.model?.length > 0`, 90_000)
   await setEffort('medium')
   await evaluate(`(async () => {
     const tabs = await chrome.tabs.query({ windowId: (await chrome.windows.getCurrent()).id })

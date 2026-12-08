@@ -78,6 +78,8 @@ test('lifetime totals survive reconstruction, accumulate once per turn, and stay
     totalTokens: 192,
     totalCostUsd: 0,
     costedTokens: 0,
+    totalDurationMs: 0,
+    longestRunMs: 0,
     startedAt: '2026-11-18T10:00:00.000Z',
     updatedAt: '2026-11-19T11:00:00.000Z',
   })
@@ -165,4 +167,27 @@ test('estimateUsageCostUsd and LifetimeUsageStore compute and persist totalCostU
   const reloaded = new LifetimeUsageStore({ file }).snapshot()
   assert.equal(reloaded.totalCostUsd, 5.475)
   assert.equal(reloaded.costedTokens, 3_200_000)
+  assert.equal(reloaded.totalDurationMs, 0)
+  assert.equal(reloaded.longestRunMs, 0)
+})
+
+test('LifetimeUsageStore accumulates totalDurationMs and tracks longestRunMs across restarts', t => {
+  const file = join(tempDir(t), 'usage.json')
+  const store = new LifetimeUsageStore({ file, now: () => new Date('2026-12-07T10:00:00.000Z') })
+  const first = store.record('d1', { inputTokens: 100, outputTokens: 50 }, { durationMs: 4_200 })
+  assert.equal(first.usage.totalDurationMs, 4_200)
+  assert.equal(first.usage.longestRunMs, 4_200)
+
+  const second = store.record('d2', { inputTokens: 20, outputTokens: 10 }, { durationMs: 12_800 })
+  assert.equal(second.usage.totalDurationMs, 17_000)
+  assert.equal(second.usage.longestRunMs, 12_800)
+
+  const third = store.record('d3', { inputTokens: 10, outputTokens: 5 }, { durationMs: 1_500 })
+  assert.equal(third.usage.totalDurationMs, 18_500)
+  assert.equal(third.usage.longestRunMs, 12_800)
+
+  assert.equal(store.record('d2', { inputTokens: 999 }, { durationMs: 99_999 }).changed, false)
+  const reloaded = new LifetimeUsageStore({ file }).snapshot()
+  assert.equal(reloaded.totalDurationMs, 18_500)
+  assert.equal(reloaded.longestRunMs, 12_800)
 })

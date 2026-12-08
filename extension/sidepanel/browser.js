@@ -563,9 +563,9 @@ async function pauseInTab(tabId, ms) {
 }
 
 /** DOM-quiet window the post-batch settle waits for before the final view. */
-export const BATCH_SETTLE_QUIET_MS = 200
+export const BATCH_SETTLE_QUIET_MS = 90
 /** Hard ceiling for the post-batch settle; a busy page is captured as it is. */
-export const BATCH_SETTLE_MAX_MS = 500
+export const BATCH_SETTLE_MAX_MS = 350
 /** Bounded wait for a navigation the last batch action started. */
 const BATCH_SETTLE_NAVIGATION_MS = 2_500
 
@@ -588,6 +588,30 @@ export function settleQuietWindowPage(quietMs, maxMs) {
   const started = performance.now()
   const quiet = Math.max(0, Number(quietMs) || 0)
   const budget = Math.max(0, Number(maxMs) || 0)
+  // Self-contained predicate (chrome.scripting serializes this function): ignore
+  // pure CSS/style blink/spinner ticks so carets/spinners do not pin the wait.
+  const isNoiseMutation = record => {
+    if (record?.type !== 'attributes') return false
+    if (record.attributeName !== 'style' && record.attributeName !== 'class') return false
+    let cur = record.target
+    for (let depth = 0; depth < 3 && cur; depth += 1) {
+      if (cur.nodeType === 1) {
+        const rawClass = typeof cur.className === 'string'
+          ? cur.className
+          : typeof cur.className?.baseVal === 'string'
+            ? cur.className.baseVal
+            : String(cur.getAttribute?.('class') ?? '')
+        if (/kix-cursor|sketchy-text-caret|docs-texteventtarget|\b(caret|cursor-blink|blinking-cursor|spinner|loading-spinner)\b/i.test(rawClass)) {
+          return true
+        }
+        const role = String(cur.getAttribute?.('role') ?? '').toLowerCase()
+        const busy = String(cur.getAttribute?.('aria-busy') ?? '').toLowerCase()
+        if (role === 'progressbar' || busy === 'true') return true
+      }
+      cur = cur.parentElement ?? null
+    }
+    return false
+  }
   return new Promise(resolve => {
     let done = false
     let observer
@@ -600,7 +624,11 @@ export function settleQuietWindowPage(quietMs, maxMs) {
     }
     try {
       if (typeof MutationObserver !== 'function' || !document.documentElement) return finish(false)
-      observer = new MutationObserver(() => { lastActivityAt = performance.now() })
+      observer = new MutationObserver(records => {
+        if (!Array.isArray(records) || records.length === 0 || records.some(r => !isNoiseMutation(r))) {
+          lastActivityAt = performance.now()
+        }
+      })
       observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
     } catch {
       return finish(false)
@@ -610,7 +638,7 @@ export function settleQuietWindowPage(quietMs, maxMs) {
       const now = performance.now()
       if (now - lastActivityAt >= quiet) return finish(true)
       if (now - started >= budget) return finish(false)
-      setTimeout(tick, 25)
+      setTimeout(tick, 20)
     }
     tick()
   })
@@ -734,12 +762,39 @@ export function waitForPaint(maxMs, lateModalMs = 0) {
       }
       const quietMs = 80
       const hasPendingIframe = pendingModalIframes.length > 0
+      const requestedMax = Number(maxMs)
       const idleCapMs = hasPendingIframe
-        ? Math.max(Number(maxMs) || 120, 750)
-        : Math.max(Number(maxMs) || 120, 300)
+        ? Math.max(requestedMax || 120, 750)
+        : hasActiveCombobox
+          ? (Number.isFinite(requestedMax) && requestedMax > 0 && requestedMax < 260 ? requestedMax : 260)
+          : (Number.isFinite(requestedMax) && requestedMax > 0 && requestedMax < 90 ? requestedMax : 90)
       const hardCapMs = hasPendingIframe
         ? Math.max(idleCapMs, 750)
-        : Math.max(idleCapMs + 160, 480)
+        : hasActiveCombobox
+          ? Math.max(idleCapMs + 180, 440)
+          : Math.max(idleCapMs + 160, 250)
+      const isNoiseMutation = record => {
+        if (record?.type !== 'attributes') return false
+        if (record.attributeName !== 'style' && record.attributeName !== 'class') return false
+        let cur = record.target
+        for (let depth = 0; depth < 3 && cur; depth += 1) {
+          if (cur.nodeType === 1) {
+            const rawClass = typeof cur.className === 'string'
+              ? cur.className
+              : typeof cur.className?.baseVal === 'string'
+                ? cur.className.baseVal
+                : String(cur.getAttribute?.('class') ?? '')
+            if (/kix-cursor|sketchy-text-caret|docs-texteventtarget|\b(caret|cursor-blink|blinking-cursor|spinner|loading-spinner)\b/i.test(rawClass)) {
+              return true
+            }
+            const role = String(cur.getAttribute?.('role') ?? '').toLowerCase()
+            const busy = String(cur.getAttribute?.('aria-busy') ?? '').toLowerCase()
+            if (role === 'progressbar' || busy === 'true') return true
+          }
+          cur = cur.parentElement ?? null
+        }
+        return false
+      }
       let finished = false
       let settleTimer
       let loadPaintTimer
@@ -803,7 +858,8 @@ export function waitForPaint(maxMs, lateModalMs = 0) {
         settleTimer = setTimeout(finish, idleCapMs)
         try {
           if (typeof MutationObserver === 'function' && document.documentElement) {
-            observer = new MutationObserver(() => {
+            observer = new MutationObserver(records => {
+              if (Array.isArray(records) && records.length > 0 && records.every(isNoiseMutation)) return
               clearTimeout(settleTimer)
               settleTimer = setTimeout(finish, quietMs)
             })
@@ -1719,6 +1775,35 @@ export function sameLabelRegistryUrl(before, after) {
   const left = String(before ?? '')
   const right = String(after ?? '')
   return left === right || docsSameDocumentUrl(left, right)
+}
+
+/**
+ * Whether a URL change between repeated clicks on one control represents a
+ * document/route navigation rather than an in-page query or anchor state update
+ * (such as counters or pagination rewriting `?c1=1` via `history.replaceState`).
+ * @param {unknown} beforeUrl
+ * @param {unknown} afterUrl
+ * @returns {boolean}
+ */
+export function isRepeatNavigationUrlChange(beforeUrl, afterUrl) {
+  const left = String(beforeUrl ?? '')
+  const right = String(afterUrl ?? '')
+  if (left === right) return false
+  let parsedBefore
+  let parsedAfter
+  try {
+    parsedBefore = new URL(left)
+    parsedAfter = new URL(right)
+  } catch {
+    return true
+  }
+  if (parsedBefore.origin !== parsedAfter.origin || parsedBefore.pathname !== parsedAfter.pathname) {
+    return true
+  }
+  if (parsedBefore.hash !== parsedAfter.hash && (/^#(?:!|\/)/u.test(parsedBefore.hash) || /^#(?:!|\/)/u.test(parsedAfter.hash))) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -5914,7 +5999,7 @@ export function reconcileClickViewChange({
   }
 }
 
-function labelDelta(previousLabels, currentLabels) {
+export function labelDelta(previousLabels, currentLabels) {
   const previous = new Map()
   for (const label of previousLabels ?? []) {
     if (label && Number.isFinite(label.id)) previous.set(label.id, label)
@@ -5932,12 +6017,54 @@ function labelDelta(previousLabels, currentLabels) {
   for (const [id, label] of previous) {
     if (!current.has(id)) removed.push(label)
   }
-  const listed = added.slice(0, 20).map(label => ({
+  const DELTA_CAP = 20
+  let selected = added
+  let prioritized = false
+  let prioritizedCount = 0
+  if (added.length > DELTA_CAP) {
+    const popupRoles = new Set([
+      'menu',
+      'menuitem',
+      'menuitemcheckbox',
+      'menuitemradio',
+      'listbox',
+      'option',
+      'dialog',
+      'alertdialog',
+    ])
+    const hasExplicitOverlay = added.some(l => l?.popup === true || l?.dialog === true)
+    const isPriority = l => (hasExplicitOverlay
+      ? (l?.popup === true || l?.dialog === true)
+      : popupRoles.has(String(l?.role ?? '').toLowerCase()))
+    const hasOverflowPriority = added.slice(DELTA_CAP).some(isPriority)
+    if (hasOverflowPriority) {
+      const keepIndices = new Set()
+      for (let i = 0; i < added.length && keepIndices.size < DELTA_CAP; i += 1) {
+        if (isPriority(added[i])) {
+          keepIndices.add(i)
+          prioritizedCount += 1
+        }
+      }
+      for (let i = 0; i < added.length && keepIndices.size < DELTA_CAP; i += 1) {
+        if (!keepIndices.has(i)) keepIndices.add(i)
+      }
+      selected = []
+      for (let i = 0; i < added.length; i += 1) {
+        if (keepIndices.has(i)) selected.push(added[i])
+      }
+      prioritized = true
+    } else {
+      selected = added.slice(0, DELTA_CAP)
+    }
+  }
+  const listed = selected.map(label => ({
     id: label.id,
     tag: label.tag,
     role: label.role,
     text: label.text,
     disabled: label.disabled === true,
+    ...(label.popup === true ? { popup: true } : {}),
+    ...(label.dialog === true ? { dialog: true } : {}),
     ...(label.frame === undefined ? {} : { frame: label.frame }),
   }))
   return {
@@ -5947,6 +6074,7 @@ function labelDelta(previousLabels, currentLabels) {
     removedCount: removed.length,
     added: listed,
     ...(added.length > listed.length ? { truncated: true } : {}),
+    ...(prioritized ? { prioritized: true, prioritizedCount } : {}),
   }
 }
 
@@ -7842,6 +7970,14 @@ async function click(settings, args) {
     }
     waitEnabledMs = parsedWait
   }
+  let repeat = 1
+  if (args.repeat !== undefined) {
+    const parsedRepeat = Number(args.repeat)
+    if (!Number.isSafeInteger(parsedRepeat) || parsedRepeat < 1 || parsedRepeat > 20) {
+      throw new BrowserError('BAD_ARGUMENT', 'repeat must be an integer from 1 to 20')
+    }
+    repeat = parsedRepeat
+  }
   const requestedViewArg = parseViewArg(args, 'auto')
   let viewMode = requestedViewArg
   const started = performance.now()
@@ -7849,6 +7985,12 @@ async function click(settings, args) {
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
   const canvasEditor = canvasEditorForUrl(tab.url)
+  if (repeat > 1 && canvasEditor) {
+    throw new BrowserError(
+      'CANVAS_REPEAT_UNSUPPORTED',
+      `${canvasEditor} does not support browser_click repeat > 1; click once or use a dedicated Docs tool.`,
+    )
+  }
   const beforeUrl = tab.url ?? ''
   const __afterLookup = performance.now()
   const target = resolveLabelTarget(tab, label)
@@ -7866,7 +8008,7 @@ async function click(settings, args) {
   // press may be retried once by signature; one after a press must never be
   // replayed, because the first press may already have acted.
   let pressDispatched = false
-  const clickOnce = async labelTarget => {
+  const clickOnce = async (labelTarget, perClickWaitEnabledMs = waitEnabledMs) => {
     const guardArgs = confirmGuardActive ? [CONFIRM_GUARD_PATTERN] : []
     const handleClickError = async (error, fallbackLabelText) => {
       const message = error instanceof Error ? error.message : String(error)
@@ -7890,8 +8032,8 @@ async function click(settings, args) {
           tab.id,
           labelTarget.frameId,
           clickLabelled,
-          [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, { phase: 'prepare', ...(waitEnabledMs > 0 ? { waitEnabledMs } : {}) }],
-          1_200 + waitEnabledMs,
+          [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, { phase: 'prepare', ...(perClickWaitEnabledMs > 0 ? { waitEnabledMs: perClickWaitEnabledMs } : {}) }],
+          1_200 + perClickWaitEnabledMs,
         )
         if (!prepared || typeof prepared !== 'object' || prepared.ok === false || prepared.prepared !== true) {
           return prepared
@@ -7958,8 +8100,8 @@ async function click(settings, args) {
         tab.id,
         labelTarget.frameId,
         clickLabelled,
-        [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, ...(waitEnabledMs > 0 ? [{ waitEnabledMs }] : [])],
-        1_200 + waitEnabledMs,
+        [labelTarget.localId, confirmGuardActive ? CONFIRM_GUARD_PATTERN : null, ...(perClickWaitEnabledMs > 0 ? [{ waitEnabledMs: perClickWaitEnabledMs }] : [])],
+        1_200 + perClickWaitEnabledMs,
       )
     } catch (error) {
       return await handleClickError(error)
@@ -7972,7 +8114,8 @@ async function click(settings, args) {
   // reported as this click changing the page. The stored view is still compared
   // separately for the stale-coordinate warning.
   const layoutBaseline = await runInTab(tab.id, pageMetrics, []).catch(() => undefined)
-  let result = await clickOnce(target)
+  let activeTarget = target
+  let result = await clickOnce(activeTarget, waitEnabledMs)
   let reResolved
   // A re-render (virtualized rows in Gmail/Calendar, SPA route swaps) detaches
   // the labelled element and hands the replacement a new id. When nothing was
@@ -7980,7 +8123,7 @@ async function click(settings, args) {
   // label pass on the same page; a weak or ambiguous signature keeps the
   // original refusal, and a press that already happened is never replayed.
   if (result && typeof result === 'object' && result.ok === false && !pressDispatched && isRecoverableLabelCode(result.code)) {
-    const recovered = await recoverStaleLabel(tab, target, beforeUrl)
+    const recovered = await recoverStaleLabel(tab, activeTarget, beforeUrl)
     if (recovered.recovered) {
       if (recovered.recovered.label !== label) {
         reResolved = { from: label, to: recovered.recovered.label, ...recovered.recovered.signature }
@@ -7988,7 +8131,8 @@ async function click(settings, args) {
       if (expectSession.expectation?.text_landed !== undefined) {
         expectSession.context.pageTextFrameId = recovered.recovered.frameId
       }
-      result = await clickOnce(recovered.recovered)
+      activeTarget = recovered.recovered
+      result = await clickOnce(activeTarget, waitEnabledMs)
     }
   }
   // A frame destroyed mid-injection (for example a drag batch reflowing the DOM
@@ -8003,6 +8147,62 @@ async function click(settings, args) {
     const error = new BrowserError(code, typeof result.message === 'string' ? result.message : 'Click failed')
     if (result.clicked) error.clicked = result.clicked
     throw await decorateStaleLabelError(tab, error, result.clicked?.text)
+  }
+  let clicksCompleted = 1
+  let repeatStoppedReason
+  if (repeat > 1) {
+    const mergedSignals = new Set(Array.isArray(result.signals) ? result.signals : [])
+    let anyChanged = result.changed === true
+    let anyScrolledIntoView = result.scrolledIntoView === true
+    let anyScroll = result.scroll
+    let lastResult = result
+    for (let step = 2; step <= repeat; step += 1) {
+      assertCommandActive(settings.signal)
+      if (dialogManager.pending(tab.id)) {
+        repeatStoppedReason = 'dialog-pending'
+        break
+      }
+      if (lastResult.pendingNavigation === true || lastResult.navigated === true) {
+        repeatStoppedReason = 'navigation'
+        break
+      }
+      const tabNow = await chrome.tabs.get(tab.id).catch(() => undefined)
+      if (!tabNow || tabNow.status === 'loading' || isRepeatNavigationUrlChange(beforeUrl, tabNow.url ?? '')) {
+        repeatStoppedReason = 'navigation'
+        break
+      }
+      await pauseInTab(tab.id, 30)
+      assertCommandActive(settings.signal)
+      let next
+      try {
+        next = await clickOnce(activeTarget, 0)
+      } catch (error) {
+        if (error?.code === 'DIALOG_PENDING' || error?.code === 'COMMAND_ABORTED') throw error
+        repeatStoppedReason = typeof error?.code === 'string' ? error.code : 'CLICK_FAILED'
+        break
+      }
+      if (!next || typeof next !== 'object' || next.ok === false) {
+        repeatStoppedReason = typeof next?.code === 'string' ? next.code : 'CLICK_FAILED'
+        break
+      }
+      clicksCompleted += 1
+      lastResult = next
+      if (next.changed === true) anyChanged = true
+      if (next.scrolledIntoView === true) anyScrolledIntoView = true
+      if (next.scroll && Number.isFinite(Number(next.scroll.dy)) && Number(next.scroll.dy) !== 0) {
+        anyScroll = next.scroll
+      }
+      if (Array.isArray(next.signals)) {
+        for (const signal of next.signals) mergedSignals.add(signal)
+      }
+    }
+    result = {
+      ...lastResult,
+      changed: anyChanged || lastResult.changed === true,
+      scrolledIntoView: anyScrolledIntoView || lastResult.scrolledIntoView === true,
+      ...(anyScroll !== undefined ? { scroll: anyScroll } : {}),
+      signals: [...mergedSignals],
+    }
   }
   // A click that had to scroll invalidates the stored screenshot: image-space
   // coordinates from the old frame no longer map. Delete only the image (not the
@@ -8070,6 +8270,7 @@ async function click(settings, args) {
       scrolledIntoView,
       ...(clickScroll ? { scroll: clickScroll } : {}),
       ...(reResolved ? { reResolved } : {}),
+      ...(repeat > 1 ? { clicksCompleted, repeatRequested: repeat, ...(repeatStoppedReason ? { repeatStoppedReason } : {}) } : {}),
       ...(Array.isArray(result.newText) ? { newText: result.newText } : {}),
     }
     inner._actionEvidence = await finishActionExpect(expectSession, tab, inner)
@@ -8133,6 +8334,7 @@ async function click(settings, args) {
     ...(resultScroll ? { scroll: resultScroll } : {}),
     scrolledIntoView,
     ...(reResolved ? { reResolved } : {}),
+    ...(repeat > 1 ? { clicksCompleted, repeatRequested: repeat, ...(repeatStoppedReason ? { repeatStoppedReason } : {}) } : {}),
     clickMs: Math.round(performance.now() - started),
     clickTimings: {
       ...result.timings,
@@ -11728,7 +11930,7 @@ export function docsPageProbe(command, args = {}) {
     return { ok: true, value: String(parts.input.value ?? ''), readback: String(parts.input.value ?? '') === value }
   }
   const tableMenuItem = wantedName => {
-    const all = [...new Set([...nodes('menuitem'), ...nodes('option')])].filter(element => name(element) === wantedName)
+    const all = [...new Set([...nodes('menuitem'), ...nodes('option')])].filter(element => menuItemMatch(element, wantedName))
     const items = all.filter(hitVisible)
     if (items.length === 0) {
       // A long submenu (Format > Table) scrolls on a short viewport, and the
@@ -16688,18 +16890,54 @@ function docsPageSetupMatches(state, args) {
 }
 
 const DOCS_PAGE_SETUP_WAIT_MS = 6_000
+const DOCS_PAGE_SETUP_DIALOG_WAIT_MS = 2_000
+
+async function docsOpenPageSetupViaMenuSearch(context) {
+  try {
+    await docsKey(context, 'page-setup-menu-search', KEY_SPECS.Slash, MODIFIER_BITS.alt)
+    await docsWait(context, 'page-setup-menu-search', 'menuSearch', {}, current => current.present && current.enabled && current.focused, 1_200)
+    await docsNativeText(context, 'page-setup-menu-query', 'setMenuSearch', 'Page setup')
+    await docsWait(context, 'page-setup-menu-query', 'menuSearch', {}, current => current.focused && current.value === 'Page setup', 1_200)
+    const item = await docsWait(context, 'page-setup-menu-item', 'tableMenuItem', { name: 'Page setup' }, current => current.present && !current.disabled && current.point, 1_500)
+    await docsClick(context, 'page-setup-menu-open', item.point)
+    return await docsWait(context, 'page-setup-dialog', 'pageSetup', {}, current => current.open, 3_000)
+  } catch {
+    try { await docsKey(context, 'page-setup-menu-dismiss', KEY_SPECS.Escape) } catch {}
+    return undefined
+  }
+}
 
 async function docsPageSetupFlow(context, args) {
   invalidateDocsExportCache(context.initialUrl)
   let state = await docsProbe(context, 'page-setup-resume', 'pageSetup')
   if (!state.open) {
-    const file = await docsWait(context, 'page-setup-file', 'fileMenu', {}, current => current.present && !current.disabled && current.point, DOCS_PAGE_SETUP_WAIT_MS)
-    await docsClick(context, 'page-setup-file', file.point)
     try {
+      const file = await docsWait(context, 'page-setup-file', 'fileMenu', {}, current => current.present && !current.disabled && current.point, DOCS_PAGE_SETUP_WAIT_MS)
+      await docsClick(context, 'page-setup-file', file.point)
       const item = await docsWait(context, 'page-setup-open', 'pageSetupMenuItem', {}, current => current.present && !current.disabled && current.point, DOCS_PAGE_SETUP_WAIT_MS)
       await docsClick(context, 'page-setup-open', item.point)
-      state = await docsWait(context, 'page-setup-dialog', 'pageSetup', {}, current => current.open, DOCS_PAGE_SETUP_WAIT_MS)
+      try {
+        state = await docsWait(context, 'page-setup-dialog', 'pageSetup', {}, current => current.open, DOCS_PAGE_SETUP_DIALOG_WAIT_MS)
+      } catch (dialogError) {
+        if (dialogError?.code === 'DOCS_WAIT_TIMEOUT') {
+          try {
+            const latest = await docsProbe(context, 'page-setup-cleanup-check', 'pageSetup')
+            if (!latest.open) await docsKey(context, 'page-setup-dismiss', KEY_SPECS.Escape)
+          } catch {}
+          const fallbackState = await docsOpenPageSetupViaMenuSearch(context)
+          if (fallbackState?.open === true) {
+            state = fallbackState
+          } else {
+            throw dialogError
+          }
+        } else {
+          throw dialogError
+        }
+      }
     } catch (error) {
+      if (error && typeof error === 'object' && error.mutationPossible === undefined) {
+        error.mutationPossible = false
+      }
       try {
         const latest = await docsProbe(context, 'page-setup-cleanup-check', 'pageSetup')
         if (!latest.open) await docsKey(context, 'page-setup-dismiss', KEY_SPECS.Escape)
@@ -16818,6 +17056,7 @@ const BATCH_ACTION_FIELDS = [
   'typed', 'pressed', 'points', 'trusted', 'changedCount', 'offScreenCount', 'clickMs',
   'scroll', 'moved', 'wheel', 'requestedPixels', 'container', 'waited', 'navigated',
   'staleScroll', 'scrolledIntoView', 'reResolved', 'newText',
+  'clicksCompleted', 'repeatRequested', 'repeatStoppedReason',
 ]
 const BATCH_ARG_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u
 /** Guard phases and the expectation are accepted on every batch action. */
@@ -16835,7 +17074,7 @@ const BATCH_GUARD_ARG_KEYS = ['before', 'after', 'expect']
  */
 export function batchOpArgKeys(op) {
   const own = {
-    click: ['label', 'wait_enabled_ms', 'view'],
+    click: ['label', 'wait_enabled_ms', 'repeat', 'view'],
     click_at: ['x', 'y', 'points', 'space', 'view_id', 'settle_ms', 'view'],
     drag: [
       'label', 'ref', 'x', 'y', 'to_label', 'to_ref', 'to_x', 'to_y', 'dx', 'dy',
