@@ -16,7 +16,7 @@ function textPage(t, text) {
   globalThis.location = { href: 'https://fixture.test/read' }
   globalThis.document = {
     body: { innerText: text }, documentElement: root, scrollingElement: root,
-    title: 'Reading fixture', querySelectorAll: () => [],
+    title: 'Reading fixture', querySelectorAll: () => [], createTreeWalker: () => ({ nextNode: () => null }),
   }
 }
 
@@ -71,4 +71,77 @@ test('read queries cannot turn canvas chrome into document content or a no-match
   assert.equal(result.query, undefined)
   assert.equal(result.matchCount, undefined)
   assert.match(result.note, /not a reliable copy/)
+})
+
+function composedPage(t) {
+  textPage(t, '')
+  const doc = document
+  doc.defaultView = {
+    getComputedStyle: node => ({
+      display: node.tagName === 'SPAN' || node.tagName === 'SLOT' ? 'inline' : 'block',
+      visibility: 'visible', opacity: '1', whiteSpace: 'normal', ...node.style,
+    }),
+  }
+  const text = nodeValue => ({ nodeType: 3, nodeValue })
+  const element = (tagName, childNodes = [], props = {}) => ({ nodeType: 1, tagName, childNodes, ownerDocument: doc, ...props })
+  const shadow = childNodes => ({ nodeType: 11, childNodes })
+  const body = element('BODY')
+  doc.body = body
+  doc.documentElement = element('HTML', [body])
+  doc.createTreeWalker = () => {
+    let index = 0
+    return { nextNode: () => body.childNodes[index++] ?? null }
+  }
+  return { body, text, element, shadow }
+}
+
+test('composed reading uses assigned slots once, fallback only when empty, and excludes nonrendered text', t => {
+  const { body, text, element, shadow } = composedPage(t)
+  const assigned = element('SPAN', [text('slotted once')])
+  body.childNodes.push(element('DIV', [assigned, text('unassigned hidden')], {
+    shadowRoot: shadow([
+      element('P', [text('Hello '), element('SPAN', [text('world')])]),
+      element('SLOT', [text('unused fallback')], { assignedNodes: () => [assigned] }),
+      element('SLOT', [text(' empty fallback')], { assignedNodes: () => [] }),
+      element('DIV', [text('display hidden')], { style: { display: 'none' } }),
+      element('DIV', [text('opacity hidden')], { style: { opacity: '0' } }),
+      element('P', [text('first\nsecond')], { style: { whiteSpace: 'pre-line' } }),
+      element('SCRIPT', [text('script hidden')]),
+    ]),
+  }), element('DIV', [text('mirror hidden')], { id: 'accessibility_dom_test' }))
+  const result = readPageText('page', 0, 12000, [])
+  assert.match(result.text, /Hello world/)
+  assert.equal(result.text.split('slotted once').length - 1, 1)
+  assert.match(result.text, /empty fallback/)
+  assert.match(result.text, /first\nsecond/)
+  assert.doesNotMatch(result.text, /hidden|unused fallback/)
+  assert.equal(result.readIncomplete, undefined)
+  assert.equal(result.deepText, true)
+})
+
+test('composed reads report node and text budgets instead of claiming complete empty matches', t => {
+  const { body, text, element, shadow } = composedPage(t)
+  const host = element('DIV', [], { shadowRoot: shadow(Array.from({ length: 20_005 }, () => text('x '))) })
+  body.childNodes.push(host)
+  const nodes = readPageText('page', 0, 500, [], 'absent')
+  assert.equal(nodes.readIncomplete, true)
+  assert.ok(nodes.readWarnings.includes('scan-limit'))
+  assert.equal(nodes.matchCount, 0)
+  host.shadowRoot = shadow([text('x'.repeat(1_000_001))])
+  const chars = readPageText('page', 0, 500, [])
+  assert.equal(chars.readIncomplete, true)
+  assert.ok(chars.readWarnings.includes('text-limit'))
+  assert.ok(chars.totalChars <= 1_000_000)
+  assert.equal(chars.text.length, 500)
+})
+
+test('composed reads bound deeply nested elements without a recursive overflow', t => {
+  const { body, text, element, shadow } = composedPage(t)
+  let node = text('too deep')
+  for (let i = 0; i < 100; i += 1) node = element('DIV', [node])
+  body.childNodes.push(element('DIV', [], { shadowRoot: shadow([node]) }))
+  const result = readPageText('page', 0, 12000, [])
+  assert.equal(result.readIncomplete, true)
+  assert.ok(result.readWarnings.includes('scan-limit'))
+  assert.doesNotMatch(result.text, /too deep/)
 })

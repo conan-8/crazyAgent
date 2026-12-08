@@ -6814,6 +6814,8 @@ export function readPageText(scope, offset, maxChars, canvasEditors, query, any 
     .trim()
 
   let full = ''
+  const readWarnings = new Set()
+  let deepText = false
   if (scope === 'viewport') {
     const blockTags = new Set([
       'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT', 'FIELDSET',
@@ -6858,9 +6860,131 @@ export function readPageText(scope, offset, maxChars, canvasEditors, query, any 
     }
     full = parts.join(' ')
   } else {
-    full = (document.body && document.body.innerText)
-      || (document.documentElement && document.documentElement.innerText)
-      || ''
+    const pageRoot = document.body || document.documentElement
+    const maxNodes = 20_000
+    const maxChars = 1_000_000
+    const walker = document.createTreeWalker(pageRoot, 1)
+    let candidate = pageRoot
+    let scanned = 0
+    while (candidate && scanned < maxNodes) {
+      scanned += 1
+      if (candidate.shadowRoot || candidate.tagName === 'IFRAME' || String(candidate.id ?? '').startsWith('accessibility_dom')) {
+        deepText = true
+        break
+      }
+      candidate = walker.nextNode()
+    }
+    if (candidate && !deepText) {
+      readWarnings.add('scan-limit')
+      deepText = true
+    }
+    if (!deepText) {
+      full = (document.body && document.body.innerText)
+        || (document.documentElement && document.documentElement.innerText)
+        || ''
+    } else {
+      const parts = []
+      const seen = new WeakSet()
+      const skippedTags = new Set(['HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'OBJECT', 'VIDEO', 'AUDIO'])
+      let visited = 0
+      let chars = 0
+      const append = text => {
+        const remaining = maxChars - chars
+        if (text.length > remaining) readWarnings.add('text-limit')
+        const part = text.slice(0, remaining)
+        parts.push(part)
+        chars += part.length
+      }
+      const walk = (node, depth = 0, textStyle = null) => {
+        if (!node || seen.has(node)) return
+        if (visited >= maxNodes || chars >= maxChars) {
+          readWarnings.add(chars >= maxChars ? 'text-limit' : 'scan-limit')
+          return
+        }
+        seen.add(node)
+        visited += 1
+        if (depth > 64) {
+          readWarnings.add('scan-limit')
+          return
+        }
+        if (node.nodeType === 3) {
+          if (textStyle?.visibility === 'hidden' || textStyle?.visibility === 'collapse') return
+          const text = String(node.nodeValue ?? '')
+          append(/^(pre|pre-wrap|break-spaces)$/u.test(textStyle?.whiteSpace ?? '')
+            ? text
+            : textStyle?.whiteSpace === 'pre-line' ? text.replace(/[ \t\r\f]+/gu, ' ') : text.replace(/\s+/gu, ' '))
+          return
+        }
+        if (node.nodeType !== 1 && node.nodeType !== 11) return
+        if (node.nodeType === 11) {
+          for (const child of node.childNodes) {
+            walk(child, depth + 1, textStyle)
+            if (visited >= maxNodes || chars >= maxChars) {
+              readWarnings.add(chars >= maxChars ? 'text-limit' : 'scan-limit')
+              break
+            }
+          }
+          return
+        }
+        if (String(node.id ?? '').startsWith('accessibility_dom')) return
+        if (skippedTags.has(node.tagName)) return
+        const win = node.ownerDocument?.defaultView
+        if (!win) {
+          readWarnings.add('detached-document')
+          return
+        }
+        const style = win.getComputedStyle(node)
+        if (style.display === 'none' || Number(style.opacity) === 0 || style.contentVisibility === 'hidden') return
+        const block = /^(block|flow-root|flex|grid|list-item|table(?!-cell))/u.test(style.display)
+        if (block || node.tagName === 'BR') append('\n')
+        if (node.tagName === 'IFRAME') {
+          if (style.visibility === 'hidden' || style.visibility === 'collapse') return
+          const rect = node.getBoundingClientRect()
+          if (rect.width <= 0 || rect.height <= 0) return
+          let frame
+          try {
+            frame = node.contentDocument
+          } catch (error) {
+            if (error?.name !== 'SecurityError') throw error
+          }
+          if (!frame?.body) {
+            readWarnings.add('inaccessible-frame')
+          } else {
+            const canvasFrame = (Array.isArray(canvasEditors) ? canvasEditors : []).some(editor => {
+              try { return new RegExp(editor.pattern, 'u').test(frame.URL) } catch { return false }
+            })
+            const area = Math.max(1, (frame.defaultView?.innerWidth ?? 0) * (frame.defaultView?.innerHeight ?? 0))
+            const canvasSurface = [...frame.querySelectorAll('canvas')].some(canvas => {
+              const box = canvas.getBoundingClientRect()
+              return box.width >= 320 && box.height >= 200 && box.width * box.height >= area * 0.25
+                && canvas.closest('[contenteditable="false"],[role="application"],[role="textbox"],[role="document"]')
+            })
+            if (canvasFrame || canvasSurface) {
+              readWarnings.add('canvas-frame')
+            } else {
+              append('\n')
+              walk(frame.documentElement, depth + 1)
+              append('\n')
+            }
+          }
+        } else if (node.shadowRoot) {
+          walk(node.shadowRoot, depth + 1, style)
+        } else {
+          const assigned = node.tagName === 'SLOT' ? node.assignedNodes({ flatten: true }) : []
+          for (const child of assigned.length ? assigned : node.childNodes) {
+            walk(child, depth + 1, style)
+            if (visited >= maxNodes || chars >= maxChars) {
+              readWarnings.add(chars >= maxChars ? 'text-limit' : 'scan-limit')
+              break
+            }
+          }
+        }
+        if (style.display === 'table-cell') append('\t')
+        if (block) append('\n')
+      }
+      walk(document.documentElement)
+      full = parts.join('')
+    }
   }
 
   full = normalize(full)
@@ -6940,6 +7064,8 @@ export function readPageText(scope, offset, maxChars, canvasEditors, query, any 
     truncated,
     nextOffset: truncated ? start + text.length : null,
     ...(typeof query === 'string' ? { query, any, matchCount } : {}),
+    ...(deepText ? { deepText: true } : {}),
+    ...(readWarnings.size ? { readIncomplete: true, readWarnings: [...readWarnings] } : {}),
     viewport,
     scroll,
     title: document.title,
@@ -6980,6 +7106,8 @@ async function readText(settings, scope, offset, maxChars, queryArgs = {}) {
     truncated: result.truncated,
     nextOffset: result.nextOffset,
     ...(typeof result.query === 'string' ? { query: result.query, any: result.any, matchCount: result.matchCount } : {}),
+    ...(result.deepText === true ? { deepText: true } : {}),
+    ...(result.readIncomplete === true ? { readIncomplete: true, readWarnings: result.readWarnings } : {}),
     ...(result.textUnreliable === true
       ? {
           textUnreliable: true,

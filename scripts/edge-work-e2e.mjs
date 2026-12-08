@@ -938,5 +938,32 @@ assert.equal(queryRead.viewport.text, '', 'viewport query must not widen to the 
 assert.deepEqual(queryRead.after, queryRead.before, 'read queries leave page, focus, selection, and scroll unchanged')
 console.log('PASS text queries — literal all/any matching, context, filtered pagination, viewport scope, no mutation')
 
+const deepRead = await evaluate(`(async () => { ${prefix}
+  const before = (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    value: document.getElementById('sentinel').value, focus: document.activeElement.id,
+    selection: getSelection().toString(), scroll: [scrollX, scrollY], url: location.href,
+  }) }))[0].result
+  const page = await mod.execute('read_text', { scope: 'page' }, settings)
+  const query = await mod.execute('read_text', { query: 'FrameToken origin' }, settings)
+  const viewport = await mod.execute('read_text', { scope: 'viewport' }, settings)
+  const after = (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    value: document.getElementById('sentinel').value, focus: document.activeElement.id,
+    selection: getSelection().toString(), scroll: [scrollX, scrollY], url: location.href,
+  }) }))[0].result
+  return { before, after, page, query, viewport }
+})()`)
+for (const token of ['DeepShadowToken', 'NestedShadowToken', 'SlottedToken', 'FallbackToken', 'FrameToken']) {
+  assert.ok(deepRead.page.text.includes(token), 'composed page includes ' + token)
+  assert.equal(deepRead.page.text.split(token).length - 1, 1, token + ' appears exactly once')
+}
+assert.doesNotMatch(deepRead.page.text, /UnassignedToken|UnusedFallbackToken|Hidden\w*Token|ZeroAreaFrameToken|OpaqueFrameToken|MirrorToken/)
+assert.equal(deepRead.page.readIncomplete, true)
+assert.ok(deepRead.page.readWarnings.includes('inaccessible-frame'))
+assert.equal(deepRead.query.matchCount, 1)
+assert.match(deepRead.query.text, /FrameToken from same origin/)
+assert.doesNotMatch(deepRead.viewport.text, /DeepShadowToken|NestedShadowToken|FrameToken/)
+assert.deepEqual(deepRead.after, deepRead.before)
+console.log('PASS composed text — nested shadows, slots once, same-origin frame, excluded hidden/mirror text, boundary warning')
+
 console.log('\nALL WORK CHECKS PASSED')
 panel.close()

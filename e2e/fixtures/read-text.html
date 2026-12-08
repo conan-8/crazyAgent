@@ -11,7 +11,19 @@ Middle
 South alpha USD[42]
 Context end</pre>
 <pre id="long-lines"></pre>
+<section id="composed">
+  <div id="shadow-host"><span slot="named">SlottedToken once</span><span>UnassignedToken hidden</span></div>
+  <iframe id="read-frame" srcdoc="<p>FrameToken from same origin</p><p hidden>HiddenFrameToken</p>"></iframe>
+  <iframe hidden srcdoc="<p>HiddenWholeFrameToken</p>"></iframe>
+  <iframe style="width:0;height:0;border:0" srcdoc="<p>ZeroAreaFrameToken</p>"></iframe>
+  <iframe sandbox srcdoc="<p>OpaqueFrameToken</p>"></iframe>
+  <div id="accessibility_dom_fixture">MirrorToken excluded</div>
+  <div hidden>HiddenPageToken</div>
+</section>
 <div class="offscreen">Viewport excluded marker</div>
 <script>
   document.getElementById('long-lines').textContent = Array.from({ length: 60 }, (_, i) => `Ledger entry ${i}: fixed fixture amount`).join('\n')
+  const shadow = document.getElementById('shadow-host').attachShadow({ mode: 'open' })
+  shadow.innerHTML = '<p>DeepShadowToken visible</p><slot name="named">UnusedFallbackToken</slot><slot name="empty">FallbackToken visible</slot><div id="nested"></div><span hidden>HiddenShadowToken</span>'
+  shadow.getElementById('nested').attachShadow({ mode: 'open' }).innerHTML = '<p>NestedShadowToken visible</p>'
 </script>

@@ -1596,6 +1596,25 @@ test('read_text query validation, forwarding, and empty-match output preserve re
   assert.equal(commands.length, before, 'invalid queries never reach the bridge')
 })
 
+test('read_text incomplete extraction qualifies totals and empty matches', async t => {
+  const { server, url } = await startFakeBridge({
+    respond: op => op === 'read_text' ? {
+      ...READ_TEXT, text: '', totalChars: 0, nextOffset: null, truncated: false,
+      query: 'missing', any: false, matchCount: 0, deepText: true,
+      readIncomplete: true, readWarnings: ['inaccessible-frame', 'scan-limit'],
+    } : undefined,
+  })
+  t.after(() => { for (const client of server.clients) client.terminate(); server.close() })
+  const fake = makeContext()
+  apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test' })
+  t.after(() => fake.dispose())
+  const result = await fake.tools.get('browser_read_text').execute({ query: 'missing' }, { callId: 'incomplete', signal: new AbortController().signal })
+  assert.equal(result.content.length, 1)
+  assert.match(result.content[0].text, /incomplete read: inaccessible-frame, scan-limit/)
+  assert.match(result.content[0].text, /extracted text only, not the entire page/)
+  assert.match(result.content[0].text, /closed shadow roots are not inspected/)
+})
+
 test('find validates arguments, returns bounded matches, and reveals with one fresh view', async t => {
   const { server, url, commands } = await startFakeBridge()
   t.after(() => {

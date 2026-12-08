@@ -254,7 +254,7 @@ There are **34 standing model-facing tools**: 25 general browser tools, 8 Docs t
 | Tool | Purpose |
 |---|---|
 | `browser_screenshot` | Viewport, bounded full-page, or in-viewport region capture; optional clean PNG to the agent clipboard |
-| `browser_read_text` | Paginated rendered page or viewport text; optional literal `query` filters matching lines plus context (`any:true` for any word) without screenshots or scrolling |
+| `browser_read_text` | Paginated rendered text; page scope includes open shadows/slots and same-origin frames with incomplete-read warnings. Optional literal `query` filters lines plus context (`any:true` for any word); no screenshots or scrolling |
 | `browser_find` | Bounded fallback search across rendered text, control names, non-password values, frames, and open shadow roots; guarded scroll-only reveal |
 | `browser_table` | Read editable HTML tables or validate and write 1–100 semantic cell targets with readback |
 | `browser_click` | Click a persistent numbered DOM label, including open shadow DOM and accessible frames |
