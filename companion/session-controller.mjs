@@ -338,15 +338,15 @@ export class SessionController {
       return
     }
     if (frame.kind === 'plan') {
-      // M2: capture the live plan as the carry-over snapshot. Malformed frames
-      // are ignored (fail closed); the provider already validated the list.
+      // Capture the live plan for mid-turn reruns, panel reconnects, and (when
+      // Marathon is on) cross-turn carry-over. Malformed frames are ignored.
       const seed = normalizePlanSeed(frame)
       if (seed !== null) {
         this.planTurnSnapshot = { ...seed, updatedAt: new Date().toISOString(), turnId: this.turnId }
       }
-      // Any plan activity puts browser_plan in this chat's history, which stays
-      // visible to the model after the switch is turned off.
-      this.planToolSeenInChat = true
+      // Only Marathon plan history triggers <marathon_off> after switching off;
+      // normal turns using browser_plan stay independent.
+      if (this.currentTurnInfo?.marathon === true) this.planToolSeenInChat = true
       return
     }
     if (frame.kind !== 'turn-outcome' || !Number.isSafeInteger(frame.turn)) return
@@ -1145,7 +1145,16 @@ export class SessionController {
    */
   runningTurn() {
     if (!this.running || this.currentTurnInfo === undefined) return null
-    return { running: true, ...this.currentTurnInfo }
+    return {
+      running: true,
+      ...this.currentTurnInfo,
+      ...(this.planTurnSnapshot === undefined ? {} : {
+        plan: {
+          revision: this.planTurnSnapshot.revision,
+          items: this.planTurnSnapshot.items.map(item => ({ ...item })),
+        },
+      }),
+    }
   }
 
   async newChat() {
@@ -1322,6 +1331,8 @@ export class SessionController {
       // covered by the provider's first-Docs-call fail-safe.
       this.ledger.noteInitialTab(view?.tab)
       const docsMode = isDocsDocumentUrl(view?.tab?.url)
+      const docsToolsMode = docsMode || view?.docsDocumentTabOpen === true
+      bridge.setDocsMode?.(docsToolsMode)
       const activeSessionId = typeof runner.sessionId === 'string' && runner.sessionId.length > 0 ? runner.sessionId : null
       const sendDocsMode = docsMode && (activeSessionId === null || this.docsGuidanceSentSessionId !== activeSessionId)
       const diaryMatch = this.diaryStore !== null
@@ -1438,7 +1449,7 @@ export class SessionController {
         turnStats.docsModeSentInPrompt = resend ? sendDocsMode : retryDocsMode
         // M2: re-arm with the CURRENT plan snapshot, not the turn-start one.
         const currentSeed = this.#currentPlanSeed()
-        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, planSeed: currentSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}), ...(diaryContext ? { diaryContext } : {}) })
+        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, docsMode: docsToolsMode, planSeed: currentSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}), ...(diaryContext ? { diaryContext } : {}) })
         const notice = rerunCode === 'MALFORMED_RESPONSE'
           ? (midRunMalformed ? MALFORMED_TOOL_RETRY_NOTICE : MALFORMED_RETRY_NOTICE)
           : REQUEST_RETRY_NOTICE

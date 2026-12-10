@@ -704,6 +704,31 @@ export function dragProbe(request) {
       return { connected, children: { measured: false }, text: { measured: false } }
     }
   }
+  const listOrderSnapshot = element => {
+    try {
+      const parent = element?.parentElement
+      if (!parent) return null
+      const children = Array.from(parent.children ?? []).filter(child => {
+        const rect = rectOf(child)
+        const style = getComputedStyle(child)
+        return rect.width > 1 && rect.height > 1 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
+      })
+      if (children.length < 2 || children.length > 50) return null
+      const labelState = globalThis.__crazyagent
+      return {
+        containerId: identity(parent),
+        container: describe(parent),
+        items: children.map((child, index) => ({
+          index: index + 1,
+          ...labelState?.idsByElement?.get(child) === undefined ? {} : { localId: labelState.idsByElement.get(child) },
+          tag: String(child.tagName ?? 'element').toLowerCase(),
+          text: String(normalizedText(child) || child.getAttribute?.('aria-label') || '').replace(/\s+/gu, ' ').trim().slice(0, 80),
+        })),
+      }
+    } catch {
+      return null
+    }
+  }
   if (request.phase === 'after') {
     const session = sessions.get(request.token)
     if (!session?.source && !session?.destination) return { ok: false, code: 'DRAG_MEASURE_STALE', message: 'The drag measurement session is no longer available.' }
@@ -713,6 +738,7 @@ export function dragProbe(request) {
       snapshot: source,
       source,
       destination: session.destination ? destinationSnapshot(session.destination.element) : { connected: false },
+      listOrder: session.source ? listOrderSnapshot(session.source.element) : null,
     }
   }
   const hoverScaledInPlace = (before, after) => {
@@ -1054,6 +1080,18 @@ export async function executeDrag(args, io = {}) {
       destination: destination.target?.surface,
     })
     const distancePx = Math.round(Math.hypot(to.x - from.x, to.y - from.y) * 10) / 10
+    const listOrder = outcome.changed === true && !outcome.surface
+      && (sourceOutcome.checks.parent === 'changed' || sourceOutcome.checks.index === 'changed')
+      && measuredSource.listOrder
+      ? {
+          ...measuredSource.listOrder,
+          frameId: source.frameId,
+          items: measuredSource.listOrder.items.map(({ localId, ...item }) => ({
+            ...item,
+            ...localId === undefined ? {} : { label: source.frameId === 0 ? localId : source.frameId * 100_000 + localId },
+          })),
+        }
+      : undefined
     if (outcome.changed === false && outcome.complete) {
       throw dragFailure('DRAG_NO_EFFECT', 'The drag was dispatched, but every applicable source, destination, value, and selection check stayed unchanged. Drop dispatch is not success evidence; inspect the target or use a semantic control instead of repeating the same drag.', {
         mutationPossible: true,
@@ -1085,6 +1123,7 @@ export async function executeDrag(args, io = {}) {
         outcome,
         sourceOutcome,
         destinationOutcome,
+        ...(listOrder ? { listOrder } : {}),
       },
     }
   } catch (error) {

@@ -81,7 +81,7 @@ assert.equal(debuggerRun, 'started')
 
 const prefix = `const mod = await import('./browser.js')
   const tabs = await chrome.tabs.query({})
-  const tab = tabs.find(item => item.url?.includes('/expect.html'))
+  const tab = tabs.find(item => item.url?.includes('/expect.html')) ?? tabs.find(item => item.url?.includes('/second.html'))
   const settings = { ...mod.DEFAULT_SETTINGS }
   const prop = async (id, name) => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: (id, name) => document.getElementById(id)?.[name] ?? null, args: [id, name] }))[0].result
   const text = async id => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: id => document.getElementById(id)?.textContent ?? '', args: [id] }))[0].result
@@ -141,7 +141,7 @@ assert.equal(diverged.expectation.checks[0].reason, 'missing-after')
 assert.equal(diverged.outcome.ok, true)
 assert.equal(diverged.state.value, 'Once')
 assert.equal(diverged.state.inputEvents, 3, JSON.stringify(diverged.state))
-console.log('PASS diverged expectation performs no repair or second input')
+console.log('PASS diverged expectation performs no repair beyond the one input event per typing action')
 
 const pixels = await evaluate(`(async () => { ${prefix}
   const result = await mod.execute('click', { label: ${setup.create}, view: 'none', expect: { pixel_changed: true } }, settings)
@@ -371,6 +371,110 @@ assert.equal(clickNavigated.expectation.checks[0].observed, 'unknown')
 assert.equal(clickNavigated.expectation.checks[0].reason, 'scope-mismatch')
 assert.match(clickNavigated.url, /second\.html/)
 console.log('PASS click text_landed unknown after navigating away (independent URL read)')
+
+const preflightSetup = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tab.id, { url: '${BASE}/expect.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const view = await mod.execute('snapshot', {}, settings)
+  const byText = text => view.labels.find(label => label.text === text)
+  return { create: byText('Create')?.id, openDialog: byText('Open dialog')?.id }
+})()`)
+assert.ok(preflightSetup.create && preflightSetup.openDialog, 'batch pre-flight controls are labelled')
+
+const unknownLater = await evaluate(`(async () => { ${prefix}
+  const before = await state()
+  let failure
+  try {
+    await mod.execute('batch', { view: 'none', actions: [
+      { op: 'click', args: { label: ${preflightSetup.create} } },
+      { op: 'press_key', args: { key: 'Enter' } },
+      { op: 'click', args: { label: 999999 } },
+    ] }, settings)
+  } catch (error) { failure = { code: error.code, message: error.message, attempted: error.attempted, mutationPossible: error.mutationPossible } }
+  return { failure, before, after: await state() }
+})()`)
+assert.equal(unknownLater.failure.code, 'BATCH_PRECONDITION_FAILED')
+assert.equal(unknownLater.failure.attempted, false)
+assert.equal(unknownLater.failure.mutationPossible, false)
+assert.match(unknownLater.failure.message, /action 3 click label 999999 is unknown/u)
+assert.equal(unknownLater.after.count, unknownLater.before.count, 'step 1 Create never ran')
+assert.equal(unknownLater.after.dispatchCount, unknownLater.before.dispatchCount, 'no pointer input ran')
+assert.equal(unknownLater.after.inputEvents, unknownLater.before.inputEvents, 'no key input ran')
+console.log('PASS batch unknown step-3 label refuses before step-1 input')
+
+const detachedLater = await evaluate(`(async () => { ${prefix}
+  const before = await state()
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { document.getElementById('open-dialog').remove() } })
+  let failure
+  try {
+    await mod.execute('batch', { view: 'none', actions: [
+      { op: 'click', args: { label: ${preflightSetup.create} } },
+      { op: 'click', args: { label: ${preflightSetup.openDialog} } },
+    ] }, settings)
+  } catch (error) { failure = { code: error.code, message: error.message, attempted: error.attempted, mutationPossible: error.mutationPossible } }
+  return { failure, before, after: await state() }
+})()`)
+assert.equal(detachedLater.failure.code, 'BATCH_PRECONDITION_FAILED')
+assert.equal(detachedLater.failure.attempted, false)
+assert.equal(detachedLater.failure.mutationPossible, false)
+assert.match(detachedLater.failure.message, /action 2 click label \d+ is detached/u)
+assert.equal(detachedLater.after.count, detachedLater.before.count, 'detached step 2 still blocks step 1')
+assert.equal(detachedLater.after.dispatchCount, detachedLater.before.dispatchCount)
+console.log('PASS batch detached later label refuses before step-1 input')
+
+const dynamicGuarded = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tab.id, { url: '${BASE}/expect.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const view = await mod.execute('snapshot', {}, settings)
+  const create = view.labels.find(label => label.text === 'Create')?.id
+  const dynamicId = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => globalThis.__crazyagent?.nextId ?? null }))[0].result
+  const before = await state()
+  const result = await mod.execute('batch', { view: 'none', actions: [
+    { op: 'click', args: { label: create } },
+    { op: 'click', args: { label: dynamicId, before: { text: 'Follow up', timeout_ms: 1000 } } },
+  ] }, settings)
+  return { create, dynamicId, before, result, after: await state() }
+})()`)
+assert.ok(dynamicGuarded.create && dynamicGuarded.dynamicId, 'the fixture can name the next dynamically assigned label')
+assert.equal(dynamicGuarded.result.batch.ok, true, JSON.stringify(dynamicGuarded.result.actions))
+assert.equal(dynamicGuarded.result.actions[1].before.found, true)
+assert.equal(dynamicGuarded.result.actions[1].clicked.text, 'Follow up')
+assert.equal(dynamicGuarded.after.count, '1')
+assert.equal(dynamicGuarded.after.followUp, true)
+assert.equal(dynamicGuarded.after.dispatchCount, dynamicGuarded.before.dispatchCount + 2, 'Create and the new Follow up each received one real click')
+console.log('PASS before-guarded dynamic label relabels and clicks only after its wait')
+
+const wrongDynamic = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tab.id, { url: '${BASE}/expect.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const view = await mod.execute('snapshot', {}, settings)
+  const create = view.labels.find(label => label.text === 'Create')?.id
+  const wrongId = (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => globalThis.__crazyagent?.nextId ?? null }))[0].result + 1
+  await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => {
+    document.getElementById('create').addEventListener('click', () => {
+      const other = document.createElement('button')
+      other.id = 'other-dynamic'
+      other.type = 'button'
+      other.textContent = 'Other dynamic control'
+      document.getElementById('follow-up').after(other)
+    })
+  } })
+  const before = await state()
+  const result = await mod.execute('batch', { view: 'none', actions: [
+    { op: 'click', args: { label: create } },
+    { op: 'click', args: { label: wrongId, before: { text: 'Follow up', timeout_ms: 1000 } } },
+  ] }, settings)
+  return { before, result, wrongId, after: await state() }
+})()`)
+assert.equal(wrongDynamic.result.batch.ok, false, JSON.stringify({ wrongId: wrongDynamic.wrongId, actions: wrongDynamic.result.actions }))
+assert.equal(wrongDynamic.result.actions[0].ok, true)
+assert.equal(wrongDynamic.result.actions[1].error.code, 'BATCH_PRECONDITION_FAILED')
+assert.equal(wrongDynamic.result.actions[1].attempted, false)
+assert.equal(wrongDynamic.result.actions[1].mutationPossible, false)
+assert.equal(wrongDynamic.after.count, '1', 'the earlier Create step remains completed, not rolled back')
+assert.equal(wrongDynamic.after.followUp, true)
+assert.equal(wrongDynamic.after.dispatchCount, wrongDynamic.before.dispatchCount + 1, 'the wrong dynamic id receives no click')
+console.log('PASS wrong dynamic id refuses after relabeling without guessing or replaying earlier steps')
 
 const debuggerRunEnd = await evaluate(`(async () => {
   const mod = await import('./browser.js')

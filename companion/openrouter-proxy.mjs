@@ -7,16 +7,19 @@
  * or `:latency` model suffix). Pointing DSH's generated `llm.patch.yml`
  * `baseURL` at this loopback relay injects latency-sorted routing on plain
  * OpenRouter chat/completions calls while keeping API keys, `x-session-id`,
- * cost accounting, `:nitro`/`:floor`, and SSE streaming intact without forking DSH.
+ * cost accounting, `:floor`, and SSE streaming intact without forking DSH.
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http'
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https'
-import { normalizeBaseUrl, splitRoutingSuffix } from './openrouter.mjs'
+import { StringDecoder } from 'node:string_decoder'
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
+import { extractOpenRouterCostUsd, normalizeBaseUrl, splitRoutingSuffix } from './openrouter.mjs'
 
 export const DEFAULT_OPENROUTER_ROUTING = 'latency'
 const MAX_CHAT_BODY_BYTES = 64 * 1024 * 1024
+const MAX_USAGE_JSON_BYTES = 2 * 1024 * 1024
 
 const REQUEST_HOP_BY_HOP = new Set([
   'host',
@@ -70,12 +73,11 @@ export function isOpenRouterBaseUrl(baseUrl) {
 /**
  * Effective routing strategy applied to chat/completions requests for telemetry.
  * @param {{ baseUrl?: unknown, modelId?: unknown, routing?: 'latency' | 'off', proxyActive?: boolean }} options
- * @returns {'latency' | 'nitro' | 'floor' | 'direct'}
+ * @returns {'latency' | 'floor' | 'direct'}
  */
 export function effectiveOpenRouterRouting({ baseUrl, modelId, routing = DEFAULT_OPENROUTER_ROUTING, proxyActive = false } = {}) {
   if (!proxyActive || routing === 'off' || !isOpenRouterBaseUrl(baseUrl)) return 'direct'
   const { suffix } = splitRoutingSuffix(modelId)
-  if (suffix === ':nitro') return 'nitro'
   if (suffix === ':floor') return 'floor'
   return 'latency'
 }
@@ -83,7 +85,7 @@ export function effectiveOpenRouterRouting({ baseUrl, modelId, routing = DEFAULT
 /**
  * Inject `{ provider: { sort: 'latency' } }` into a `/chat/completions` JSON
  * payload when routing is `'latency'`, no explicit `provider` object is set,
- * and the model id does not explicitly ask for `:nitro` or `:floor`.
+ * and the model id does not explicitly ask for `:floor`.
  * Never parses or logs credentials.
  * @param {Buffer} rawBuffer
  * @param {'latency' | 'off'} [routing]
@@ -104,13 +106,199 @@ export function applyLatencyRoutingToBody(rawBuffer, routing = DEFAULT_OPENROUTE
     return { body: rawBuffer, injected: false }
   }
   const { suffix } = splitRoutingSuffix(parsed.model)
-  if (suffix === ':nitro' || suffix === ':floor') {
+  if (suffix === ':floor') {
     return { body: rawBuffer, injected: false }
   }
   parsed.provider = { sort: 'latency' }
   return {
     body: Buffer.from(JSON.stringify(parsed), 'utf8'),
     injected: true,
+  }
+}
+
+/**
+ * Prepare a `/chat/completions` JSON payload for OpenRouter:
+ * - Injects `{ provider: { sort: 'latency' } }` when `routing === 'latency'`
+ *   and no explicit `provider` or `:floor` suffix is set.
+ * - Ensures `usage: { include: true }` so OpenRouter returns exact billed cost
+ *   accounting (`usage.cost` and BYOK `cost_details`) on every response.
+ * @param {Buffer} rawBuffer
+ * @param {'latency' | 'off'} [routing]
+ * @returns {{ body: Buffer, injected: boolean }}
+ */
+export function prepareOpenRouterChatBody(rawBuffer, routing = DEFAULT_OPENROUTER_ROUTING) {
+  let parsed
+  try {
+    parsed = JSON.parse(rawBuffer.toString('utf8'))
+  } catch {
+    return { body: rawBuffer, injected: false }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { body: rawBuffer, injected: false }
+  }
+  let changed = false
+  let injected = false
+  if (routing === 'latency' && parsed.provider === undefined) {
+    const { suffix } = splitRoutingSuffix(parsed.model)
+    if (suffix !== ':floor') {
+      parsed.provider = { sort: 'latency' }
+      changed = true
+      injected = true
+    }
+  }
+  if (parsed.usage === undefined) {
+    parsed.usage = { include: true }
+    changed = true
+  } else if (parsed.usage && typeof parsed.usage === 'object' && !Array.isArray(parsed.usage) && parsed.usage.include === undefined) {
+    parsed.usage = { ...parsed.usage, include: true }
+    changed = true
+  }
+  if (!changed) return { body: rawBuffer, injected: false }
+  return {
+    body: Buffer.from(JSON.stringify(parsed), 'utf8'),
+    injected,
+  }
+}
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function createDecompressor(encodingHeader) {
+  const encoding = typeof encodingHeader === 'string' ? encodingHeader.trim().toLowerCase() : ''
+  if (encoding === 'gzip' || encoding === 'x-gzip') return createGunzip()
+  if (encoding === 'deflate') return createInflate()
+  if (encoding === 'br') return createBrotliDecompress()
+  return null
+}
+
+/**
+ * Non-blocking response tap that extracts OpenRouter `usage` (and `cost`) from
+ * SSE or JSON `/chat/completions` responses without delaying chunk forwarding.
+ * `end(done)` guarantees `onUsage` runs before `res.end()` is called.
+ */
+function createOpenRouterResponseTap({ statusCode, headers, sessionId, onUsage }) {
+  if (typeof onUsage !== 'function' || statusCode < 200 || statusCode >= 300) return null
+  const contentType = typeof headers['content-type'] === 'string' ? headers['content-type'].toLowerCase() : ''
+  const isSse = contentType.includes('text/event-stream')
+  const isJson = !isSse && contentType.includes('application/json')
+  if (!isSse && !isJson) return null
+
+  let responseId = null
+  let lastUsage = null
+  const decoder = isSse ? new StringDecoder('utf8') : null
+  let lineBuf = ''
+  const jsonChunks = []
+  let jsonBytes = 0
+  let jsonOverflow = false
+  let destroyed = false
+
+  const processSseLine = rawLine => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (!line.startsWith('data:')) return
+    const payload = line.slice(5).trim()
+    if (!payload || payload === '[DONE]') return
+    let parsed
+    try {
+      parsed = JSON.parse(payload)
+    } catch {
+      return
+    }
+    if (!isPlainObject(parsed)) return
+    if (typeof parsed.id === 'string' && parsed.id.length > 0) responseId = parsed.id
+    if (isPlainObject(parsed.usage)) lastUsage = parsed.usage
+  }
+
+  const onDecodedChunk = chunk => {
+    if (destroyed) return
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    if (isSse) {
+      lineBuf += decoder.write(buf)
+      const lines = lineBuf.split('\n')
+      lineBuf = lines.pop() ?? ''
+      for (const line of lines) processSseLine(line)
+      return
+    }
+    if (jsonOverflow) return
+    jsonBytes += buf.length
+    if (jsonBytes > MAX_USAGE_JSON_BYTES) {
+      jsonOverflow = true
+      jsonChunks.length = 0
+      return
+    }
+    jsonChunks.push(buf)
+  }
+
+  const finalize = () => {
+    if (destroyed) return
+    if (isSse) {
+      lineBuf += decoder.end()
+      if (lineBuf.length > 0) {
+        processSseLine(lineBuf)
+        lineBuf = ''
+      }
+      if (lastUsage !== null) {
+        try {
+          onUsage({ responseId, sessionId, costUsd: extractOpenRouterCostUsd(lastUsage), rawUsage: lastUsage })
+        } catch {}
+      }
+      return
+    }
+    if (jsonOverflow || jsonChunks.length === 0) return
+    let parsed
+    try {
+      parsed = JSON.parse(Buffer.concat(jsonChunks, jsonBytes).toString('utf8'))
+    } catch {
+      return
+    }
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.usage)) return
+    if (typeof parsed.id === 'string' && parsed.id.length > 0) responseId = parsed.id
+    try {
+      onUsage({ responseId, sessionId, costUsd: extractOpenRouterCostUsd(parsed.usage), rawUsage: parsed.usage })
+    } catch {}
+  }
+
+  const decompressor = createDecompressor(headers['content-encoding'])
+  if (!decompressor) {
+    return {
+      write: onDecodedChunk,
+      end: done => {
+        finalize()
+        done()
+      },
+      destroy: () => {
+        destroyed = true
+      },
+    }
+  }
+
+  decompressor.on('data', onDecodedChunk)
+  return {
+    write: chunk => {
+      if (!destroyed) decompressor.write(chunk)
+    },
+    end: done => {
+      if (destroyed) {
+        done()
+        return
+      }
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        done()
+      }
+      decompressor.once('end', () => {
+        finalize()
+        finish()
+      })
+      decompressor.once('error', finish)
+      decompressor.end()
+    },
+    destroy: () => {
+      destroyed = true
+      decompressor.destroy()
+    },
   }
 }
 
@@ -259,7 +447,7 @@ export async function createOpenRouterRoutingProxy(options) {
     if (isChatCompletions) {
       try {
         const rawBody = await readRequestBody(req, MAX_CHAT_BODY_BYTES)
-        outgoingBody = applyLatencyRoutingToBody(rawBody, routing).body
+        outgoingBody = prepareOpenRouterChatBody(rawBody, routing).body
       } catch (error) {
         if (error?.code === 'PAYLOAD_TOO_LARGE') {
           if (!res.headersSent) {
@@ -280,6 +468,7 @@ export async function createOpenRouterRoutingProxy(options) {
     const reqPort = upstream.port
       ? Number(upstream.port)
       : (isHttps ? 443 : 80)
+    const sessionHeader = typeof req.headers['x-session-id'] === 'string' ? req.headers['x-session-id'] : null
     const upstreamReq = requestFn({
       protocol: upstream.protocol,
       hostname: upstream.hostname,
@@ -291,10 +480,38 @@ export async function createOpenRouterRoutingProxy(options) {
       timeout: 0,
     }, upstreamRes => {
       res.socket?.setNoDelay?.(true)
+      const statusCode = upstreamRes.statusCode ?? 502
       const responseHeaders = forwardResponseHeaders(upstreamRes.headers)
-      res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
+      res.writeHead(statusCode, responseHeaders)
       res.flushHeaders?.()
-      upstreamRes.pipe(res)
+      const tap = isChatCompletions
+        ? createOpenRouterResponseTap({
+            statusCode,
+            headers: upstreamRes.headers,
+            sessionId: sessionHeader,
+            onUsage: options.onUsage,
+          })
+        : null
+      if (!tap) {
+        upstreamRes.pipe(res)
+        return
+      }
+      upstreamRes.on('data', chunk => {
+        tap.write(chunk)
+        if (!res.write(chunk)) upstreamRes.pause()
+      })
+      res.on('drain', () => {
+        upstreamRes.resume()
+      })
+      upstreamRes.on('end', () => {
+        tap.end(() => {
+          if (!res.writableEnded) res.end()
+        })
+      })
+      upstreamRes.on('error', () => {
+        tap.destroy()
+        if (!res.writableEnded) res.destroy()
+      })
     })
 
     upstreamReq.setNoDelay?.(true)

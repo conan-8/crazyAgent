@@ -19,15 +19,18 @@ import { BrowserUseProviderName } from '@deepseek-ai/dsh-browser-use/brand'
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client'
 import { ImageDedupe } from './image-dedupe.js'
 import { buildFullHeaderLines, ViewDeltaTracker } from './view-delta.js'
-import { planImageOffload, planMidTurnOffload } from './image-budget.js'
+import { createImageTransitionTracker, planImageOffload, planImageTransitionOffload, planMidTurnOffload } from './image-budget.js'
 import { applyInterruptedEffortFloor, classifyPrompt, effortFor, reportedOutcomeLabel } from './reasoning.js'
 import { createDownloadsFolder } from './downloads.js'
 import { createOsClipboard, detectImageMime, OS_CLIPBOARD_MAX_BYTES } from './os-clipboard.js'
+import { BROWSER_PLAN_TOOL } from './plan.js'
 import { createPlanRuntime } from './plan-runtime.js'
 import { AGENT_HELP_TOOL, createHelpRuntime } from './help.js'
 import { createConfirmRuntime } from './confirm.js'
 import { createWatchSteerRuntime } from './watch-steer.js'
 import { createDiaryRuntime } from './diary.js'
+import { createSitePackRuntime, sitePacksForUrl } from './site-packs.js'
+import { createTaskAnchor } from './task-anchor.js'
 import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from './guidance.js'
 import {
   ACTION_EXPECT_BATCH_CHECKS,
@@ -76,8 +79,18 @@ import { formatViewLabels } from './view-labels.js'
 export { formatViewLabels, selectListedLabels } from './view-labels.js'
 export { ViewDeltaTracker, expandIdRanges, formatIdRanges, parsePromptCurrentView } from './view-delta.js'
 
-/** @type {AsyncLocalStorage<{sessionId: unknown, viewDelta: ViewDeltaTracker, browserEvidence?: Record<string, any>}>} */
+/** @type {AsyncLocalStorage<{sessionId: unknown, viewDelta: ViewDeltaTracker, browserEvidence?: Record<string, any>, visual?: {result: Record<string, any>, reliableText?: boolean, preserve?: boolean}}>} */
 const viewFormatContext = new AsyncLocalStorage()
+
+function recordVisualContext(result, options = {}) {
+  const active = viewFormatContext.getStore()
+  if (!active || !isRecord(result)) return
+  active.visual = {
+    result,
+    reliableText: options.reliableText === true,
+    preserve: options.preserve === true,
+  }
+}
 
 export const name = 'browser-use-extension'
 export const inject = ['browserUse', 'tools', 'systemPrompt']
@@ -384,9 +397,9 @@ class BridgeClient {
           this.logEvent('docs.evidence.error', { callId, message: String(evidenceError?.message ?? evidenceError) }, 'warn')
         }
         try {
-          this.onBridgeResult?.(command, callId, error, value)
+          this.onBridgeResult?.(command, callId, error, value, resultContext?.sessionId)
         } catch {
-          // Diary tracking must not change the tool outcome.
+          // Site-pack and diary tracking must not change the tool outcome.
         }
         if (error?.code === 'SIDE_PANEL_CLOSED') {
           this.#executorClosed = { count: this.#executorClosed.count + 1, lastAt: Date.now() }
@@ -549,7 +562,7 @@ class BridgeClient {
         ? { effort: message.effortCarry.effort, reason: message.effortCarry.reason }
         : undefined
       this.turnContext = typeof message.turnId === 'string' && typeof message.prompt === 'string'
-        ? { turnId: message.turnId, prompt: message.prompt, ...(carry ? { effortCarry: carry } : {}) }
+        ? { turnId: message.turnId, prompt: message.prompt, ...(carry ? { effortCarry: carry } : {}), ...(message.docsMode === true ? { docsMode: true } : {}) }
         : undefined
       try {
         this.onTurnContext?.(message)
@@ -600,6 +613,7 @@ class BridgeClient {
         // SIDE_PANEL_CLOSED) so callers and logs can distinguish retryable
         // bridge failures from ordinary command errors.
         if (typeof message.error?.code === 'string') error.code = message.error.code
+        if (typeof message.error?.attempted === 'boolean') error.attempted = message.error.attempted
         if (typeof message.error?.mutationPossible === 'boolean') error.mutationPossible = message.error.mutationPossible
         pending.reject(error)
       }
@@ -789,14 +803,7 @@ const GENERIC_READ_ONLY_KEYS = new Set([...NAVIGATION_KEYS].map(key => key.toLow
 const GENERIC_READ_ONLY_SHORTCUTS = new Set(['a', 'c', 'd', 'e', 'f', 'g', 'h', 'j', 'k', 'l', 'n', 'o', 'p', 'q', 'r', 's', 't', 'w'])
 
 function isGoogleDocsDocumentUrl(value) {
-  if (typeof value !== 'string') return false
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && url.hostname === 'docs.google.com'
-      && (url.pathname === '/document' || url.pathname.startsWith('/document/'))
-  } catch {
-    return false
-  }
+  return sitePacksForUrl(value).includes('docs')
 }
 
 function hasGenericChange(result) {
@@ -999,11 +1006,12 @@ function createDocsFinalCheck() {
 
 /**
  * Live (not yet offloaded) image positions per durable message, in session
- * order. Shared by the end-of-turn and mid-turn image budgets.
+ * order. Shared by transition, end-of-turn, and mid-turn image budgets.
  * @param {{surface?: {nodes?: unknown}, eventAt?: Function, deriveEventMessage?: Function}} session
- * @returns {Array<{seq: number, liveIndexes: number[]}>}
+ * @param {(seq: number) => {pageKey: string, canvas: boolean, preserve: boolean} | undefined} [contextFor]
+ * @returns {Array<{seq: number, liveIndexes: number[], context?: {pageKey: string, canvas: boolean, preserve: boolean}}>}
  */
-function collectImageEntries(session) {
+function collectImageEntries(session, contextFor = undefined) {
   const entries = []
   const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : []
   for (const seq of nodes) {
@@ -1025,7 +1033,10 @@ function collectImageEntries(session) {
       }
     }
     visit(message.content)
-    if (liveIndexes.length > 0) entries.push({ seq, liveIndexes })
+    if (liveIndexes.length > 0) {
+      const context = contextFor?.(seq)
+      entries.push({ seq, liveIndexes, ...(context ? { context } : {}) })
+    }
   }
   return entries
 }
@@ -1139,6 +1150,9 @@ function refusedWithViewContent(result) {
 }
 
 function viewContent(result, prefix, options = {}) {
+  recordVisualContext(result, {
+    preserve: typeof prefix === 'string' && /^refused (?:STALE_VIEW|AMBIGUOUS_VIEW|NO_VIEW)\b/u.test(prefix),
+  })
   const body = formatView(result, options)
   const header = typeof prefix === 'string' && prefix.length > 0 ? `${prefix}\n${body}` : body
   /** @type {Array<Record<string, unknown>>} */
@@ -1477,6 +1491,20 @@ function normalizeDragToolArgs(rawArgs, prefix = 'browser_drag') {
   return { forward, aliasNote }
 }
 
+function dragListOrderLines(listOrder) {
+  if (!isRecord(listOrder) || !Array.isArray(listOrder.items) || listOrder.items.length < 2 || listOrder.items.length > 50) return []
+  const lines = ['listOrder (visible DOM siblings):']
+  for (const [position, item] of listOrder.items.entries()) {
+    if (!isRecord(item)) continue
+    const index = Number.isSafeInteger(item.index) && item.index > 0 ? item.index : position + 1
+    const label = Number.isSafeInteger(item.label) && item.label > 0 ? `[${item.label}] ` : ''
+    const tag = typeof item.tag === 'string' && item.tag.length > 0 ? item.tag.replace(/\s+/gu, ' ').slice(0, 24) : 'element'
+    const text = typeof item.text === 'string' ? item.text.replace(/\s+/gu, ' ').trim().slice(0, 80) : ''
+    lines.push(`  ${index}. ${label}${tag} ${JSON.stringify(text)}`)
+  }
+  return lines
+}
+
 function dragContent(result) {
   const refusedContent = refusedWithViewContent(result)
   if (refusedContent) return refusedContent
@@ -1513,6 +1541,7 @@ function dragContent(result) {
   if (result.changed !== true && Number.isFinite(distance) && distance > 0 && distance < 10) {
     lines.push(`note: this drag moved only ${distance}px; many widgets ignore movement that short. For a fine slider step, press an arrow key on the focused control or click the track instead.`)
   }
+  lines.push(...dragListOrderLines(drag.listOrder))
   lines.push(...basisNoteLines(result))
   return actionContent(result, lines)
 }
@@ -2146,6 +2175,7 @@ function docsTableContent(result, options = {}) {
 
 function docsReadContent(result) {
   const docs = isRecord(result?.docs) ? result.docs : {}
+  recordVisualContext(result, { reliableText: docs.status === 'completed' })
   const offset = Number.isSafeInteger(docs.offset) ? docs.offset : 0
   const nextOffset = Number.isSafeInteger(docs.nextOffset) ? docs.nextOffset : null
   const omitted = Number.isSafeInteger(docs.omittedImageDataCount) && docs.omittedImageDataCount > 0
@@ -2155,7 +2185,11 @@ function docsReadContent(result) {
   const commentNote = docs.format === 'html' && typeof docs.content === 'string' && /#cmnt\d+/u.test(docs.content)
     ? '\nnote: Google Docs HTML export omits resolved comments and lists each reply in an open thread as an additional [a]/[b] footnote marker on the same anchor.'
     : ''
-  return { content: [{ type: 'text', text: `${header}${commentNote}\n--- document content ---\n${docs.content ?? ''}` }] }
+  const notes = Array.isArray(docs.notes)
+    ? docs.notes.filter(note => typeof note === 'string' && note.trim().length > 0)
+    : []
+  const noteLines = notes.length > 0 ? `\n${notes.map(note => `note: ${note}`).join('\n')}` : ''
+  return { content: [{ type: 'text', text: `${header}${commentNote}${noteLines}\n--- document content ---\n${docs.content ?? ''}` }] }
 }
 
 const BATCH_OPS = ['click', 'click_at', 'drag', 'hover', 'select', 'select_option', 'type', 'press_key', 'scroll', 'wait_for', 'navigate']
@@ -2462,9 +2496,12 @@ function batchContent(result, requestedActions) {
     lines.push(batchActionLine(entry, requested, index))
     if ((entry?.op ?? requested.op) === 'click_at') {
       lines.push(...clickDiagnosticLines(entry, Array.isArray(entry?.points) ? entry.points : []).map(line => `    ${line}`))
-    } else if ((entry?.op ?? requested.op) === 'drag' && entry?.ok === false) {
-      const hitLine = dragHitDiagnosticLine(entry?.drag)
-      if (hitLine) lines.push(`    ${hitLine}`)
+    } else if ((entry?.op ?? requested.op) === 'drag') {
+      if (entry?.ok === false) {
+        const hitLine = dragHitDiagnosticLine(entry?.drag)
+        if (hitLine) lines.push(`    ${hitLine}`)
+      }
+      lines.push(...dragListOrderLines(entry?.drag?.listOrder).map(line => `    ${line}`))
     }
     for (const evidence of actionEvidenceLines(entry)) {
       lines.push(...evidence.split('\n').map(line => `    ${line}`))
@@ -2516,6 +2553,7 @@ function tableContent(result) {
  * @returns {{content: Array<Record<string, unknown>>}}
  */
 function readTextContent(result) {
+  recordVisualContext(result, { reliableText: result?.textUnreliable !== true })
   const tab = result?.tab ?? {}
   const text = typeof result?.text === 'string' ? result.text : ''
   const total = Number(result?.totalChars)
@@ -2808,8 +2846,9 @@ const NO_OP_VIEW_TOOLS = new Set(['browser_switch_tab', 'browser_screenshot', 'b
  * @param {ImageDedupe} [imageDedupe]
  * @param {ReturnType<typeof createDownloadsFolder>} downloadsFolder
  */
-function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker(), confirmRuntime = undefined) {
+function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker(), confirmRuntime = undefined, imageTransitions = createImageTransitionTracker(), sitePacks = { register: (_pack, definition) => ctx.tools.register(definition) }, taskAnchor = undefined) {
   const names = []
+  const availableNames = []
   let virtualClipboardIsImage = false
   /**
    * Wrap one tool definition: the guard runs before the tool body and throws a
@@ -2818,7 +2857,8 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
    * @param {Record<string, any>} definition
    */
   const define = definition => {
-    names.push(definition.name)
+    availableNames.push(definition.name)
+    if (definition.docsGuidance !== true) names.push(definition.name)
     const call = definition.call
     // D2 fail-safe: a turn that started without the <docs_mode> block (no Docs
     // tab at turn start, or the user switched to Docs mid-turn) gets the full
@@ -2859,6 +2899,8 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             throw error
           }
         }
+        // Counted before the guard so a refused repeat still advances the anchor.
+        const anchorNote = taskAnchor?.note(definition.name)
         guard.beginCall(definition.name, toolArgs)
         const sentBefore = bridge.commandsSent
         try {
@@ -2914,6 +2956,12 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             else content[textIndex] = { ...content[textIndex], text: `${content[textIndex].text}\n\n${diaryNote}` }
             deduped = { ...deduped, content }
           }
+          // P5.2: append the anchor to the END of this newest result only, so
+          // every earlier prompt-cached prefix stays byte-identical.
+          if (anchorNote !== undefined && Array.isArray(deduped?.content)) {
+            deduped = { ...deduped, content: [...deduped.content, { type: 'text', text: anchorNote }] }
+          }
+          if (resultContext.visual) imageTransitions.record(sessionId, exec?.callId, definition.name, resultContext.visual)
           return deduped
         } catch (error) {
           diaryRuntime?.clearCall(exec?.callId)
@@ -3067,17 +3115,17 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
   ctx.tools.register(define({
     name: 'browser_scroll',
     rawName: 'browser_scroll',
-    description: 'Scroll the active tab (or container under at_x/at_y) and return a fresh screenshot (or compact/none text with view). direction is required; pages defaults to 0.85 of the viewport; amount_px overrides. Reports at_top/at_bottom and the scroll container.',
+    description: 'Scroll the active tab (or container under at_x/at_y) and return a fresh screenshot (or compact/none text with view). direction is required; pages defaults to 0.85 of the viewport; amount_px overrides. Reports at_top/at_bottom and the scroll container. Pass text instead of direction to scan the largest scrollable container (or the one under at_x/at_y) step by step and stop on the first rendered match, which reaches rows a virtualized list has not mounted yet; a miss restores the original position.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['direction'],
       properties: {
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
         pages: { type: 'number', description: 'Viewport lengths to scroll; default 0.85.' },
         amount_px: { type: 'integer', description: 'Exact CSS pixels to scroll; overrides pages.' },
         at_x: { type: 'number', description: 'Optional x in screenshot pixels for a target scroll container or canvas wheel centre.' },
         at_y: { type: 'number', description: 'Optional y in screenshot pixels for a target scroll container or canvas wheel centre.' },
+        text: { type: 'string', description: 'Scan for this rendered text (1-200 chars) and scroll to its first match; mutually exclusive with direction, pages, and amount_px.' },
         view: { type: 'string', enum: ['full', 'compact', 'none'], description: 'View mode. full (default) returns a fresh screenshot; compact/none return scroll state without an image.' },
       },
     },
@@ -3089,10 +3137,25 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
         }
         view = args.view
       }
+      let text
+      if (args.text !== undefined) {
+        const trimmed = typeof args.text === 'string' ? args.text.replace(/\s+/gu, ' ').trim() : ''
+        if (trimmed.length < 1 || trimmed.length > 200) {
+          throw new Error('browser_scroll text must be a string of 1 to 200 characters')
+        }
+        for (const key of ['direction', 'pages', 'amount_px']) {
+          if (args[key] !== undefined) {
+            throw new Error(`browser_scroll text cannot be combined with ${key}; pass either text (scan to the first match) or a direction`)
+          }
+        }
+        text = args.text
+      } else if (typeof args.direction !== 'string' || !['up', 'down', 'left', 'right'].includes(args.direction)) {
+        throw new Error('browser_scroll requires direction (up, down, left, right) or text to scan for')
+      }
       const result = await bridge.request({
         op: 'scroll',
         args: {
-          direction: args.direction,
+          ...text === undefined ? { direction: args.direction } : { text },
           ...args.pages === undefined ? {} : { pages: args.pages },
           ...args.amount_px === undefined ? {} : { amount_px: args.amount_px },
           ...args.at_x === undefined ? {} : { at_x: args.at_x },
@@ -3100,6 +3163,19 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           ...view === undefined ? {} : { view },
         },
       }, exec.callId, exec.signal)
+      if (isRecord(result?.scrollFind)) {
+        const scan = result.scrollFind
+        const moved = `moved dx=${Math.round(Number(result?.moved?.dx) || 0)} dy=${Math.round(Number(result?.moved?.dy) || 0)}`
+        const lines = [
+          scan.found === true
+            ? `scroll text scan ${JSON.stringify(scan.query)}: found in ${scan.container} after ${Math.round(Number(scan.steps) || 0)} step(s); scrolled to the first match${scan.inViewport === true ? ' (now visible)' : ''}`
+            : `scroll text scan ${JSON.stringify(scan.query)}: NOT FOUND in ${scan.container} after ${Math.round(Number(scan.steps) || 0)} step(s); ${scan.restored === true ? 'the container was restored to its original position' : 'the container position could not be restored'} — this is not a claim that the text is absent from the whole page`,
+          moved,
+          ...(scan.canvasInContainer === true ? ['the scanned container holds a <canvas>; only rendered DOM text was scanned'] : []),
+          ...(scan.found === true && typeof scan.snippet === 'string' && scan.snippet.length > 0 ? [`match ${JSON.stringify(scan.snippet)}`] : []),
+        ]
+        return resultView(result) === 'full' ? viewContent(result, lines.join('\n')) : actionContent(result, lines)
+      }
       if (resultView(result) !== 'full') {
         const scroll = isRecord(result?.scroll) ? result.scroll : {}
         const lines = [
@@ -4202,7 +4278,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_rename',
     rawName: 'browser_docs_rename',
     docsGuidance: true,
@@ -4224,7 +4300,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_replace',
     rawName: 'browser_docs_replace',
     docsGuidance: true,
@@ -4277,7 +4353,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_page_setup',
     rawName: 'browser_docs_page_setup',
     docsGuidance: true,
@@ -4332,7 +4408,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_write',
     rawName: 'browser_docs_write',
     docsGuidance: true,
@@ -4426,7 +4502,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_table',
     rawName: 'browser_docs_table',
     docsGuidance: true,
@@ -4523,7 +4599,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_read',
     rawName: 'browser_docs_read',
     docsGuidance: true,
@@ -4556,7 +4632,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_select_text',
     rawName: 'browser_docs_select_text',
     docsGuidance: true,
@@ -4586,7 +4662,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  ctx.tools.register(define({
+  sitePacks.register('docs', define({
     name: 'browser_docs_format',
     rawName: 'browser_docs_format',
     docsGuidance: true,
@@ -4836,7 +4912,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       return batchContent(result, flatActions)
     },
   }))
-  return names
+  return { names, availableNames }
 }
 
 /** @param {Record<string, any>} data */
@@ -4930,6 +5006,7 @@ export function apply(ctx, config = {}) {
     const docsFinalCheck = createDocsFinalCheck()
     let planRuntime
     let confirmRuntime
+    let sitePackRuntime
     let watchSteerRuntime
     let diaryRuntime
     const bridge = new BridgeClient({
@@ -4938,15 +5015,23 @@ export function apply(ctx, config = {}) {
       timeoutMs,
       log,
       onDocsOutcome: docsFinalCheck.observeBridge,
-      onBridgeResult: (command, callId, error, value) => diaryRuntime?.observeBridgeResult(command, callId, error, value),
+      onBridgeResult: (command, callId, error, value, sessionId) => {
+        diaryRuntime?.observeBridgeResult(command, callId, error, value)
+        sitePackRuntime?.observeBridgeResult(sessionId, command, error, value)
+      },
       onPlanMode: frame => planRuntime?.setMode(frame),
       onConfirmMode: frame => confirmRuntime?.setMode(frame),
-      onTurnContext: frame => watchSteerRuntime?.setTurnContext(frame),
+      onTurnContext: frame => {
+        watchSteerRuntime?.setTurnContext(frame)
+        sitePackRuntime?.setTurnContext(frame)
+      },
       onWatchSteer: frame => watchSteerRuntime?.handleSteer(frame),
       onDiaryContext: frame => diaryRuntime?.setContext(frame),
     })
     planRuntime = createPlanRuntime({ ctx, bridge })
+    const taskAnchor = createTaskAnchor({ isPlanActive: () => planRuntime?.isActive?.() === true })
     confirmRuntime = createConfirmRuntime({ ctx, bridge })
+    sitePackRuntime = createSitePackRuntime({ ctx, logEvent: (type, data, severity) => bridge.logEvent(type, data, severity) })
     watchSteerRuntime = createWatchSteerRuntime({ bridge })
     diaryRuntime = createDiaryRuntime({ bridge })
     // Repeat guard: fails an identical runaway call with a normal tool error
@@ -4959,6 +5044,7 @@ export function apply(ctx, config = {}) {
       logEvent: (type, data, severity) => bridge.logEvent(type, data, severity),
     })
     const imageDedupe = new ImageDedupe()
+    const imageTransitions = createImageTransitionTracker()
     const viewDelta = new ViewDeltaTracker()
     // Configuration must never take the whole provider down: an empty (e.g.
     // exported but unset) or relative CRAZYAGENT_DOWNLOADS_DIR used to throw
@@ -4982,7 +5068,8 @@ export function apply(ctx, config = {}) {
     const helpRuntime = createHelpRuntime({ bridge })
     const osClipboard = config.osClipboard ?? createOsClipboard()
     const singleTableEditBySession = new Map()
-    const toolNames = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta, confirmRuntime)
+    const { names: toolNames, availableNames } = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta, confirmRuntime, imageTransitions, sitePackRuntime, taskAnchor)
+    if (config.docsMode === true) sitePackRuntime.setTurnContext({ docsMode: true })
     /** @type {Map<string, { effort: string, reason: 'aborted'|'interrupted'|'partial'|'blocked' }>} effort of an immediately preceding aborted or PARTIAL/BLOCKED turn per session */
     const interruptedEffortBySession = new Map()
     /** @type {Map<string, { turn: number, label: 'DONE'|'PARTIAL'|'BLOCKED'|undefined }>} latest final assistant completion label per session */
@@ -5033,12 +5120,22 @@ export function apply(ctx, config = {}) {
       try {
         planRuntime.claim(agent, turn)
         confirmRuntime.claim(agent, turn)
+        sitePackRuntime.claim(agent)
         const sessionId = agent?.session?.id === undefined || agent?.session?.id === null ? undefined : String(agent.session.id)
         if (!isRecord(message)) return
         // An internal continuation or retry notice stays inside the current
         // turn: it must not reset the repeat guard or the executor circuit,
         // and it is not the turn's user prompt.
         if (isInternalNotice(message.source)) return
+        try {
+          const anchorText = (Array.isArray(message.content) ? message.content : [])
+            .filter(block => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
+            .map(block => block.text)
+            .join('\n')
+          if (anchorText.trim().length > 0) taskAnchor.claim(anchorText)
+        } catch {
+          // Anchor tracking must never break a turn.
+        }
         watchSteerRuntime.claim(agent, turn)
         singleTableEditBySession.delete(sessionId ?? 'default')
         if (Number.isSafeInteger(turn)) {
@@ -5083,19 +5180,37 @@ export function apply(ctx, config = {}) {
     // all the way back to `keep`. Each `image/offload` batch invalidates the
     // provider prompt cache once, so keeping midTurnImageGap bounded (default 4)
     // limits live image upload bloat without thrashing on every single step.
+    // Genuine page/mode transitions instead offload only known stale, non-canvas
+    // tool images once; current-page, unknown, canvas, and refusal views stay live.
     let pruning = false
     let pruneScheduled = false
-    /** @type {Map<object, 'turn' | 'mid'>} */
+    /** @type {Map<object, {mode: 'turn' | 'mid', transition?: {seq: number, pageKey: string, canvas: boolean, reason: string}}>} */
     const pendingPrunes = new Map()
 
     /**
      * Run one pruning pass against a session.
      * @param {{append: Function}} targetSession
      * @param {'turn' | 'mid'} mode
+     * @param {{seq: number, pageKey: string, canvas: boolean, reason: string}} [transition]
      */
-    const pruneSessionImages = (targetSession, mode) => {
+    const pruneSessionImages = (targetSession, mode, transition = undefined) => {
       try {
-        const entries = collectImageEntries(targetSession)
+        const entries = collectImageEntries(targetSession, seq => imageTransitions.contextFor(targetSession?.id, seq))
+        if (mode === 'mid' && transition) {
+          const plan = planImageTransitionOffload(entries, transition)
+          if (plan.triggered) {
+            targetSession.append('image/offload', { targets: plan.targets })
+            bridge.logEvent('image.budget.transition', {
+              reason: transition.reason,
+              before: plan.live,
+              after: plan.after,
+              offloaded: plan.offloaded,
+              keep: imageHistoryKeep,
+              targets: plan.targets.length,
+            }, 'info')
+            return
+          }
+        }
         if (mode === 'mid') {
           const plan = planMidTurnOffload(entries, imageHistoryKeep, midTurnImageGap)
           if (!plan.triggered) return
@@ -5131,11 +5246,17 @@ export function apply(ctx, config = {}) {
      * turn/end pass wins over a pending mid-turn pass for the same session.
      * @param {object} targetSession
      * @param {'turn' | 'mid'} mode
+     * @param {{seq: number, pageKey: string, canvas: boolean, reason: string}} [transition]
      */
-    const scheduleImagePrune = (targetSession, mode) => {
+    const scheduleImagePrune = (targetSession, mode, transition = undefined) => {
       if (pruning) return
       const queued = pendingPrunes.get(targetSession)
-      if (queued !== 'turn') pendingPrunes.set(targetSession, mode === 'turn' ? 'turn' : queued ?? 'mid')
+      if (queued?.mode !== 'turn') {
+        pendingPrunes.set(targetSession, {
+          mode,
+          transition: mode === 'mid' ? transition ?? queued?.transition : undefined,
+        })
+      }
       if (pruneScheduled) return
       pruneScheduled = true
       setTimeout(() => {
@@ -5143,7 +5264,7 @@ export function apply(ctx, config = {}) {
         if (pruning) return
         pruning = true
         try {
-          for (const [queuedSession, queuedMode] of pendingPrunes) pruneSessionImages(queuedSession, queuedMode)
+          for (const [queuedSession, queued] of pendingPrunes) pruneSessionImages(queuedSession, queued.mode, queued.transition)
           pendingPrunes.clear()
         } finally {
           pruning = false
@@ -5159,6 +5280,8 @@ export function apply(ctx, config = {}) {
         const type = event?.type
         if (type === 'compaction/summary') {
           viewDelta.clear(session?.id)
+          imageTransitions.clear(session?.id)
+          sitePackRuntime.resetSession(session?.id)
           if (session?.id !== undefined && session?.id !== null) {
             const sid = String(session.id)
             docsBlockBySession.delete(sid)
@@ -5245,7 +5368,8 @@ export function apply(ctx, config = {}) {
           const data = isRecord(event.data) ? event.data : {}
           docsFinalCheck.observeToolResult(session?.id, data)
           planRuntime.observeToolResult(session, data)
-          scheduleImagePrune(session, 'mid')
+          const transition = imageTransitions.observe(session, event)
+          scheduleImagePrune(session, 'mid', transition)
           return
         }
         if (type === 'turn/end') {
@@ -5385,7 +5509,8 @@ export function apply(ctx, config = {}) {
           bridge.logEvent('model.leaked_tool_call', { sessionId: String(sessionId), turn, step: leaked.step, outcome: 'retried', kind: leaked.kind, retries: retries + 1 }, 'info')
           return
         }
-        if (planRuntime.stopping({ agent, turn, signal })) return
+        const awaitingUser = helpRuntime.requestedForSession(sessionId) !== undefined || confirmRuntime.requestedForSession(sessionId) !== undefined
+        if (planRuntime.stopping({ agent, turn, signal, awaitingUser })) return
         const state = docsFinalCheck.forTurn(sessionId, turn)
         if (state === undefined) return
         const details = {
@@ -5588,7 +5713,9 @@ export function apply(ctx, config = {}) {
     bridge.logEvent('provider.registered', {
       provider: 'extension-current-window',
       bridgeUrl,
-      tools: toolNames,
+      tools: [...toolNames, BROWSER_PLAN_TOOL.name],
+      availableTools: [...availableNames, BROWSER_PLAN_TOOL.name],
+      conditionalTools: { docs: availableNames.filter(name => name.startsWith('browser_docs_')) },
       guard: { maxRepeatedCalls, maxObservationRepeats, maxNavigationRepeats },
       imageBudget: { imageHistoryKeep, midTurnGap: midTurnImageGap },
     }, 'info')
@@ -5603,6 +5730,7 @@ export function apply(ctx, config = {}) {
     yield () => {
       planRuntime.dispose()
       confirmRuntime.dispose()
+      sitePackRuntime.dispose()
       watchSteerRuntime.dispose()
       diaryRuntime.dispose()
       bridge.close()

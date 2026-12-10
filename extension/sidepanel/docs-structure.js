@@ -558,3 +558,134 @@ export function formatOutline(blocks) {
   flushEmpties()
   return lines.join('\n')
 }
+
+/** Comparable plain text of one checklist item or list block. */
+function normalizeChecklistText(value) {
+  return decodeEntities(String(value ?? ''))
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/[*_`~]+/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+/**
+ * Checkbox items of a Google Docs Markdown export, in document order.
+ * Docs flattens native checklists to plain bullets in the HTML export and only
+ * marks their checked state in Markdown, so this is the read-side evidence.
+ * @param {string} markdown
+ * @returns {Array<{text: string, checked: boolean}>}
+ */
+export function parseMarkdownChecklist(markdown) {
+  const items = []
+  for (const line of String(markdown ?? '').split(/\r?\n/u)) {
+    const match = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s*(.*)$/u.exec(line)
+    if (!match) continue
+    items.push({ text: normalizeChecklistText(match[2]), checked: match[1].toLowerCase() === 'x' })
+  }
+  return items
+}
+
+/**
+ * Mark list blocks as checklist items when the Markdown export proves it.
+ * A block is never marked from its bullet alone, and each Markdown item is
+ * consumed once so duplicated text cannot mark the wrong occurrence.
+ * @param {Array<Record<string, any>>} blocks parsed document structure (mutated in place)
+ * @param {string} markdown
+ * @returns {{items: number, matched: number}}
+ */
+export function applyMarkdownChecklist(blocks, markdown) {
+  const items = parseMarkdownChecklist(markdown).map(item => ({ ...item, used: false }))
+  if (items.length === 0) return { items: 0, matched: 0 }
+  let matched = 0
+  const visit = block => {
+    if (block?.kind === 'para' && block.style === 'LI' && block.checklist !== true) {
+      const wanted = normalizeChecklistText(block.text)
+      const found = items.find(item => !item.used && item.text === wanted)
+      if (found) {
+        found.used = true
+        block.checklist = true
+        block.checked = found.checked
+        block.checklistSource = 'markdown'
+        matched += 1
+      }
+    }
+    for (const row of block?.rows ?? []) {
+      for (const cell of row) {
+        for (const paragraph of cell.paragraphs ?? []) visit(paragraph)
+      }
+    }
+  }
+  for (const block of blocks ?? []) visit(block)
+  return { items: items.length, matched }
+}
+
+/** Bounded `<img>` metadata of a Docs HTML export, in document order. */
+export function parseDocImages(html) {
+  const out = []
+  for (const match of String(html ?? '').matchAll(/<img\b([^>]*)>/giu)) {
+    const attrs = match[1]
+    const width = Number(attr(attrs, 'width'))
+    const height = Number(attr(attrs, 'height'))
+    out.push({
+      ...(Number.isFinite(width) && width > 0 ? { width } : {}),
+      ...(Number.isFinite(height) && height > 0 ? { height } : {}),
+      ...(attr(attrs, 'alt') ? { alt: attr(attrs, 'alt') } : {}),
+      ...(attr(attrs, 'title') ? { title: attr(attrs, 'title') } : {}),
+      inlineData: /data:image\//iu.test(attr(attrs, 'src') ?? ''),
+    })
+    if (out.length >= 50) break
+  }
+  return out
+}
+
+/**
+ * Page geometry the export states explicitly (`body{max-width;padding}` and
+ * `@page{size}`). Nothing is inferred: a document that states neither returns
+ * undefined rather than a guessed paper size.
+ * @param {string} html
+ * @returns {{maxWidth?: string, padding?: string, pageSize?: string} | undefined}
+ */
+export function parseDocPageGeometry(html) {
+  const style = /<style[^>]*>([\s\S]*?)<\/style>/iu.exec(String(html ?? ''))?.[1] ?? ''
+  const body = /(?<=^|[};])\s*body\s*\{([^}]*)\}/iu.exec(style)?.[1] ?? ''
+  const pick = source => property => {
+    const match = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;}]+)`, 'iu').exec(source)
+    return match ? match[1].trim() : undefined
+  }
+  const fromBody = pick(body)
+  const page = /@page\s*\{([^}]*)\}/iu.exec(style)?.[1] ?? ''
+  const fromPage = pick(page)
+  const geometry = {
+    ...(fromBody('max-width') === undefined ? {} : { maxWidth: fromBody('max-width') }),
+    ...(fromBody('padding') === undefined ? {} : { padding: fromBody('padding') }),
+    ...(fromPage('size') === undefined ? {} : { pageSize: fromPage('size') }),
+  }
+  return Object.keys(geometry).length > 0 ? geometry : undefined
+}
+
+/** Stated `<table>` widths of a Docs HTML export, in document order. */
+export function parseDocTableWidths(html) {
+  const out = []
+  for (const match of String(html ?? '').matchAll(/<table\b([^>]*)>/giu)) {
+    const attrs = match[1]
+    const style = attr(attrs, 'style') ?? ''
+    const width = attr(attrs, 'width') ?? /(?:^|;)\s*width\s*:\s*([^;}]+)/iu.exec(style)?.[1]?.trim()
+    out.push({ ...(width === undefined ? {} : { width }) })
+    if (out.length >= 50) break
+  }
+  return out
+}
+
+/** Bookmark / heading anchor ids (`id.*`, `h.*`, `kix.*`) present in the export. */
+export function parseDocBookmarks(html) {
+  const ids = new Set()
+  for (const match of String(html ?? '').matchAll(/<[a-zA-Z0-9]+\b([^>]*)>/gu)) {
+    const attrs = match[1]
+    if (!/\bid\s*=/iu.test(attrs)) continue
+    const id = attr(attrs, 'id')
+    if (id && /^(?:id|h|kix)\./iu.test(id)) ids.add(id)
+    if (ids.size >= 50) break
+  }
+  return [...ids]
+}

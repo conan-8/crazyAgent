@@ -122,7 +122,7 @@ const replace = await evaluate(`(async () => { ${prefix}
 })()`)
 assert.equal(replace.op, 'type', 'type reports its op')
 assert.equal(replace.typed.label, nameLabel, 'typed echoes the label')
-assert.equal(replace.typed.method, 'dom', 'label typing uses the DOM path')
+assert.equal(replace.typed.method, 'trusted', 'plain input typing uses the trusted key-event path')
 assert.equal(replace.typed.mode, 'replace', 'default mode is replace')
 assert.equal(replace.typed.submitted, false, 'submit defaults to false')
 assert.equal(replace.typed.chars, 12, 'typed reports the requested character count')
@@ -222,7 +222,7 @@ const append = await evaluate(`(async () => { ${prefix}
   }
 })()`)
 assert.equal(append.typed.mode, 'append', 'append mode is echoed')
-assert.equal(append.typed.method, 'dom', 'append uses the DOM path')
+assert.equal(append.typed.method, 'trusted', 'plain input append uses the trusted key-event path')
 assert.equal(append.typed.beforeChars, 12, 'append starts from the existing text')
 assert.equal(append.typed.afterChars, 13, 'append adds one character')
 assert.equal(append.value, 'Ada Lovelace!', 'append preserved the old text')
@@ -247,14 +247,23 @@ console.log(`PASS contenteditable typing — method ${rich.typed.method}`)
 
 const pass = await evaluate(`(async () => { ${prefix}
   const result = await mod.execute('type', { label: ${passLabel}, text: 'hunter2' }, settings)
-  return { typed: result.typed, value: await prop('pass', 'value'), changed: result.changed }
+  await chrome.scripting.executeScript({ target: { tabId }, func: () => { document.getElementById('pass').value = '' } })
+  await mod.execute('click', { label: ${passLabel}, view: 'none' }, settings)
+  const unlabelled = await mod.execute('type', { text: 'hunter3', view: 'none' }, settings)
+  return {
+    typed: result.typed, value: await prop('pass', 'value'), changed: result.changed,
+    unlabelled: { typed: unlabelled.typed, changed: unlabelled.changed },
+  }
 })()`)
 assert.equal(pass.typed.valuePreview, '[password 7 chars]', 'password preview is masked')
 assert.ok(!String(pass.typed.valuePreview).includes('hunter2'), 'password text never leaves the page')
 assert.equal(pass.typed.afterChars, 7, 'password character count is reported')
-assert.equal(pass.value, 'hunter2', 'password field actually received the text')
+assert.equal(pass.value, 'hunter3', 'password field actually received labelled and label-less replacements')
 assert.equal(pass.changed, true, 'password typing reports a change')
-console.log('PASS password preview is masked')
+assert.equal(pass.unlabelled.typed.valuePreview, '[password 7 chars]', 'label-less password readback stays masked')
+assert.equal(pass.unlabelled.typed.keyEvents, true, 'label-less password receives the final validation key')
+assert.equal(pass.unlabelled.changed, true, 'label-less password typing is exactly verified')
+console.log('PASS labelled and label-less password typing — exact length readback, masked preview')
 
 const submit = await evaluate(`(async () => { ${prefix}
   const result = await mod.execute('type', { label: ${nameLabel}, text: 'Submit Me', submit: true }, settings)
@@ -563,7 +572,7 @@ console.log(`PASS batch sequence — 4 known-label actions, one final view (${ba
 
 const batchErrors = await evaluate(`(async () => { ${prefix}
   const stopped = await mod.execute('batch', { actions: [
-    { op: 'type', args: { label: 987654, text: 'x' } },
+    { op: 'press_key', args: { key: 'not-a-key' } },
     { op: 'press_key', args: { key: 'Tab' } },
   ] }, settings)
   const continued = await mod.execute('batch', { actions: [
@@ -588,7 +597,7 @@ assert.equal(batchErrors.stopped.batch.failedIndex, 1, 'stop_on_error reports th
 assert.equal(batchErrors.stopped.batch.executed, 1, 'executed counts the failed attempt')
 assert.equal(batchErrors.stopped.batch.succeeded, 0, 'failed batch has no succeeded actions')
 assert.equal(batchErrors.stopped.actionCount, 1, 'actions stop at the failure')
-assert.equal(batchErrors.stopped.errorCode, 'UNKNOWN_LABEL', 'action validation error is captured per action')
+assert.equal(batchErrors.stopped.errorCode, 'BAD_KEY', 'action validation error is captured per action')
 assert.equal(batchErrors.continued.batch.ok, false, 'continue batch is not ok when an action failed')
 assert.equal(batchErrors.continued.batch.executed, 2, 'continue batch attempts later actions')
 assert.equal(batchErrors.continued.batch.succeeded, 1, 'continue batch reports its succeeded count')
@@ -792,6 +801,103 @@ assert.equal(focusFallback.changed, true, 'fallback typing reports a change')
 assert.equal(focusFallback.view, 'none', 'explicit none view on fallback typing is honoured')
 console.log(`PASS focus-fallback typing — method ${focusFallback.typed.method}, ${focusFallback.typed.afterChars} chars`)
 
+const plainInputReliability = await evaluate(`(async () => { ${prefix}
+  await chrome.scripting.executeScript({ target: { tabId }, func: () => {
+    document.getElementById('plain-input-fixtures').scrollIntoView({ block: 'center' })
+  } })
+  const snap = await mod.execute('snapshot', {}, settings)
+  const label = (text, tag) => {
+    const found = snap.labels.find(item => item.text === text && item.tag === tag)
+    if (!found) throw new Error('Missing fixture label ' + text + ' ' + tag)
+    return found.id
+  }
+  const typed = await mod.execute('type', { label: label('Keyup URL', 'input'), text: 'https://example.com/image.png', view: 'none' }, settings)
+  const enabled = !(await prop('keyup-submit', 'disabled'))
+  let clickError
+  if (enabled) await mod.execute('click', { label: label('Keyup enabled submit', 'button'), view: 'none' }, settings).catch(error => { clickError = error.message })
+  const keyup = { enabled, method: typed.typed.method, value: await prop('keyup-url', 'value'), result: await read('result'), clickError }
+
+  const widthResult = await mod.execute('type', { label: label('Unit width', 'input'), text: '500', view: 'none' }, settings)
+  await new Promise(resolve => setTimeout(resolve, 140))
+  const width = { value: await prop('unit-width', 'value'), method: widthResult.typed.method }
+
+  const date = await mod.execute('type', { label: label('Native date', 'input'), text: 'March 14, 2025', view: 'none' }, settings)
+  const time = await mod.execute('type', { label: label('Native time', 'input'), text: '1:30 pm', view: 'none' }, settings)
+  const month = await mod.execute('type', { label: label('Native month', 'input'), text: 'March 2025', view: 'none' }, settings)
+  const datetime = await mod.execute('type', { label: label('Native datetime', 'input'), text: 'March 14, 2025 1:30 pm', view: 'none' }, settings)
+  const nativeValues = {
+    date: await prop('native-date', 'value'), time: await prop('native-time', 'value'),
+    month: await prop('native-month', 'value'), datetime: await prop('native-datetime', 'value'),
+    methods: [date.typed.method, time.typed.method, month.typed.method, datetime.typed.method],
+  }
+
+  const nameBefore = await prop('name', 'value')
+  let selectError
+  try { await mod.execute('type', { label: label('Native select', 'select'), text: 'Beta', view: 'none' }, settings) }
+  catch (error) { selectError = { code: error.code, message: error.message } }
+  const select = { error: selectError, value: await prop('native-select', 'value'), nameBefore, nameAfter: await prop('name', 'value') }
+
+  const numberResult = await mod.execute('type', { label: label('Number append', 'input'), text: '34', mode: 'append', view: 'none' }, settings)
+  const numberAppend = { value: await prop('number-append', 'value'), method: numberResult.typed.method, events: await read('events') }
+  const maskedResult = await mod.execute('type', { label: label('Masked combobox', 'input'), text: '123', view: 'none' }, settings)
+  const masked = { value: await prop('masked-combobox', 'value'), recovered: maskedResult.typed.atomicRecovered === true, perCharacter: maskedResult.typed.perCharacter === true }
+  const submitsBefore = Number(/submit=(\\d+)/.exec(await read('events'))?.[1] ?? -1)
+  let rejectionError
+  try { await mod.execute('type', { label: label('Rejecting input', 'input'), text: 'not accepted', submit: true, view: 'none' }, settings) }
+  catch (error) { rejectionError = { code: error.code, message: error.message } }
+  const rejection = {
+    error: rejectionError,
+    value: await prop('rejecting-input', 'value'),
+    submitsBefore,
+    submitsAfter: Number(/submit=(\\d+)/.exec(await read('events'))?.[1] ?? -1),
+  }
+  return { keyup, width, nativeValues, select, numberAppend, masked, rejection }
+})()`)
+assert.equal(plainInputReliability.keyup.enabled, true, 'a real final validation keyup enables the gated button')
+assert.equal(plainInputReliability.keyup.method, 'trusted', 'plain text inputs use the trusted key-event path')
+assert.equal(plainInputReliability.keyup.value, 'https://example.com/image.png')
+assert.equal(plainInputReliability.keyup.result, 'keyup submit enabled and clicked')
+assert.equal(plainInputReliability.keyup.clickError, undefined)
+assert.equal(plainInputReliability.width.value, '500', 'post-focus reselection cannot append to the reformatted value')
+assert.equal(plainInputReliability.width.method, 'trusted')
+assert.deepEqual(plainInputReliability.nativeValues, {
+  date: '2025-03-14', time: '13:30', month: '2025-03', datetime: '2025-03-14T13:30',
+  methods: ['dom', 'dom', 'dom', 'dom'],
+}, 'native picker controls receive canonical values through the native setter')
+assert.equal(plainInputReliability.select.error?.code, 'NOT_SELECT', 'browser_type redirects native selects to browser_select_option')
+assert.match(plainInputReliability.select.error?.message ?? '', /browser_select_option/u)
+assert.equal(plainInputReliability.select.value, 'alpha', 'the native select did not change')
+assert.equal(plainInputReliability.select.nameAfter, plainInputReliability.select.nameBefore, 'select refusal does not type into a nearby field')
+assert.equal(plainInputReliability.numberAppend.value, '1234', 'number append uses trusted End even though selection offsets are unsupported')
+assert.equal(plainInputReliability.numberAppend.method, 'trusted')
+assert.match(plainInputReliability.numberAppend.events, /keydown End trusted/u)
+assert.deepEqual(plainInputReliability.masked, { value: '123', recovered: true, perCharacter: true }, 'short autocomplete typing is per-character and recovers once atomically')
+assert.equal(plainInputReliability.rejection.error?.code, 'VERIFY_FAILED')
+assert.match(plainInputReliability.rejection.error?.message ?? '', /Enter was not pressed/u)
+assert.equal(plainInputReliability.rejection.value, '', 'the independently read field still rejects the text')
+assert.equal(plainInputReliability.rejection.submitsAfter, plainInputReliability.rejection.submitsBefore, 'failed exact readback prevents Enter')
+console.log('PASS plain inputs — trusted keyup, focus reselect, native pickers, select refusal, bounded recovery, no submit after VERIFY_FAILED')
+
+const atomicUndo = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tabId, { url: '${BASE}/form.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const snap = await mod.execute('snapshot', {}, settings)
+  const name = snap.labels.find(item => item.tag === 'input' && item.text === 'Name')
+  const states = []
+  const atomic = []
+  for (const text of ['alpha', 'beta']) {
+    const typed = await mod.execute('type', { label: name.id, text, view: 'none' }, settings)
+    atomic.push(typed.typed?.atomicInsert === true)
+    states.push(await prop('name', 'value'))
+    await mod.execute('press_key', { key: 'z', modifiers: ['ctrl'], view: 'none' }, settings)
+    states.push(await prop('name', 'value'))
+  }
+  return { states, atomic }
+})()`)
+assert.deepEqual(atomicUndo.states, ['alpha', '', 'beta', ''], 'ordinary typing and native undo each form one exact transaction')
+assert.deepEqual(atomicUndo.atomic, [true, true], 'ordinary typing reports the whole-value insert that loaded code actually ran')
+console.log('PASS ordinary typing undo — whole value restored with one Ctrl+Z')
+
 const namedKeys = await evaluate(`(async () => { ${prefix}
   await chrome.tabs.update(tabId, { url: '${BASE}/form.html' })
   await new Promise(resolve => setTimeout(resolve, 900))
@@ -908,6 +1014,43 @@ assert.equal(delayedGone.guarded.actions[0].error.code, 'BATCH_PRECONDITION_FAIL
 assert.equal(delayedGone.guarded.actions[0].attempted, false)
 assert.equal(delayedGone.state.name, '', 'guard prevented input')
 console.log('PASS delayed disappearance — cross-slice state, hidden control exclusion, fail-closed batch guard')
+
+const targetingLabels = await evaluate(`(async () => { ${prefix}
+  await chrome.tabs.update(tabId, { url: '${BASE}/targeting.html' })
+  await new Promise(resolve => setTimeout(resolve, 900))
+  const snap = await mod.execute('snapshot', {}, settings)
+  const only = text => {
+    const matches = snap.labels.filter(label => label.text === text)
+    if (matches.length !== 1) throw new Error('Expected one exact label ' + text + ', got ' + matches.length + ': ' + JSON.stringify(snap.labels.map(label => label.text)))
+    return matches[0]
+  }
+  const icon = only('[icon: trash]')
+  const sparse = only('P34 SVG aria node')
+  only('P34 named icon')
+  only('P34 SVG role node')
+  only('P34 mirror duplicate')
+  await mod.execute('click', { label: icon.id, view: 'none' }, settings)
+  await mod.execute('click', { label: sparse.id, view: 'none' }, settings)
+  const independent = (await chrome.scripting.executeScript({ target: { tabId }, func: () => ({
+    clicks: JSON.parse(document.getElementById('targeting-state').textContent).clicks,
+    denseCount: document.querySelector('[data-p34="dense"]').querySelectorAll('[aria-label],[role],[tabindex],a[href]').length,
+    sparseCount: document.querySelector('[data-p34="sparse"]').querySelectorAll('[aria-label],[role],[tabindex],a[href]').length,
+    mirrorDomCount: document.querySelectorAll('[data-p34="mirror-copy"]').length,
+  }) }))[0].result
+  return { texts: snap.labels.map(label => label.text), independent }
+})()`)
+assert.equal(targetingLabels.texts.filter(text => text === '[icon: trash]').length, 1)
+assert.equal(targetingLabels.texts.filter(text => text === 'P34 named icon').length, 1)
+assert.equal(targetingLabels.texts.filter(text => text === 'P34 SVG aria node').length, 1)
+assert.equal(targetingLabels.texts.filter(text => text === 'P34 SVG role node').length, 1)
+assert.equal(targetingLabels.texts.some(text => /^P34 dense /u.test(text)), false)
+assert.equal(targetingLabels.texts.filter(text => text === 'P34 mirror duplicate').length, 1)
+assert.equal(targetingLabels.texts.includes('P34 mirror only'), false)
+assert.equal(targetingLabels.independent.denseCount, 81)
+assert.equal(targetingLabels.independent.sparseCount, 2)
+assert.equal(targetingLabels.independent.mirrorDomCount, 2)
+assert.deepEqual(targetingLabels.independent.clicks, { unnamed: 1, named: 0, sparse: 1 })
+console.log('PASS targeting labels — exact icon hint, sparse SVG once, dense SVG suppressed, mirror excluded, independent clicks')
 
 const queryRead = await evaluate(`(async () => { ${prefix}
   await chrome.tabs.update(tabId, { url: '${BASE}/read-text.html' })

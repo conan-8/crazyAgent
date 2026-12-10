@@ -33,14 +33,14 @@ If genuinely blocked after real attempts, mark the affected item blocked with th
 
 /**
  * B10: sent only on a non-marathon turn in a chat whose history already holds
- * browser_plan calls, because the switch was turned off mid-session. The
- * conversation keeps the old plan calls, so without this note the model calls a
- * tool that is no longer registered (`unknown tool "browser_plan"`, 2026-12-03
- * Turn 8). Conditional per-turn text outside the 17,100-character core+Docs
- * ceiling, with its own 400-character ceiling.
+ * Marathon browser_plan calls, because the switch was turned off mid-session.
+ * Clears mandatory planning and carried-revision expectations without falsely
+ * claiming browser_plan is removed (it remains standing for long/complex turns).
+ * Conditional per-turn text outside the 17,100-character core+Docs ceiling,
+ * with its own 400-character ceiling.
  */
 export const MARATHON_OFF_NOTE = `<marathon_off>
-Marathon mode is off for this chat: browser_plan is no longer available, even though earlier turns in this conversation used it. Do not call browser_plan; continue with the ordinary browser tools and answer normally.
+Marathon mode is off for this chat: any carried marathon plan has been cleared. Do not force a checklist for simple turns; use browser_plan only if this turn is a long/complex multi-step task, starting fresh with expected_revision:0.
 </marathon_off>`
 
 const PLAN_ITEM_STATUSES = new Set(['pending', 'in_progress', 'completed', 'blocked'])

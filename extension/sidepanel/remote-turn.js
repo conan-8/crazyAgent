@@ -40,22 +40,31 @@ export function foreignPrompt(frame) {
   }
 }
 
+function runningPlan(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = /** @type {Record<string, unknown>} */ (value)
+  if (!Array.isArray(record.items) || record.items.length === 0) return null
+  const revision = Number.isSafeInteger(record.revision) && Number(record.revision) >= 0 ? Number(record.revision) : 0
+  return { revision, items: record.items }
+}
+
 /**
  * The turn a reconnecting panel finds already running (`chat.hello.turn`), in
  * the shape the panel renders foreign prompts, or null when none is running.
  * Unlike a `chat.user` frame it may come from an earlier panel instance
  * (origin `ui`): a panel closed and reopened mid-turn.
  * @param {unknown} turn
- * @returns {null | {turnId: string | null, origin: string, label: string, text: string, attachments: Array<{name: string}>, marathon: boolean | null}}
+ * @returns {null | {turnId: string | null, origin: string, label: string, text: string, attachments: Array<{name: string}>, marathon: boolean | null, plan?: {revision: number, items: unknown[]}}}
  */
 export function runningTurnPrompt(turn) {
   if (turn === null || typeof turn !== 'object' || Array.isArray(turn)) return null
   const record = /** @type {Record<string, unknown>} */ (turn)
   if (record.running !== true) return null
+  const plan = runningPlan(record.plan)
   const origin = typeof record.origin === 'string' && record.origin.length > 0 ? record.origin : 'ui'
   if (origin !== 'ui') {
     const prompt = foreignPrompt({ ...record, type: 'chat.user', origin })
-    if (prompt !== null) return prompt
+    if (prompt !== null) return plan === null ? prompt : { ...prompt, plan }
   }
   const count = Number.isInteger(record.imageCount) ? Math.min(Math.max(Number(record.imageCount), 0), MAX_IMAGES) : 0
   return {
@@ -64,6 +73,7 @@ export function runningTurnPrompt(turn) {
     label: 'Still running',
     text: typeof record.text === 'string' ? record.text : '',
     marathon: typeof record.marathon === 'boolean' ? record.marathon : null,
+    ...(plan === null ? {} : { plan }),
     attachments: Array.from({ length: count }, (_, index) => ({ name: `image ${index + 1}` })),
   }
 }

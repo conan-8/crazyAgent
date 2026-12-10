@@ -22,6 +22,10 @@ import {
   normalizeClipboardEntry,
 } from './clipboard.js'
 import { captureGeometryDrift, checkedFullPageSize, mapScreenshotRegion, parseScreenshotArgs, planViewportCrop } from './capture.js'
+import { nativeInputValueFor, planPlainTextInput } from './plain-input.js'
+export { nativeInputValueFor, planPlainTextInput } from './plain-input.js'
+import { CANVAS_EDITOR_PATTERNS, canvasEditorForUrl } from './canvas-editors.js'
+export { canvasEditorForUrl } from './canvas-editors.js'
 import {
   computePixelDiff,
   drawAimMarkers,
@@ -33,7 +37,7 @@ import {
 } from './coord-overlay.js'
 import { docsDocumentId, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from './docs-export.js'
 import { comparableParagraphs, docsCountMatchRegions, docsDescribeRegions, docsFormatBaselineState, docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
-import { canonicalDocsLink, formatOutline, parseDocStructure, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
+import { applyMarkdownChecklist, canonicalDocsLink, formatOutline, parseDocBookmarks, parseDocImages, parseDocPageGeometry, parseDocStructure, parseDocTableWidths, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
 import {
   docsTableAnchor,
   docsTableAnchorCandidates,
@@ -458,6 +462,7 @@ async function waitForNewTabTransition(tab, windowId, timeoutMs = 2_500) {
  */
 async function runInTab(tabId, func, args, timeoutMs = 4_000) {
   let results
+  let timer
   try {
     results = await dialogManager.racePending(tabId, Promise.race([
       chrome.scripting.executeScript({
@@ -466,14 +471,18 @@ async function runInTab(tabId, func, args, timeoutMs = 4_000) {
         func,
         args,
       }),
-      new Promise((_, reject) => setTimeout(
-        () => reject(new BrowserError('SCRIPT_TIMEOUT', `The page script did not finish within ${timeoutMs}ms`)),
-        timeoutMs,
-      )),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new BrowserError('SCRIPT_TIMEOUT', `The page script did not finish within ${timeoutMs}ms`)),
+          timeoutMs,
+        )
+      }),
     ]))
   } catch (error) {
     if (error instanceof BrowserError || error?.code === 'DIALOG_PENDING') throw error
     throw new BrowserError('SCRIPT_FAILED', `Chrome could not run in this tab: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    clearTimeout(timer)
   }
   const result = results?.[0]?.result
   if (result === undefined) throw new BrowserError('SCRIPT_EMPTY', 'The page script returned no result')
@@ -495,6 +504,7 @@ async function runInTab(tabId, func, args, timeoutMs = 4_000) {
  */
 export async function runInAllFrames(tabId, func, args = [], timeoutMs = 3_000) {
   let results
+  let timer
   try {
     results = await dialogManager.racePending(tabId, Promise.race([
       chrome.scripting.executeScript({
@@ -503,10 +513,12 @@ export async function runInAllFrames(tabId, func, args = [], timeoutMs = 3_000) 
         func,
         args,
       }),
-      new Promise((_, reject) => setTimeout(
-        () => reject(new BrowserError('SCRIPT_TIMEOUT', `The page script did not finish within ${timeoutMs}ms`)),
-        timeoutMs,
-      )),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new BrowserError('SCRIPT_TIMEOUT', `The page script did not finish within ${timeoutMs}ms`)),
+          timeoutMs,
+        )
+      }),
     ]))
   } catch (error) {
     if (error?.code === 'DIALOG_PENDING') throw error
@@ -902,11 +914,105 @@ export function waitForPaint(maxMs, lateModalMs = 0) {
   })
 }
 
+const NETWORK_QUIET_CAP_MS = 2_500
+const NETWORK_QUIET_POLL_MS = 50
+const NETWORK_QUIET_POST_MS = 60
+const NETWORK_SLOW_URL_LIMIT = 50
+/** @type {Map<number, {pending: Map<string, {at: number, urlKey: string}>, slowUrls: Set<string>}>} */
+const networkByTab = new Map()
+/** @type {Map<number, number>} */
+const lastInputAtByTab = new Map()
+let networkListenerRegistered = false
+
+function networkUrlKey(url) {
+  try {
+    const parsed = new URL(String(url ?? ''))
+    return `${parsed.origin}${parsed.pathname}`
+  } catch {
+    return String(url ?? '').slice(0, 200)
+  }
+}
+
+function onNetworkEvent(source, method, params) {
+  const tabId = source?.tabId
+  if (!Number.isSafeInteger(tabId)) return
+  const state = networkByTab.get(tabId)
+  if (!state) return
+  if (method === 'Network.requestWillBeSent') {
+    if (params?.type !== 'XHR' && params?.type !== 'Fetch') return
+    const urlKey = networkUrlKey(params?.request?.url)
+    if (state.slowUrls.has(urlKey)) return
+    state.pending.set(String(params?.requestId), { at: Date.now(), urlKey })
+    return
+  }
+  if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+    state.pending.delete(String(params?.requestId))
+  }
+}
+
+async function enableNetworkTracking(tabId) {
+  if (!globalThis.chrome?.debugger?.onEvent) return
+  if (!networkListenerRegistered) {
+    networkListenerRegistered = true
+    chrome.debugger.onEvent.addListener(onNetworkEvent)
+  }
+  if (networkByTab.has(tabId)) return
+  networkByTab.set(tabId, { pending: new Map(), slowUrls: new Set() })
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {})
+  } catch {
+    // Network tracking is a settle optimization; input must never fail for it.
+    networkByTab.delete(tabId)
+  }
+}
+
+function disableNetworkTracking(tabId) {
+  networkByTab.delete(tabId)
+  lastInputAtByTab.delete(tabId)
+}
+
+/**
+ * Wait, bounded, for XHR/fetch requests the last action started to finish so a
+ * slow SPA response is not photographed half-rendered. URLs still open at the
+ * cap (long polls, SSE, analytics) are remembered and never block again.
+ * @param {number} tabId
+ */
+async function awaitNetworkQuiet(tabId) {
+  const state = networkByTab.get(tabId)
+  if (!state || state.pending.size === 0) return
+  const since = lastInputAtByTab.get(tabId) ?? 0
+  const tracked = () => [...state.pending.entries()].filter(([, entry]) => entry.at >= since)
+  if (tracked().length === 0) return
+  const deadline = Date.now() + NETWORK_QUIET_CAP_MS
+  while (Date.now() < deadline && tracked().length > 0) {
+    if (activeCommandSignal?.aborted === true) return
+    await new Promise(resolve => setTimeout(resolve, NETWORK_QUIET_POLL_MS))
+  }
+  // Anything still open at the cap (long polls, SSE, analytics) is dropped from
+  // tracking and remembered, so one slow URL can never block a later action.
+  for (const [requestId, entry] of tracked()) {
+    if (state.slowUrls.size < NETWORK_SLOW_URL_LIMIT) state.slowUrls.add(entry.urlKey)
+    state.pending.delete(requestId)
+  }
+  await pauseInTab(tabId, NETWORK_QUIET_POST_MS).catch(() => {})
+}
+
+/** Network-settle internals, exported for unit tests only. */
+export const networkSettle = Object.freeze({
+  enable: enableNetworkTracking,
+  disable: disableNetworkTracking,
+  markActionStart: tabId => { lastInputAtByTab.set(tabId, Date.now()) },
+  awaitQuiet: awaitNetworkQuiet,
+  pending: tabId => [...(networkByTab.get(tabId)?.pending.values() ?? [])],
+  slowUrls: tabId => [...(networkByTab.get(tabId)?.slowUrls ?? [])],
+})
+
 /**
  * Settle after input before the capture. Without settle_ms this is an adaptive
  * paint wait (two frames, ~120ms ceiling; up to ~750ms once for a newly opened
- * modal iframe). An explicit settle_ms waits that long in the page, because the
- * hidden side panel's timers are throttled.
+ * modal iframe), then a bounded wait for XHR/fetch the action started. An
+ * explicit settle_ms waits that long in the page, because the hidden side
+ * panel's timers are throttled.
  * @param {number} tabId
  * @param {number|undefined} settleMs
  */
@@ -920,6 +1026,7 @@ async function settleAfterInput(tabId, settleMs) {
   } catch {
     await pauseInTab(tabId, 120)
   }
+  await awaitNetworkQuiet(tabId)
 }
 
 let activeDebuggerRun = null
@@ -985,6 +1092,7 @@ async function attachDebugger(tabId) {
     await detachDebugger(tabId)
     throw new BrowserError('DEBUGGER_FAILED', `Could not initialize native dialog handling: ${error instanceof Error ? error.message : String(error)}`)
   }
+  await enableNetworkTracking(tabId)
 }
 
 async function detachDebugger(tabId) {
@@ -992,6 +1100,7 @@ async function detachDebugger(tabId) {
     await chrome.debugger.detach({ tabId }).catch(() => {})
   } finally {
     dialogManager.detach(tabId)
+    disableNetworkTracking(tabId)
   }
 }
 
@@ -1143,6 +1252,7 @@ function watchDebuggerDetach() {
   if (debuggerDetachWatcher || !globalThis.chrome?.debugger?.onDetach) return
   debuggerDetachWatcher = true
   chrome.debugger.onDetach.addListener(source => {
+    if (source.tabId !== undefined) disableNetworkTracking(source.tabId)
     if (activeDebuggerRun && !debuggerCleanup && source.tabId !== undefined) activeDebuggerRun.attachments.delete(source.tabId)
     if (source.tabId !== undefined && heldKeysByTab.has(source.tabId)) {
       void releaseHeldKeysAfterDetach(source.tabId).catch(() => {})
@@ -1226,6 +1336,7 @@ export async function endDebuggerRun() {
 }
 
 async function runDebuggerOperation(tabId, fn) {
+  lastInputAtByTab.set(tabId, Date.now())
   try {
     const result = await fn()
     await finishDebuggerOperation(tabId)
@@ -1501,17 +1612,22 @@ async function diffRegion(before, after, cssX, cssY, radius = 120) {
  */
 async function runInFrame(tabId, frameId, func, args, timeoutMs = 4_000) {
   let results
+  let timer
   try {
     results = await dialogManager.racePending(tabId, Promise.race([
       chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, world: 'ISOLATED', func, args }),
-      new Promise((_, reject) => setTimeout(
-        () => reject(new BrowserError('SCRIPT_TIMEOUT', `The frame script did not finish within ${timeoutMs}ms`)),
-        timeoutMs,
-      )),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new BrowserError('SCRIPT_TIMEOUT', `The frame script did not finish within ${timeoutMs}ms`)),
+          timeoutMs,
+        )
+      }),
     ]))
   } catch (error) {
     if (error instanceof BrowserError || error?.code === 'DIALOG_PENDING') throw error
     throw new BrowserError('SCRIPT_FAILED', `Chrome could not run in this frame: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    clearTimeout(timer)
   }
   const result = results?.[0]?.result
   if (result === undefined) throw new BrowserError('SCRIPT_EMPTY', 'The frame script returned no result')
@@ -2102,6 +2218,7 @@ export async function labelPage(limit) {
     '[onclick]',
     '[tabindex]:not([tabindex="-1"])',
   ].join(',')
+  const SVG_LABEL_SELECTOR = '[aria-label],[role],[tabindex],a[href]'
   const state = globalThis.__crazyagent ??= {
     nextId: 1,
     idsByElement: new WeakMap(),
@@ -2194,6 +2311,24 @@ export async function labelPage(limit) {
     }
     return ''
   }
+  const HINT_SKIP = /^(icon|icons|ico|svg|btn|button|img|image|css|jsx|styled|material|symbols|outlined|rounded|filled|sharp|fas|far|fab|glyphicon|component|wrapper|container|root|inner|default|small|large|medium|primary|secondary|tertiary|ghost|base|item|wrap|text|label|style|styles|module|active|hover|focus|disabled|true|false|null|undefined)$/u
+  const iconHint = el => {
+    const words = []
+    const sources = [el, el.querySelector?.('[data-icon]'), el.querySelector?.('use'), el.querySelector?.('svg')].filter(Boolean)
+    const seen = new Set()
+    for (const node of sources) {
+      if (seen.has(node)) continue
+      seen.add(node)
+      const cls = typeof node.className === 'string' ? node.className : node.getAttribute('class') || ''
+      const href = (node.getAttribute('href') || node.getAttribute('xlink:href') || '').split('#')[1]
+      const raw = [node.getAttribute('data-testid'), node.getAttribute('data-icon'), href, node.id, cls].filter(Boolean).join(' ')
+      for (const word of raw.replace(/([a-z])([A-Z])/gu, '$1 $2').split(/[^A-Za-z]+/u)) {
+        const normalized = word.toLowerCase()
+        if (normalized.length >= 3 && normalized.length <= 14 && !HINT_SKIP.test(normalized) && !words.includes(normalized)) words.push(normalized)
+      }
+    }
+    return words.length ? `[icon: ${words.slice(0, 3).join(' ')}]` : ''
+  }
 
   const root = document.scrollingElement || document.documentElement
   const rootMaxY = Math.max(0, (root?.scrollHeight || 0) - (root?.clientHeight || 0))
@@ -2276,16 +2411,50 @@ export async function labelPage(limit) {
   const labels = []
   let editableLabelCount = 0
   const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 120)))
+  const composedParent = node => {
+    if (!node) return null
+    if (node.assignedSlot) return node.assignedSlot
+    if (node.parentElement) return node.parentElement
+    const rootNode = node.getRootNode?.()
+    return rootNode instanceof ShadowRoot ? rootNode.host : null
+  }
+  const isMirror = el => {
+    for (let current = el, depth = 0; current && depth < 64; depth += 1) {
+      if (/^accessibility_dom/u.test(String(current.id ?? current.getAttribute?.('id') ?? ''))) return true
+      current = composedParent(current)
+    }
+    return false
+  }
+  const closestControl = el => {
+    for (let current = el, depth = 0; current && depth < 64; depth += 1) {
+      if (current.matches?.(LABEL_SELECTOR)) return current
+      current = composedParent(current)
+    }
+    return null
+  }
   // Include open shadow roots: web components keep their controls there.
-  const nodes = []
+  const nodes = new Set()
   const collect = root => {
-    for (const element of root.querySelectorAll(LABEL_SELECTOR)) nodes.push(element)
+    for (const element of root.querySelectorAll(LABEL_SELECTOR)) {
+      if (isMirror(element)) continue
+      const svg = element.closest?.('svg')
+      if (svg && svg !== element) continue
+      nodes.add(element)
+    }
+    for (const svg of root.querySelectorAll('svg')) {
+      if (isMirror(svg) || composedParent(svg)?.closest?.('svg') || closestControl(svg)) continue
+      const descendants = Array.from(svg.querySelectorAll(SVG_LABEL_SELECTOR)).filter(element => !isMirror(element))
+      if (descendants.length > 80) continue
+      for (const element of descendants) {
+        if (element.getAttribute('aria-hidden') !== 'true') nodes.add(element)
+      }
+    }
     for (const element of root.querySelectorAll('*')) {
       if (element.shadowRoot) collect(element.shadowRoot)
     }
   }
   collect(document)
-  const candidates = nodes.slice(0, 4000)
+  const candidates = Array.from(nodes).slice(0, 4000)
 
   for (const el of candidates) {
     if (labels.length >= cap) break
@@ -2312,13 +2481,6 @@ export async function labelPage(limit) {
     // behind overlays stay excluded.
     const cx = Math.max(0, Math.min(vw - 1, rect.left + rect.width / 2))
     const cy = Math.max(0, Math.min(vh - 1, rect.top + rect.height / 2))
-    const composedParent = node => {
-      if (!node) return null
-      if (node.assignedSlot) return node.assignedSlot
-      if (node.parentElement) return node.parentElement
-      const r = node.getRootNode?.()
-      return r instanceof ShadowRoot ? r.host : null
-    }
     const composedContains = (ancestor, node) => {
       let cur = node
       for (let depth = 0; depth < 32 && cur; depth += 1) {
@@ -2369,7 +2531,10 @@ export async function labelPage(limit) {
 
     const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.matches(':disabled')
     const role = labelRole(el)
-    const text = labelText(el)
+    const field = tag === 'input' && !['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(el.type)
+      || tag === 'textarea' || tag === 'select' || el.isContentEditable === true
+      || ['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider'].includes(role)
+    const text = labelText(el) || (field ? '' : iconHint(el))
     const OVERLAY_SELECTOR = '[role="menu"],[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],.goog-menu,.docs-bubble,.docs-linkbubble-bubble,.docs-link-insertlinkbubble,.docos-anchoreddocoview,.docos-stream-view,.kix-commentoverlayrenderer-normal,.docs-side-sheet,[role="complementary"]'
     const CHROME_BAR_SELECTOR = '[role="menubar"],[role="toolbar"],.goog-toolbar,#docs-toolbar,.docs-toolbar-wrapper'
     let popup = false
@@ -2435,7 +2600,7 @@ export async function labelPage(limit) {
   for (const el of document.querySelectorAll('img')) {
     if (imgLabelCount >= 10 || labels.length >= cap) break
     if (!(el instanceof Element)) continue
-    if (labelledElements.has(el)) continue
+    if (labelledElements.has(el) || isMirror(el)) continue
     if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) continue
     let insideLabelled = false
     for (let parent = el.parentElement; parent; parent = parent.parentElement) {
@@ -2481,6 +2646,7 @@ export async function labelPage(limit) {
   const surfaces = []
   for (const candidate of document.querySelectorAll('canvas,video,iframe')) {
     if (surfaces.length >= 8) break
+    if (isMirror(candidate)) continue
     const box = candidate.getBoundingClientRect()
     if (box.width < 24 || box.height < 24) continue
     if (box.bottom < 1 || box.right < 1 || box.top > vh - 1 || box.left > vw - 1) continue
@@ -2516,6 +2682,7 @@ export async function labelPage(limit) {
     let reads = 0
     for (const node of nodes) {
       if (reads >= 600 || items.length >= 40) break
+      if (isMirror(node)) continue
       reads += 1
       const box = node.getBoundingClientRect()
       if (box.width < 6 || box.height < 6) continue
@@ -2548,7 +2715,7 @@ export async function labelPage(limit) {
   })()
   const knownLabels = []
   for (const [id, element] of state.byId) {
-    if (!element.isConnected) continue
+    if (!element.isConnected || isMirror(element)) continue
     const info = state.infoById.get(id) ?? {}
     knownLabels.push({
       id,
@@ -3380,8 +3547,9 @@ export async function clickLabelled(label, confirmGuardPattern, options) {
 /**
  * Type into a labelled field from inside the page. Self-contained: chrome
  * scripting serializes this source, so it must not reference module state.
- * Standard <input>/<textarea> controls use the native value setter + events;
- * contenteditable surfaces (Slate, Lexical, ProseMirror, Draft.js, Quill, etc.)
+ * Plain inputs are prepared for trusted typing; textareas and native picker
+ * controls keep a native value setter with exact readback. Contenteditable
+ * surfaces (Slate, Lexical, ProseMirror, Draft.js, Quill, etc.)
  * are NEVER mutated with document.execCommand — instead we validate, scroll,
  * locate a hit-tested interior point, and hand off to trusted CDP input so the
  * editor's native beforeinput/keydown/selection pipeline stays in sync.
@@ -3409,9 +3577,14 @@ async function typeLabelled(label, text, mode) {
   try { matchesDisabled = typeof el.matches === 'function' && el.matches(':disabled') } catch {}
   const disabled = el.disabled === true || el.getAttribute?.('aria-disabled') === 'true' || matchesDisabled
   if (disabled) return { ok: false, code: 'DISABLED', message: `Label ${label} is disabled and cannot be typed into.` }
+  if (tag === 'select') {
+    return { ok: false, code: 'NOT_SELECT', message: `Label ${label} is a native <select>. Use browser_select_option with the desired option text or value; browser_type did not change it.` }
+  }
   const isField = tag === 'input' || tag === 'textarea'
   const isPassword = tag === 'input' && type === 'password'
-  const acceptsText = tag === 'input' ? !['checkbox', 'radio', 'file', 'hidden'].includes(type) : tag === 'textarea'
+  const nativePicker = tag === 'input' && ['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type)
+  const plainInput = tag === 'input' && !['checkbox', 'radio', 'file', 'hidden', 'button', 'submit', 'reset', 'image'].includes(type) && !nativePicker
+  const acceptsText = tag === 'input' ? plainInput || nativePicker : tag === 'textarea'
   const editable = acceptsText || el.isContentEditable === true
   if (!editable) {
     return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} (${tag}${type ? `:${type}` : ''}) does not accept text.` }
@@ -3493,10 +3666,31 @@ async function typeLabelled(label, text, mode) {
   await waitRafs()
   const read = () => String(el.value ?? '')
   const before = read()
+  const common = {
+    ok: true,
+    tag,
+    type,
+    isPassword,
+    beforeChars: before.length,
+    beforePreview: preview(before),
+    ...(isPassword ? {} : { beforeValue: before }),
+  }
+  if (plainInput || nativePicker) {
+    const role = el.getAttribute?.('role') ?? ''
+    return {
+      ...common,
+      plainInput,
+      nativePicker,
+      singleLine: plainInput,
+      autocomplete: plainInput && (role === 'combobox' || el.getAttribute?.('aria-autocomplete') != null || type === 'search' || el.hasAttribute?.('list')),
+      afterChars: before.length,
+      valuePreview: preview(before),
+      verified: false,
+    }
+  }
   // The native setter bypasses framework value trackers so React/Vue see the
   // same event a user would produce.
-  const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
-  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value')
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
   const next = mode === 'append' ? before + text : text
   if (descriptor?.set) descriptor.set.call(el, next)
   else el.value = next
@@ -3510,15 +3704,74 @@ async function typeLabelled(label, text, mode) {
   const expected = mode === 'append' ? before + text : text
   const verified = after === expected
   return {
+    ...common,
+    afterChars: after.length,
+    valuePreview: preview(after),
+    verified,
+  }
+}
+
+/** Set an already normalized native picker value and read it back. Self-contained. */
+function setLabelledNativeValue(label, value) {
+  const el = globalThis.__crazyagent?.byId?.get(label)
+  if (!el || !el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
+  const tag = el.tagName.toLowerCase()
+  const type = (el.type || '').toLowerCase()
+  if (tag !== 'input' || !['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type)) {
+    return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} is not a native date/time input.` }
+  }
+  const before = String(el.value ?? '')
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+  if (descriptor?.set) descriptor.set.call(el, value)
+  else el.value = value
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: value ? 'insertText' : 'deleteContentBackward', data: value }))
+  el.dispatchEvent(new Event('change', { bubbles: true }))
+  const after = String(el.value ?? '')
+  const format = { date: 'YYYY-MM-DD', time: 'HH:MM', month: 'YYYY-MM', 'datetime-local': 'YYYY-MM-DDTHH:MM', week: 'YYYY-W##', color: '#rrggbb', range: 'a number accepted by min/max/step' }[type]
+  return {
+    ok: after === value,
+    code: after === value ? undefined : 'INPUT_VALUE_REJECTED',
+    message: after === value ? undefined : `The ${type} input rejected the normalized value ${JSON.stringify(value)} (format: ${format}). Read the field before trying again.`,
+    tag,
+    type,
+    isPassword: false,
+    beforeChars: before.length,
+    beforePreview: before.slice(0, 120),
+    beforeValue: before,
+    afterChars: after.length,
+    valuePreview: after.slice(0, 120),
+    verified: after === value,
+  }
+}
+
+/** Pre-input trusted-unavailable fallback; no synthetic key validation is claimed. */
+function setLabelledPlainValue(label, text, mode) {
+  const el = globalThis.__crazyagent?.byId?.get(label)
+  if (!el || !el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
+  const tag = el.tagName.toLowerCase()
+  const type = (el.type || '').toLowerCase()
+  if (tag !== 'input' || ['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type)) {
+    return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} is not a plain text input.` }
+  }
+  const before = String(el.value ?? '')
+  const next = mode === 'append' ? before + text : text
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+  if (descriptor?.set) descriptor.set.call(el, next)
+  else el.value = next
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: text ? 'insertText' : 'deleteContentBackward', data: text }))
+  el.dispatchEvent(new Event('change', { bubbles: true }))
+  const after = String(el.value ?? '')
+  const isPassword = type === 'password'
+  return {
     ok: true,
     tag,
     type,
     isPassword,
     beforeChars: before.length,
-    beforePreview: preview(before),
+    beforePreview: isPassword ? `[password ${before.length} chars]` : before.slice(0, 120),
     afterChars: after.length,
-    valuePreview: preview(after),
-    verified,
+    valuePreview: isPassword ? `[password ${after.length} chars]` : after.slice(0, 120),
+    verified: after === next,
   }
 }
 
@@ -3625,35 +3878,61 @@ async function prepareLabelledTyping(label, mode) {
     }
   }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
+  const tag = el.tagName.toLowerCase()
+  const type = (el.type || '').toLowerCase()
+  if (tag === 'select') {
+    return { ok: false, code: 'NOT_SELECT', message: `Label ${label} is a native <select>. Use browser_select_option instead; browser_type did not change it.` }
+  }
+  if (!['input', 'textarea'].includes(tag) || (tag === 'input' && ['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type))) {
+    return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} does not accept trusted plain-field typing.` }
+  }
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
   if (typeof el.focus === 'function') el.focus({ preventScroll: true })
-  const tag = el.tagName.toLowerCase()
-  if (tag === 'input' || tag === 'textarea') {
-    if (mode === 'replace') el.select?.()
-    else {
-      const end = String(el.value ?? '').length
-      el.setSelectionRange?.(end, end)
-    }
-  } else if (el.isContentEditable === true) {
-    // Do not call range.selectNodeContents(el) on contenteditable hosts:
-    // rich-text frameworks (Slate, Lexical, ProseMirror) manage leaf selection.
-  } else {
-    return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} does not accept text.` }
-  }
+  await new Promise(resolve => setTimeout(resolve, 80))
   await Promise.race([
     typeof requestAnimationFrame === 'function'
       ? new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       : Promise.resolve(),
     new Promise(resolve => setTimeout(resolve, 60)),
   ])
-  return { ok: true }
+  const before = String(el.value ?? '')
+  let replaceSelected = null
+  if (mode === 'replace') {
+    try {
+      el.select?.()
+      replaceSelected = el.selectionStart === 0 && el.selectionEnd === String(el.value ?? '').length
+    } catch {
+      replaceSelected = null
+    }
+  } else {
+    try {
+      const end = String(el.value ?? '').length
+      el.setSelectionRange?.(end, end)
+    } catch {}
+  }
+  const isPassword = tag === 'input' && type === 'password'
+  const role = el.getAttribute?.('role') ?? ''
+  return {
+    ok: true,
+    tag,
+    type,
+    isPassword,
+    singleLine: tag === 'input',
+    autocomplete: tag === 'input' && (role === 'combobox' || el.getAttribute?.('aria-autocomplete') != null || type === 'search' || el.hasAttribute?.('list')),
+    focused: document.activeElement === el,
+    replaceSelected,
+    beforeChars: before.length,
+    beforePreview: isPassword ? `[password ${before.length} chars]` : before.slice(0, 120),
+    ...(isPassword ? {} : { beforeValue: before }),
+  }
 }
 
 /**
  * Read a labelled field's value length and masked preview. Self-contained.
  * @param {number} label
+ * @param {{value?: string, chars: number}} [expected]
  */
-function readLabelledField(label) {
+function readLabelledField(label, expected) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
   if (!el || !el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
@@ -3676,14 +3955,21 @@ function readLabelledField(label) {
     chars: value.length,
     preview: isPassword ? `[password ${value.length} chars]` : value.slice(0, 120),
     isPassword,
+    ...(expected === undefined ? {} : { matchesExpected: isPassword ? value.length === expected.chars : value === expected.value }),
   }
+}
+
+function typeVerificationError(preview) {
+  const error = new BrowserError('VERIFY_FAILED', `The field did not hold the requested text after typing and recovery; it now shows ${JSON.stringify(String(preview ?? ''))}. The page changed or rejected the input. Read the field before trying again; Enter was not pressed.`)
+  error.mutationPossible = true
+  return error
 }
 
 /**
  * Read whatever field currently has focus in the top frame. Self-contained.
  * Used by label-less trusted typing, where the caret was placed by a click.
  */
-function readFocusedField() {
+function readFocusedField(expected) {
   let el = document.activeElement
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
   if (!el) return { chars: 0, preview: '', isPassword: false, tag: '' }
@@ -3705,6 +3991,7 @@ function readFocusedField() {
     preview: isPassword ? `[password ${value.length} chars]` : value.slice(0, 120),
     isPassword,
     tag: `${tag}${type ? `:${type}` : ''}`,
+    ...(expected === undefined ? {} : { matchesExpected: isPassword ? value.length === expected.chars : value === expected.value }),
   }
 }
 
@@ -3718,13 +4005,14 @@ function readFocusedField() {
  * text length and mutations are only hints: they cannot establish that input
  * landed in a canvas document. Known canvas editors skip this probe entirely and
  * use the full fresh view instead.
- * @param {'start'|'end'} phase
+ * @param {'start'|'end'|'verify'} phase
  */
-export function contentProbePage(phase, onlyIfMeasurable = false) {
+export function contentProbePage(phase, onlyIfMeasurable = false, expected) {
   const KEY = '__crazyagentContentProbe'
   const state = globalThis[KEY] ?? { mutations: 0, startedAt: 0, observer: undefined }
   globalThis[KEY] = state
-  const readFocus = () => {
+  let lastValue = ''
+  const readFocus = expectedValue => {
     let el = document.activeElement
     while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
     if (!el) return undefined
@@ -3787,6 +4075,15 @@ export function contentProbePage(phase, onlyIfMeasurable = false) {
     // is not a measurement of what landed; require a real visible box outside
     // any canvas proxy frame.
     const measurable = !inCanvasProxyFrame && !elHidden && !elFarOffscreen && readable && Boolean(rect) && rect.width >= 8 && rect.height >= 8
+    lastValue = value
+    let selectionStart = null
+    let selectionEnd = null
+    if (isField) {
+      try {
+        selectionStart = Number.isInteger(el.selectionStart) ? el.selectionStart : null
+        selectionEnd = Number.isInteger(el.selectionEnd) ? el.selectionEnd : null
+      } catch {}
+    }
     const path = []
     for (let node = el, depth = 0; node && depth < 8; node = node.parentElement, depth += 1) {
       const nodeTag = node.tagName.toLowerCase()
@@ -3807,6 +4104,11 @@ export function contentProbePage(phase, onlyIfMeasurable = false) {
       editable,
       readable,
       measurable,
+      singleLine: isField && tag === 'input' && !['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type),
+      autocomplete: isField && tag === 'input' && (el.getAttribute?.('role') === 'combobox' || el.getAttribute?.('aria-autocomplete') != null || type === 'search' || el.hasAttribute?.('list')),
+      selectionStart,
+      selectionEnd,
+      ...(expectedValue === undefined || !readable ? {} : { matchesExpected: isPassword ? value.length === expectedValue.chars : value === expectedValue.value }),
       ...(inCanvasProxyFrame ? { inCanvasProxyFrame: true } : {}),
       ...(isCanvasProxyIframe ? { isCanvasProxyIframe: true } : {}),
       hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
@@ -3817,11 +4119,11 @@ export function contentProbePage(phase, onlyIfMeasurable = false) {
       isPassword,
     }
   }
-  const snapshot = () => ({
+  const snapshot = expectedValue => ({
     url: location.href,
     title: document.title,
     textLen: String(document.body?.innerText ?? '').length,
-    focus: readFocus(),
+    focus: readFocus(expectedValue),
     mutations: Math.max(0, Math.round(Number(state.mutations) || 0)),
   })
   if (phase === 'start') {
@@ -3830,17 +4132,45 @@ export function contentProbePage(phase, onlyIfMeasurable = false) {
     state.mutations = 0
     state.startedAt = performance.now()
     const snap = snapshot()
+    state.inputBefore = snap.focus?.singleLine === true ? {
+      identity: snap.focus.identity,
+      tag: snap.focus.tag,
+      type: snap.focus.type,
+      isPassword: snap.focus.isPassword,
+      value: snap.focus.isPassword ? undefined : lastValue,
+      chars: snap.focus.chars,
+      selectionStart: snap.focus.selectionStart,
+      selectionEnd: snap.focus.selectionEnd,
+    } : undefined
     if (!onlyIfMeasurable || snap.focus?.measurable === true) {
       state.observer = new MutationObserver(records => { state.mutations += records.length })
       state.observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true })
     }
     return { ...snap, startedAt: state.startedAt, observing: Boolean(state.observer) }
   }
-  const snapshotAfter = snapshot()
+  const inputBefore = state.inputBefore
+  let verification = expected
+  if (phase === 'end' && typeof expected?.text === 'string' && inputBefore
+    && Number.isInteger(inputBefore.selectionStart) && Number.isInteger(inputBefore.selectionEnd)) {
+    const beforeValue = inputBefore.isPassword ? '' : inputBefore.value
+    const expectedText = inputBefore.isPassword
+      ? undefined
+      : beforeValue.slice(0, inputBefore.selectionStart) + expected.text + beforeValue.slice(inputBefore.selectionEnd)
+    verification = {
+      value: expectedText,
+      chars: inputBefore.chars - (inputBefore.selectionEnd - inputBefore.selectionStart) + expected.text.length,
+    }
+  }
+  const snapshotAfter = snapshot(verification)
+  if (verification !== undefined && inputBefore?.isPassword !== true && typeof verification.value === 'string') {
+    snapshotAfter.recoveryValue = verification.value
+    snapshotAfter.expectedChars = verification.chars
+  }
   const elapsedMs = Math.max(0, Math.round(performance.now() - (Number(state.startedAt) || performance.now())))
   state.observer?.disconnect()
   state.observer = undefined
   state.mutations = 0
+  state.inputBefore = undefined
   return { ...snapshotAfter, elapsedMs }
 }
 
@@ -4324,7 +4654,7 @@ async function syntheticDrag(fromX, fromY, toX, toY) {
  * textarea, input, or [role="textbox"]. Self-contained page function.
  * @param {number} label
  */
-function focusTypingTarget(label, mode) {
+async function focusTypingTarget(label, mode) {
   const state = globalThis.__crazyagent
   const el = state?.byId?.get(label)
   if (!el) {
@@ -4338,6 +4668,9 @@ function focusTypingTarget(label, mode) {
     }
   }
   if (!el.isConnected) return { ok: false, code: 'DETACHED', message: `Label ${label} no longer exists.` }
+  if (el.tagName?.toLowerCase() === 'select') {
+    return { ok: false, code: 'NOT_SELECT', message: `Label ${label} is a native <select>. Use browser_select_option instead; browser_type did not change it.` }
+  }
   const TYPING_SELECTOR = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'
   const typingTarget = node => {
     if (!node || node.nodeType !== 1) return null
@@ -4352,6 +4685,9 @@ function focusTypingTarget(label, mode) {
   if (labelElement) {
     const control = labelElement.control
     if (control) {
+      if (control.tagName?.toLowerCase() === 'select') {
+        return { ok: false, code: 'NOT_SELECT', message: `Label ${label} names a native <select>. Use browser_select_option instead; browser_type did not change it.` }
+      }
       target = typingTarget(control)
       if (!target) return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} belongs to a control that does not accept text.` }
     }
@@ -4384,7 +4720,7 @@ function focusTypingTarget(label, mode) {
     const phText = ph ? String(ph.innerText ?? ph.textContent ?? '').replace(/[\u200B\u200C\u200D\uFEFF]/gu, '').trim() : ''
     return (/^\n+$/u.test(cleaned) || (phText.length > 0 && cleaned.trim() === phText)) ? '' : cleaned
   }
-  const before = read()
+  let before = read()
   if (isContentEditable) {
     let point = null
     try {
@@ -4439,27 +4775,33 @@ function focusTypingTarget(label, mode) {
       activeEditable: true,
     }
   }
-  if (typeof target.focus === 'function') target.focus({ preventScroll: true })
-  // Trusted insertText types at the caret. For mode "replace", select the whole
-  // existing content first so the inserted text replaces it instead of joining it.
-  let replaceSelected = false
-  if (mode === 'replace' && before.length > 0) {
-    try {
-      if (isField) {
-        target.select()
-        replaceSelected = target.selectionStart === 0 && target.selectionEnd === before.length
-        if (!replaceSelected) {
-          target.setSelectionRange(0, String(target.value ?? '').length)
-          replaceSelected = target.selectionStart === 0 && target.selectionEnd === String(target.value ?? '').length
-        }
-      }
-    } catch {
-      replaceSelected = false
-    }
-    if (!replaceSelected) {
-      return { ok: false, code: 'REPLACE_UNSUPPORTED', message: `Label ${label} resolves to a field whose existing text cannot be selected for replacement; nothing was typed. Use mode:"append" or clear the field first.` }
-    }
+  if (['date', 'time', 'month', 'datetime-local', 'week', 'color', 'range'].includes(type)) {
+    return { ok: false, code: 'NOT_EDITABLE', message: `Label ${label} resolves to a native ${type} input. Target that input directly so its value can be normalized; nothing was typed.` }
   }
+  if (typeof target.focus === 'function') target.focus({ preventScroll: true })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  await Promise.race([
+    typeof requestAnimationFrame === 'function'
+      ? new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      : Promise.resolve(),
+    new Promise(resolve => setTimeout(resolve, 60)),
+  ])
+  before = read()
+  let replaceSelected = null
+  if (mode === 'replace') {
+    try {
+      target.select?.()
+      replaceSelected = target.selectionStart === 0 && target.selectionEnd === String(target.value ?? '').length
+    } catch {
+      replaceSelected = null
+    }
+  } else {
+    try {
+      const end = String(target.value ?? '').length
+      target.setSelectionRange?.(end, end)
+    } catch {}
+  }
+  const role = target.getAttribute?.('role') ?? ''
   const active = document.activeElement
   const activeEditable = Boolean(active && (typingTarget(active) || active.isContentEditable === true))
   return {
@@ -4467,9 +4809,13 @@ function focusTypingTarget(label, mode) {
     tag,
     type,
     isPassword,
+    singleLine: isField && tag === 'input',
+    autocomplete: isField && tag === 'input' && (role === 'combobox' || target.getAttribute?.('aria-autocomplete') != null || type === 'search' || target.hasAttribute?.('list')),
+    focused: active === target,
     replaceSelected,
     beforeChars: before.length,
     beforePreview: isPassword ? `[password ${before.length} chars]` : before.slice(0, 120),
+    ...(isPassword ? {} : { beforeValue: before }),
     activeTag: active ? active.tagName.toLowerCase() : '',
     activeEditable,
   }
@@ -6515,37 +6861,99 @@ async function scroll(settings, direction, pages, amountPx, atX, atY, viewArg) {
   }
 }
 
-/**
- * Known canvas editors: apps that paint their document and expose at most an
- * accessibility copy as DOM text, so read_text must not present DOM text as the
- * page. Patterns are kept as strings because the detector runs inside the page,
- * where a module constant cannot be referenced; the list is passed to the page
- * function, and the same list backs the pure matcher below (testable in Node).
- */
-const CANVAS_EDITOR_PATTERNS = [
-  { name: 'Google Docs', pattern: '^https://docs\\.google\\.com/document(?:/|$|\\?)' },
-  { name: 'Google Sheets', pattern: '^https://docs\\.google\\.com/spreadsheets(?:/|$|\\?)' },
-  { name: 'Google Slides', pattern: '^https://docs\\.google\\.com/presentation(?:/|$|\\?)' },
-]
+const SCROLL_FIND_MAX_TEXT_CHARS = 200
+const SCROLL_FIND_MAX_NODES = 20_000
+const SCROLL_FIND_TIMEOUT_MS = 12_000
+/** Probe codes that mean "no match, container restored" rather than a failure. */
+const SCROLL_TEXT_MISS_CODES = new Set(['FIND_NOT_FOUND', 'FIND_OCCURRENCE_NOT_FOUND'])
+
+function scrollFindText(value) {
+  const text = typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : ''
+  if (text.length < 1 || text.length > SCROLL_FIND_MAX_TEXT_CHARS) {
+    throw new BrowserError('BAD_SCROLL_TEXT', `scroll text must be a string of 1 to ${SCROLL_FIND_MAX_TEXT_CHARS} characters`)
+  }
+  return text
+}
 
 /**
- * Name of the canvas editor a URL belongs to, if any. Pure, so the known-editor
- * list is testable without a browser; the regex strings are shared with the
- * in-page detector above.
- * @param {string} [url]
- * @param {Array<{name: string, pattern: string}>} [editors]
- * @returns {string|undefined}
+ * Scroll to the first rendered match for `text` inside the largest visible
+ * scrollable container (or the one under at_x/at_y), stepping through rows a
+ * virtualized list has not mounted yet. A miss restores the original position
+ * and reports it; it never claims the text is absent from the whole page.
  */
-export function canvasEditorForUrl(url, editors = CANVAS_EDITOR_PATTERNS) {
-  const value = String(url ?? '')
-  for (const editor of Array.isArray(editors) ? editors : []) {
-    try {
-      if (new RegExp(editor.pattern, 'u').test(value)) return editor.name
-    } catch {
-      // A malformed pattern must not break read_text.
-    }
+async function scrollToText(settings, rawText, atX, atY, viewArg) {
+  const query = scrollFindText(rawText)
+  const viewMode = parseViewArg({ view: viewArg }, 'full')
+  const windowId = await getWindowId()
+  const tab = await getActiveTab(windowId)
+  assertCapturable(tab)
+  const canvasApp = canvasEditorForUrl(tab.url)
+  if (canvasApp) {
+    throw new BrowserError('SCROLL_TEXT_CANVAS_UNSUPPORTED', `${canvasApp} draws its content on a canvas, so scrolling to rendered text cannot be verified there. Use its semantic tools or browser_screenshot, or scroll with a direction instead.`)
   }
-  return undefined
+  const metrics = await runInTab(tab.id, pageMetrics, [])
+  let atCssX = null
+  let atCssY = null
+  const lastView = lastViewByTab.get(tab.id)
+  if (Number.isFinite(Number(atX)) && Number.isFinite(Number(atY)) && lastView?.image?.width) {
+    const scale = lastView.viewport.width / lastView.image.width
+    atCssX = Math.max(0, Math.min(metrics.viewport.width - 1, Math.round(Number(atX) * scale)))
+    atCssY = Math.max(0, Math.min(metrics.viewport.height - 1, Math.round(Number(atY) * scale)))
+  }
+  let scanned
+  try {
+    scanned = await runInFrame(tab.id, 0, findScrollScanProbe, [{
+      query,
+      occurrence: 'first',
+      reveal: true,
+      maxMatches: 1,
+      maxNodes: SCROLL_FIND_MAX_NODES,
+      ...(atCssX === null || atCssY === null ? {} : { at: { x: atCssX, y: atCssY } }),
+    }], SCROLL_FIND_TIMEOUT_MS)
+  } finally {
+    const mustInvalidate = scanned === undefined || scanned?.ok === true || scanned?.restored !== true
+    if (mustInvalidate) imageBasesByTab.delete(tab.id)
+  }
+  if (!scanned?.ok && !SCROLL_TEXT_MISS_CODES.has(scanned?.code)) {
+    const position = scanned?.restored === true ? 'was restored to its original position' : 'was left in an unverified position'
+    throw new BrowserError(scanned?.code ?? 'SCROLL_TEXT_FAILED', `${scanned?.message ?? 'Scrolling to text failed'} The container ${position}.`)
+  }
+  const afterTab = await getActiveTab(windowId)
+  if (afterTab.id !== tab.id || afterTab.url !== tab.url) {
+    throw new BrowserError('SCROLL_TEXT_STALE_TAB', 'The active tab changed while scanning for text; inspect the current tab before taking further action')
+  }
+  const after = await runInTab(tab.id, pageMetrics, [])
+  const moved = { dx: Math.round(after.scroll.x - metrics.scroll.x), dy: Math.round(after.scroll.y - metrics.scroll.y) }
+  lastScrollByTab.set(tab.id, { at: Date.now(), url: after.url, scroll: after.scroll })
+  const found = scanned?.ok === true
+  const selected = found ? scanned.matches?.[scanned.selectedIndex] : undefined
+  const scrollFind = {
+    query,
+    found,
+    container: scanned?.scrollContainer ?? after.scroll.container ?? 'document',
+    steps: Math.max(0, Number(scanned?.scrollSteps) || 0),
+    restored: scanned?.restored === true,
+    ...(scanned?.hasCanvas === true ? { canvasInContainer: true } : {}),
+    ...(found
+      ? { inViewport: scanned.inViewport === true, snippet: String(selected?.snippet ?? '').slice(0, 200) }
+      : { code: String(scanned?.code ?? 'FIND_NOT_FOUND') }),
+  }
+  if (viewMode === 'compact' || viewMode === 'none') {
+    const changed = Math.abs(moved.dx) >= 1 || Math.abs(moved.dy) >= 1
+    if (changed) {
+      const stored = lastViewByTab.get(tab.id)
+      if (stored?.image) delete stored.image
+      imageBasesByTab.delete(tab.id)
+    }
+    const { payload } = await buildActionView(tab, settings, viewMode, {
+      changed,
+      signals: [],
+      derive: () => ({ changed, signals: [] }),
+    })
+    return { ...payload, op: 'scroll', scroll: after.scroll, moved, scrollFind }
+  }
+  const shot = await snapshot('normal', settings)
+  return { ...shot, op: 'scroll', scroll: after.scroll, moved, scrollFind }
 }
 
 /**
@@ -7136,8 +7544,12 @@ async function autoView(settings) {
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
+  const docsTabs = chrome.tabs.query({ windowId }).then(tabs => tabs.some(candidate => canvasEditorForUrl(candidate.url) === 'Google Docs')).catch(() => false)
   const text = await runInTab(tab.id, readPageText, ['page', 0, 6_000, CANVAS_EDITOR_PATTERNS])
-  if (text.textUnreliable === true) return snapshot('normal', settings)
+  if (text.textUnreliable === true) {
+    const [shot, docsDocumentTabOpen] = await Promise.all([snapshot('normal', settings), docsTabs])
+    return { ...shot, docsDocumentTabOpen }
+  }
   const labelled = await labelAllFrames(tab.id, LABEL_LIMIT)
   await clearAllFrames(tab.id)
   const metrics = labelled.metrics
@@ -7145,9 +7557,14 @@ async function autoView(settings) {
   if (current.id !== tab.id || current.url !== tab.url) {
     throw new BrowserError('STALE_TAB', 'The active tab changed during auto view; retry the view before acting')
   }
-  if (shouldCaptureAutoView(metrics, labelled.labels.length)) return snapshot('normal', settings)
+  const docsDocumentTabOpen = await docsTabs
+  if (shouldCaptureAutoView(metrics, labelled.labels.length)) {
+    const shot = await snapshot('normal', settings)
+    return { ...shot, docsDocumentTabOpen }
+  }
   return {
     op: 'auto_view',
+    docsDocumentTabOpen,
     view: 'compact',
     screenshotSkipped: true,
     capture: { status: 'skipped', reason: 'DOM_FIRST_AUTO_VIEW' },
@@ -8833,6 +9250,39 @@ async function dispatchTrustedText(tabId, text, { multilineKey = 'shift-enter', 
   }
 }
 
+/** Trusted plain-field input with one real final validation key or bounded per-character keys. */
+async function dispatchTrustedPlainText(tabId, text, { singleLine = false, autocomplete = false, replaceSelection = false, moveToEnd = false, onInput } = {}) {
+  if (singleLine && /[\r\n]/u.test(text)) {
+    throw new BrowserError('BAD_TEXT', 'A single-line input cannot hold a newline. No input was dispatched; use a textarea or remove the line break.')
+  }
+  if (!singleLine) {
+    await dispatchTrustedText(tabId, text, { multilineKey: 'shift-enter', onInput })
+    return { keyEvents: false, perCharacter: false }
+  }
+  const plan = planPlainTextInput(text, { autocomplete })
+  if (replaceSelection) await dispatchTrustedSelectAll(tabId)
+  else if (moveToEnd && text.length > 0) await dispatchTrustedKey(tabId, KEY_SPECS.End, 0, undefined, { onInput })
+  if (text.length === 0) {
+    if (replaceSelection) await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0, undefined, { onInput })
+    return { keyEvents: false, perCharacter: false }
+  }
+  if (plan.bulk) await dispatchTrustedText(tabId, plan.bulk, { multilineKey: 'raw', onInput })
+  for (const char of plan.characters) {
+    const found = keyCharEntry(char)
+    const text = plan.finalValidationOnly === true ? '' : char
+    const spec = found
+      ? { key: found.entry.key, code: found.entry.code, keyCode: found.entry.keyCode, text }
+      : { key: char, code: '', keyCode: 0, text }
+    const mask = found?.entry.needsShift === true ? MODIFIER_BITS.shift : 0
+    await dispatchTrustedKey(tabId, spec, mask, undefined, { onInput })
+  }
+  return {
+    keyEvents: plan.characters.length > 0,
+    perCharacter: autocomplete && text.length > 0 && text.length <= 80,
+    atomicInsert: plan.finalValidationOnly === true,
+  }
+}
+
 /**
  * Universal trusted typing pipeline for contenteditable hosts (Slate/Discord,
  * Lexical/WhatsApp/Reddit, ProseMirror/ChatGPT/Claude/Notion, Draft.js/X,
@@ -8899,8 +9349,8 @@ async function dispatchTrustedContentEditableInput(tabId, target, request, prep)
 /**
  * Trusted typing for a labelled field: always used for contenteditable hosts
  * (where document.execCommand bypasses beforeinput and desynchronizes Slate,
- * Lexical, ProseMirror, Draft.js, etc.), and used as fallback when an input or
- * textarea rejects the native value setter.
+ * Lexical, ProseMirror, Draft.js, etc.), for plain single-line inputs, and as
+ * fallback when a textarea rejects the native value setter.
  * @param {number} tabId
  * @param {{frameId: number, localId: number}} target
  * @param {{text: string, mode: 'replace'|'append'}} request
@@ -8936,39 +9386,74 @@ async function trustedTypeIntoLabel(tabId, target, request, domResult) {
     if (error?.code === 'COMMAND_ABORTED') throw error
     prepared = undefined
   }
-  if (!prepared?.ok) return { method: 'dom', ...domResult }
+  if (!prepared?.ok) {
+    throw new BrowserError(prepared?.code ?? 'TYPE_FAILED', prepared?.message ?? 'The field could not be prepared for trusted typing; nothing was typed.')
+  }
+  if (prepared.focused === false) {
+    throw new BrowserError('TYPE_FAILED', 'The field did not retain focus for trusted typing; nothing was typed. Take a fresh view and dismiss any covering dialog.')
+  }
+  const expectedInputText = prepared.singleLine === true ? request.text : request.text.replace(/\r\n?/gu, '\n')
+  const expected = prepared.isPassword
+    ? { chars: request.mode === 'append' ? prepared.beforeChars + request.text.length : request.text.length }
+    : { value: (request.mode === 'append' ? prepared.beforeValue ?? '' : '') + expectedInputText, chars: (request.mode === 'append' ? prepared.beforeChars : 0) + expectedInputText.length }
   let inputStarted = false
   const onInput = () => { inputStarted = true }
+  let dispatch
   try {
     await withDebugger(tabId, async () => {
-      if (request.text.length === 0) {
-        if (request.mode === 'replace') await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0, undefined, { onInput })
-      } else {
-        await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter', onInput })
-      }
+      dispatch = await dispatchTrustedPlainText(tabId, request.text, {
+        singleLine: prepared.singleLine === true,
+        autocomplete: prepared.autocomplete === true,
+        replaceSelection: request.mode === 'replace' && prepared.singleLine === true,
+        moveToEnd: request.mode === 'append' && prepared.singleLine === true,
+        onInput,
+      })
     })
   } catch (error) {
     if (inputStarted) error.mutationPossible = true
-    // Only a clean attachment failure can retain the DOM result. In particular,
-    // a failed release or cancellation must stop typeText before submit:true.
+    // Only a clean attachment failure can use the native value fallback. A
+    // possibly delivered key, a failed release, or cancellation is never replayed.
     if (error?.code !== 'DEBUGGER_FAILED' || error.mutationPossible === true || error.dispatch !== undefined) throw error
-    return { method: 'dom', ...domResult }
+    if (prepared.singleLine === true) {
+      const fallback = await runInFrame(tabId, target.frameId, setLabelledPlainValue, [target.localId, request.text, request.mode], 3_000)
+      if (fallback?.ok === false) throw new BrowserError(fallback.code ?? 'TYPE_FAILED', fallback.message ?? 'The native value fallback failed.')
+      if (fallback?.verified !== true) throw typeVerificationError(fallback?.valuePreview)
+      return { method: 'dom', keyEvents: false, ...fallback }
+    }
+    if (domResult.verified !== true) throw typeVerificationError(domResult.valuePreview)
+    return { method: 'dom', keyEvents: false, ...domResult }
   }
   await settleAfterInput(tabId, undefined)
-  let read
-  try {
-    read = await runInFrame(tabId, target.frameId, readLabelledField, [target.localId], 3_000)
-  } catch {
-    read = undefined
+  const readback = () => runInFrame(tabId, target.frameId, readLabelledField, [target.localId, expected], 3_000)
+  let read = await readback().catch(() => undefined)
+  if (!read?.ok) {
+    const error = new BrowserError('VERIFY_FAILED', 'The field could not be read after trusted typing. The input may have landed, but it is unverified; Enter was not pressed.')
+    error.mutationPossible = true
+    throw error
   }
+  let atomicRecovered = false
+  if (read.matchesExpected === false && request.mode === 'replace' && prepared.singleLine === true) {
+    await withDebugger(tabId, async () => {
+      await dispatchTrustedSelectAll(tabId)
+      await dispatchTrustedText(tabId, request.text, { multilineKey: 'raw', onInput })
+    })
+    atomicRecovered = true
+    await settleAfterInput(tabId, undefined)
+    read = await readback().catch(() => undefined)
+  }
+  if (read?.matchesExpected !== true) throw typeVerificationError(read?.preview)
   return {
     method: 'trusted',
-    domVerified: read?.ok === true,
-    isPassword: domResult.isPassword === true,
-    beforeChars: domResult.beforeChars ?? 0,
-    beforePreview: domResult.beforePreview ?? '',
-    afterChars: read?.chars ?? domResult.afterChars ?? 0,
-    valuePreview: read?.preview ?? domResult.valuePreview ?? '',
+    keyEvents: dispatch?.keyEvents === true,
+    perCharacter: dispatch?.perCharacter === true,
+    atomicInsert: dispatch?.atomicInsert === true,
+    atomicRecovered,
+    domVerified: true,
+    isPassword: prepared.isPassword === true,
+    beforeChars: prepared.beforeChars ?? 0,
+    beforePreview: prepared.beforePreview ?? '',
+    afterChars: read.chars,
+    valuePreview: read.preview,
   }
 }
 
@@ -9132,8 +9617,15 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
       },
     }
   }
+  const singleLine = before?.focus?.singleLine === true
+  let dispatch
   try {
-    await withDebugger(tabId, () => dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter' }))
+    await withDebugger(tabId, async () => {
+      dispatch = await dispatchTrustedPlainText(tabId, request.text, {
+        singleLine,
+        autocomplete: before?.focus?.autocomplete === true,
+      })
+    })
   } catch (error) {
     // Never leave a MutationObserver running in every frame of the page.
     if (before) await runInAllFrames(tabId, contentProbePage, ['end'], 1_000).catch(() => {})
@@ -9142,10 +9634,27 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
   await settleAfterInput(tabId, undefined)
   let after
   try {
-    after = summarizeContentProbe(await runInAllFrames(tabId, contentProbePage, ['end'], 2_500))
+    after = summarizeContentProbe(await runInAllFrames(tabId, contentProbePage, ['end', false, { text: request.text }], 2_500))
   } catch {
     after = undefined
   }
+  let atomicRecovered = false
+  const recoveryValue = after?.recoveryValue
+  if (singleLine && after?.focus?.matchesExpected === false && typeof recoveryValue === 'string'
+    && after.focus.measurable === true && after.focus.identity === before.focus.identity
+    && after.focus.tag === before.focus.tag && String(after.focus.type ?? '') === String(before.focus.type ?? '')) {
+    await withDebugger(tabId, async () => {
+      await dispatchTrustedSelectAll(tabId)
+      await dispatchTrustedText(tabId, recoveryValue, { multilineKey: 'raw' })
+    })
+    atomicRecovered = true
+    await settleAfterInput(tabId, undefined)
+    after = summarizeContentProbe(await runInAllFrames(tabId, contentProbePage, ['verify', false, {
+      value: recoveryValue,
+      chars: after.expectedChars,
+    }], 2_500))
+  }
+  if (singleLine && after?.focus?.matchesExpected !== true) throw typeVerificationError(after?.focus?.preview)
   const verdict = deriveTypeVerdict(before, after)
   if (canvasEditor && verdict.canvasEditor === true) {
     verdict.canvasEditorName = canvasEditor
@@ -9153,6 +9662,10 @@ async function trustedTypeIntoFocus(tabId, request, canvasEditor) {
   const measurable = verdict.measured === 'field'
   return {
     method: 'trusted',
+    keyEvents: dispatch?.keyEvents === true,
+    perCharacter: dispatch?.perCharacter === true,
+    atomicInsert: dispatch?.atomicInsert === true,
+    atomicRecovered,
     isPassword: before?.focus?.isPassword === true || after?.focus?.isPassword === true,
     beforeChars: measurable ? Number(before?.focus?.chars) || 0 : 0,
     beforePreview: measurable ? String(before?.focus?.preview ?? '') : '',
@@ -9237,9 +9750,9 @@ async function settleAfterSubmit(tab, windowId, beforeUrl) {
 }
 
 /**
- * Type into a field. Label path prefers the DOM path and falls back to trusted
- * Input.insertText; label-less path always types through the debugger into the
- * focused element. Returns a fresh view plus what was typed.
+ * Type into a field. Plain inputs use trusted key-event typing with exact
+ * readback; native pickers use normalized values. Label-less path types into
+ * the focused element. Returns a fresh view plus what was typed.
  * @param {import('./protocol.js').Settings} settings
  * @param {Record<string, any>} args
  */
@@ -9305,6 +9818,19 @@ async function typeText(settings, args) {
           const error = new BrowserError(domResult.code ?? 'TYPE_FAILED', domResult.message ?? 'Could not type into this field.')
           throw await decorateStaleLabelError(tab, error, domResult.valuePreview)
         }
+      } else if (domResult.nativePicker === true) {
+        const normalized = nativeInputValueFor(domResult.type, request.text)
+        if (normalized === null) {
+          const format = { date: 'YYYY-MM-DD', time: 'HH:MM', month: 'YYYY-MM', 'datetime-local': 'YYYY-MM-DDTHH:MM' }[domResult.type]
+          throw new BrowserError('INVALID_NATIVE_VALUE', `The ${domResult.type} input cannot use ${JSON.stringify(request.text)}. Use ${format} or a recognizable date/time; the field was not changed.`)
+        }
+        const nativeResult = await runInFrame(tab.id, textTarget.frameId, setLabelledNativeValue, [textTarget.localId, normalized], 3_000)
+        if (nativeResult?.ok !== true) {
+          const error = new BrowserError(nativeResult?.code ?? 'INPUT_VALUE_REJECTED', nativeResult?.message ?? 'The native input rejected the normalized value.')
+          if (nativeResult?.code === 'INPUT_VALUE_REJECTED') error.mutationPossible = true
+          throw error
+        }
+        outcome = { method: 'dom', normalized: normalized !== request.text, ...nativeResult }
       } else {
         outcome = domResult.verified
           ? { method: 'dom', ...domResult }
@@ -9363,6 +9889,11 @@ async function typeText(settings, args) {
     mode: request.mode,
     submitted,
     method: outcome.method,
+    ...(outcome.keyEvents === undefined ? {} : { keyEvents: outcome.keyEvents }),
+    ...(outcome.perCharacter === true ? { perCharacter: true } : {}),
+    ...(outcome.atomicInsert === true ? { atomicInsert: true } : {}),
+    ...(outcome.atomicRecovered === true ? { atomicRecovered: true } : {}),
+    ...(outcome.normalized === true ? { normalized: true } : {}),
     beforeChars,
     afterChars,
     charsAdded: verdict === undefined ? afterChars - beforeChars : verdict.charsAdded,
@@ -10711,34 +11242,61 @@ async function trustedTypeIntoFallbackTarget(tabId, target, request) {
       fallbackResolve: true,
     })
   } else {
+    if (focused.focused === false) {
+      throw new BrowserError('TYPE_FAILED', 'The editable target did not retain focus; nothing was typed.')
+    }
+    const expectedInputText = focused.singleLine === true ? request.text : request.text.replace(/\r\n?/gu, '\n')
+    const expected = focused.isPassword
+      ? { chars: request.mode === 'append' ? focused.beforeChars + request.text.length : request.text.length }
+      : { value: (request.mode === 'append' ? focused.beforeValue ?? '' : '') + expectedInputText, chars: (request.mode === 'append' ? focused.beforeChars : 0) + expectedInputText.length }
     let inputStarted = false
     const onInput = () => { inputStarted = true }
+    let dispatch
     try {
       await withDebugger(tabId, async () => {
-        if (request.text.length === 0) {
-          if (request.mode === 'replace' && focused.replaceSelected) {
-            await dispatchTrustedKey(tabId, KEY_SPECS.Backspace, 0, undefined, { onInput })
-          }
-        } else {
-          await dispatchTrustedText(tabId, request.text, { multilineKey: 'shift-enter', onInput })
-        }
+        dispatch = await dispatchTrustedPlainText(tabId, request.text, {
+          singleLine: focused.singleLine === true,
+          autocomplete: focused.autocomplete === true,
+          replaceSelection: request.mode === 'replace' && focused.singleLine === true,
+          moveToEnd: request.mode === 'append' && focused.singleLine === true,
+          onInput,
+        })
       })
     } catch (error) {
       if (inputStarted) error.mutationPossible = true
-      if (error?.code !== 'DEBUGGER_FAILED' || error.mutationPossible === true || error.dispatch !== undefined) throw error
-      if (!focused.activeEditable) {
+      if (!focused.activeEditable && error?.code === 'DEBUGGER_FAILED') {
         throw new BrowserError('NOT_EDITABLE', 'This element does not accept text and trusted input is unavailable.')
       }
-      return {
-        method: 'trusted-focus',
-        isPassword: focused.isPassword === true,
-        beforeChars: focused.beforeChars ?? 0,
-        beforePreview: focused.beforePreview ?? '',
-        afterChars: focused.beforeChars ?? 0,
-        valuePreview: focused.beforePreview ?? '',
-      }
+      throw error
     }
     await settleAfterInput(tabId, undefined)
+    const expectedTag = `${focused.tag}${focused.type ? `:${focused.type}` : ''}`
+    const readback = () => runInFrame(tabId, target.frameId, readFocusedField, [expected], 2_000)
+    let after = await readback().catch(() => undefined)
+    let atomicRecovered = false
+    if (after?.matchesExpected === false && after.tag === expectedTag && request.mode === 'replace' && focused.singleLine === true) {
+      await withDebugger(tabId, async () => {
+        await dispatchTrustedSelectAll(tabId)
+        await dispatchTrustedText(tabId, request.text, { multilineKey: 'raw', onInput })
+      })
+      atomicRecovered = true
+      await settleAfterInput(tabId, undefined)
+      after = await readback().catch(() => undefined)
+    }
+    if (after?.matchesExpected !== true || after.tag !== expectedTag) throw typeVerificationError(after?.preview)
+    return {
+      method: 'trusted-focus',
+      keyEvents: dispatch?.keyEvents === true,
+      perCharacter: dispatch?.perCharacter === true,
+      atomicInsert: dispatch?.atomicInsert === true,
+      atomicRecovered,
+      domVerified: true,
+      isPassword: focused.isPassword === true || after.isPassword === true,
+      beforeChars: focused.beforeChars ?? 0,
+      beforePreview: focused.beforePreview ?? '',
+      afterChars: after.chars,
+      valuePreview: after.preview,
+    }
   }
   let after
   try {
@@ -12345,12 +12903,34 @@ export function docsPageProbe(command, args = {}) {
 
   const linkDialogState = () => {
     const bubbleSelectors = '.docs-link-insertlinkbubble,.docs-linkbubble,.docs-link-insertlinkbubble-container,[role="dialog"]'
-    const inputs = [...document.querySelectorAll(`${bubbleSelectors} input,input.docs-link-urlinput-url,input[aria-label*="link" i],input[placeholder*="link" i]`)]
+    const candidates = [...document.querySelectorAll(`${bubbleSelectors} input,input.docs-link-urlinput-url,input[aria-label*="link" i],input[placeholder*="link" i]`)]
       .filter((element, index, list) => list.indexOf(element) === index && visible(element) && !['hidden', 'checkbox', 'radio'].includes(element.type))
+      // The bubble selectors above also match the bubble container itself (the
+      // ` input` suffix only applies to the last comma part), so keep real text
+      // entry fields only: a container must never be typed into as the URL field.
+      .filter(element => /^(?:INPUT|TEXTAREA)$/u.test(String(element.tagName ?? '')))
       .filter(element => {
         const label = normalize(`${element.getAttribute('aria-label') || ''} ${element.getAttribute('placeholder') || ''} ${element.className || ''}`)
         return /(?:paste|search|insert|url|link)/iu.test(label) && !/find in document|rename|search the menus/iu.test(label)
       })
+    if (candidates.length === 0) return { ok: true, open: false }
+    // Editing an existing link shows a second "Text"/"Anchor text" input beside
+    // the URL field. Its docs-link-* class used to satisfy the URL filter, so a
+    // correct two-input bubble reported AMBIGUOUS_DIALOG and an anchor-text-only
+    // bubble could be typed into as if it held the URL.
+    const isAnchorTextField = element => {
+      const names = [element.getAttribute('aria-label'), element.getAttribute('placeholder')]
+        .map(value => normalize(value || ''))
+      return names.some(value => /^(?:text|anchor text|anchor|displayed text|link text)$/iu.test(value))
+        || /docs-link-textinput/iu.test(String(element.className || ''))
+    }
+    const isExplicitUrlField = element => /^link$/iu.test(normalize(element.getAttribute('aria-label') || ''))
+      || /docs-link-urlinput-url/iu.test(String(element.className || ''))
+    const explicit = candidates.filter(isExplicitUrlField)
+    if (explicit.length > 1) return failure('AMBIGUOUS_DIALOG', `Expected one Insert Link URL input, found ${explicit.length} explicit URL fields`)
+    const inputs = explicit.length === 1
+      ? explicit
+      : candidates.filter(element => !isAnchorTextField(element) && !isExplicitUrlField(element))
     if (inputs.length === 0) return { ok: true, open: false }
     if (inputs.length > 1) return failure('AMBIGUOUS_DIALOG', `Expected one Insert Link input, found ${inputs.length}`)
     const input = inputs[0]
@@ -14267,8 +14847,49 @@ async function docsReadFlow(context, args) {
   const offset = args.offset ?? 0
   const exported = await docsExport(context, 'read-export', format === 'text' ? 'txt' : 'html', { allowCache: 'read', cacheSource: 'read' })
   const htmlSummary = format === 'html' ? stripHtmlImageDataUris(exported) : undefined
+  const notes = []
+  let blocks
+  if (format === 'outline') {
+    blocks = parseDocStructure(exported)
+    // Docs flattens native checklists to bullets in HTML; only the Markdown
+    // export states checked state, so read it (best effort) when lists exist.
+    if (/<ul[\s>]/iu.test(exported)) {
+      try {
+        const markdown = await docsExport(context, 'read-export-md', 'md', { allowCache: 'read', cacheSource: 'read' })
+        const applied = applyMarkdownChecklist(blocks, markdown)
+        notes.push(applied.items === 0
+          ? 'this document has lists and the Markdown export shows no checkbox items, so list items stay plain bullets'
+          : `checklist state read from the Markdown export: ${applied.matched} of ${applied.items} checkbox item(s) matched this document's list items and are marked ☑/☐ below`)
+      } catch (error) {
+        notes.push(`lists are present but the Markdown export could not be read (${error?.code ?? 'DOCS_EXPORT_FAILED'}), so checklist state is unknown — do not treat bullets as checklists`)
+      }
+    }
+    const images = parseDocImages(exported)
+    if (images.length > 0) {
+      notes.push(`images: ${images.slice(0, 10).map((image, index) => {
+        const size = image.width !== undefined && image.height !== undefined ? `${image.width}×${image.height}px` : 'size not stated'
+        const label = image.alt ? ` alt ${JSON.stringify(image.alt.slice(0, 60))}` : ''
+        return `${index + 1}: ${size}${label}${image.inlineData ? ' (embedded data)' : ''}`
+      }).join('; ')}${images.length > 10 ? `; … ${images.length - 10} more` : ''}`)
+    }
+    const geometry = parseDocPageGeometry(exported)
+    if (geometry) {
+      notes.push(`page geometry stated by the export: ${[
+        geometry.pageSize ? `page size ${geometry.pageSize}` : undefined,
+        geometry.maxWidth ? `body max-width ${geometry.maxWidth}` : undefined,
+        geometry.padding ? `body padding ${geometry.padding}` : undefined,
+      ].filter(Boolean).join(', ')}`)
+    }
+    const widths = parseDocTableWidths(exported)
+    const stated = widths.map((table, index) => ({ index: index + 1, width: table.width })).filter(table => table.width !== undefined)
+    if (stated.length > 0) {
+      notes.push(`table widths stated by the export: ${stated.slice(0, 10).map(table => `table ${table.index} ${table.width}`).join('; ')}`)
+    }
+    const bookmarks = parseDocBookmarks(exported)
+    if (bookmarks.length > 0) notes.push(`bookmark/heading anchors: ${bookmarks.slice(0, 10).join(', ')}${bookmarks.length > 10 ? `, … ${bookmarks.length - 10} more` : ''}`)
+  }
   const full = format === 'outline'
-    ? formatOutline(parseDocStructure(exported))
+    ? formatOutline(blocks)
     : format === 'html'
       ? htmlSummary.html
       : exported
@@ -14278,6 +14899,11 @@ async function docsReadFlow(context, args) {
   const content = truncated ? `${page}\n… [truncated ${full.length - end} characters]` : page
   return {
     op: 'docs',
+    tab: {
+      id: context.tab.id,
+      title: context.tab.title ?? '',
+      url: context.tab.url ?? '',
+    },
     docs: {
       action: 'read',
       status: 'completed',
@@ -14292,6 +14918,7 @@ async function docsReadFlow(context, args) {
         omittedImageDataChars: htmlSummary.omittedChars,
       } : {}),
       content,
+      ...(notes.length > 0 ? { notes } : {}),
       verifiedBy: 'export',
     },
   }
@@ -17323,6 +17950,132 @@ function validateBatchArgKeys(value, index) {
   }
 }
 
+export function batchLabelPreflightProbe(localIds) {
+  const state = globalThis.__crazyagent
+  return localIds.map(localId => {
+    const element = state?.byId?.get(localId)
+    return {
+      localId,
+      status: !element ? 'unknown' : element.isConnected !== true ? 'detached' : 'attached',
+    }
+  })
+}
+
+function batchPreflightFailure(reference, status, cause) {
+  const detail = cause
+    ? `could not be checked (${cause instanceof Error ? cause.message : String(cause)})`
+    : status === 'invalid' ? 'is not a positive integer label' : `is ${status}`
+  const error = new BrowserError(
+    'BATCH_PRECONDITION_FAILED',
+    `Batch action ${reference.index} ${reference.op} ${reference.key} ${JSON.stringify(reference.value)} ${detail}; no actions ran. Use a current label, or put a before wait guard on a step whose control appears dynamically.`,
+  )
+  error.attempted = false
+  error.mutationPossible = false
+  return error
+}
+
+function batchActionLabelReferences(action) {
+  const references = []
+  for (const key of ['label', 'ref', 'to_label', 'to_ref']) {
+    if (!Object.hasOwn(action.args, key)) continue
+    const raw = action.args[key]
+    const value = (key === 'ref' || key === 'to_ref') && typeof raw === 'string' && /^e?[1-9]\d*$/u.test(raw)
+      ? Number(raw.startsWith('e') ? raw.slice(1) : raw)
+      : raw
+    references.push({ key, value: raw, label: value })
+  }
+  return references
+}
+
+function assertDynamicBatchLabelBindings(tab, action, references, previousTargets, waited, currentLabels) {
+  const wanted = String(action.before?.conditions?.text ?? '').replace(/\s+/gu, ' ').trim().toLowerCase()
+  const candidates = wanted
+    ? currentLabels.filter(label => String(label.text ?? '').replace(/\s+/gu, ' ').trim().toLowerCase().includes(wanted))
+    : []
+  for (const reference of references) {
+    if (previousTargets.has(reference)) continue
+    if (resolveLabelTarget(tab, reference.label) === undefined) continue
+    if (candidates.length === 1 && candidates[0].id === reference.label) continue
+    throw batchGuardError('before', waited, new BrowserError(
+      'UNKNOWN_LABEL',
+      `Dynamic ${reference.key} ${JSON.stringify(reference.value)} did not resolve to one current label uniquely identified by before.text ${JSON.stringify(action.before?.conditions?.text ?? '')}; found ${candidates.length} matching current label(s). No input was dispatched for this step.`,
+    ))
+  }
+}
+
+async function assertBatchLabelsCurrent(tab, preparedActions, signal) {
+  const references = []
+  const dynamicReferences = []
+  for (const [position, action] of preparedActions.entries()) {
+    if (action.before !== undefined) {
+      action.dynamicLabelReferences = batchActionLabelReferences(action)
+      action.dynamicLabelKnown = new Set()
+      for (const reference of action.dynamicLabelReferences) {
+        const target = resolveLabelTarget(tab, reference.label)
+        if (target && Number.isSafeInteger(target.frameId) && Number.isSafeInteger(target.localId)) {
+          dynamicReferences.push({ reference, target, known: action.dynamicLabelKnown })
+        }
+      }
+      continue
+    }
+    references.push(...batchActionLabelReferences(action).map(reference => ({ ...reference, index: position + 1, op: action.op })))
+  }
+  const dynamicFrames = new Map()
+  for (const item of dynamicReferences) {
+    const entries = dynamicFrames.get(item.target.frameId) ?? []
+    entries.push(item)
+    dynamicFrames.set(item.target.frameId, entries)
+  }
+  for (const [frameId, entries] of dynamicFrames) {
+    let results
+    try {
+      results = await runInFrame(tab.id, frameId, batchLabelPreflightProbe, [[...new Set(entries.map(item => item.target.localId))]], 2_000)
+    } catch {
+      continue
+    }
+    const statuses = new Map((Array.isArray(results) ? results : []).map(result => [result.localId, result.status]))
+    for (const item of entries) {
+      if (statuses.get(item.target.localId) === 'attached') item.known.add(item.reference)
+    }
+  }
+  if (references.length === 0) return
+  const targets = new Map()
+  for (const reference of references) {
+    assertCommandActive(signal)
+    if (!Number.isSafeInteger(reference.label) || reference.label <= 0) throw batchPreflightFailure(reference, 'invalid')
+    const target = resolveLabelTarget(tab, reference.label)
+    if (!target) throw batchPreflightFailure(reference, 'unknown')
+    reference.target = target
+    targets.set(reference.label, target)
+  }
+  const frames = new Map()
+  for (const target of targets.values()) {
+    if (!Number.isSafeInteger(target.frameId) || !Number.isSafeInteger(target.localId)) {
+      const reference = references.find(item => item.target === target)
+      throw batchPreflightFailure(reference, 'unknown')
+    }
+    const ids = frames.get(target.frameId) ?? []
+    ids.push(target.localId)
+    frames.set(target.frameId, ids)
+  }
+  const checked = new Map()
+  for (const [frameId, localIds] of frames) {
+    assertCommandActive(signal)
+    let results
+    try {
+      results = await runInFrame(tab.id, frameId, batchLabelPreflightProbe, [[...new Set(localIds)]], 2_000)
+    } catch (error) {
+      const reference = references.find(item => item.target.frameId === frameId)
+      throw batchPreflightFailure(reference, 'unavailable', error)
+    }
+    for (const result of Array.isArray(results) ? results : []) checked.set(`${frameId}:${result.localId}`, result.status)
+  }
+  for (const reference of references) {
+    const status = checked.get(`${reference.target.frameId}:${reference.target.localId}`)
+    if (status !== 'attached') throw batchPreflightFailure(reference, status ?? 'unknown')
+  }
+}
+
 /**
  * Run several already-validated actions in order with ONE final view.
  * Inner actions run at batchDepth > 0 and therefore skip their own view.
@@ -17374,6 +18127,7 @@ async function batch(settings, args) {
     { stopOnError },
   )
   if (canvasError) throw new BrowserError(canvasError.code, canvasError.message)
+  await assertBatchLabelsCurrent(initialTab, preparedActions, settings.signal)
   const requestedView = actionViewForTab(initialTab, parseViewArg(args, 'full'))
   /** @type {Array<Record<string, any>>} */
   const actions = []
@@ -17396,7 +18150,16 @@ async function batch(settings, args) {
       let inner
       let inputRan = false
       try {
-        if (action.before) item.before = await waitForBatchGuard(action.before, 'before')
+        if (action.before) {
+          item.before = await waitForBatchGuard(action.before, 'before')
+          if (['label', 'ref', 'to_label', 'to_ref'].some(key => Object.hasOwn(action.args, key))) {
+            const currentTab = await getActiveTab(await getWindowId())
+            const references = action.dynamicLabelReferences ?? batchActionLabelReferences(action)
+            const previousTargets = action.dynamicLabelKnown ?? new Set(references.filter(reference => resolveLabelTarget(currentTab, reference.label) !== undefined))
+            const labelled = await labelAllFrames(currentTab.id, LABEL_LIMIT)
+            assertDynamicBatchLabelBindings(currentTab, action, references, previousTargets, item.before, labelled.labels)
+          }
+        }
         assertCommandActive(settings.signal)
         inner = await executeOperationUnchecked(action.op, action.args, settings)
         inputRan = true
@@ -17447,6 +18210,16 @@ async function batch(settings, args) {
     }
   } finally {
     batchDepth -= 1
+  }
+  const finalListOrders = new Map()
+  for (const [index, item] of actions.entries()) {
+    const order = item.drag?.listOrder
+    if (order?.containerId !== undefined) finalListOrders.set(`${order.frameId ?? 0}:${String(order.containerId)}`, index)
+  }
+  for (const [index, item] of actions.entries()) {
+    const order = item.drag?.listOrder
+    if (order?.containerId === undefined) continue
+    if (finalListOrders.get(`${order.frameId ?? 0}:${String(order.containerId)}`) !== index) delete item.drag.listOrder
   }
   // A stopped batch must not capture another view or re-attach the debugger.
   assertCommandActive(settings.signal)
@@ -17756,6 +18529,7 @@ async function executeOperationUnchecked(op, args, normalized, io = {}) {
     return autoView(normalized)
   }
   if (op === 'scroll') {
+    if (args?.text !== undefined) return scrollToText(normalized, args.text, args.at_x, args.at_y, args.view)
     return scroll(normalized, args.direction, args.pages, args.amount_px, args.at_x, args.at_y, args.view)
   }
   if (op === 'dialog') {

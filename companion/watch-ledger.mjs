@@ -49,6 +49,8 @@ export const WATCH_LIMITS = Object.freeze({
   headChars: 300,
   tailChars: 600,
   promptChars: 1500,
+  toolSummaryEntries: 4,
+  toolSummaryNameChars: 32,
 })
 
 /** Every threshold from the watcher signal table, in one place. */
@@ -67,6 +69,9 @@ export const WATCH_THRESHOLDS = Object.freeze({
   sameErrorWindow: 10,
   sameErrorCount: 4,
   observeOnlyWindow: 12,
+  thrashWindow: 18,
+  undoThrashCount: 2,
+  screenshotChurnCount: 6,
   noEffectWindow: 8,
   noEffectCount: 4,
   planStalledResults: 25,
@@ -102,6 +107,76 @@ function stableStringify(value) {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
   const keys = Object.keys(value).sort()
   return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`
+}
+
+function isUndoKeyCall(name, args) {
+  let values = args
+  if (typeof values === 'string') {
+    try { values = JSON.parse(values) } catch { return false }
+  }
+  if (name !== 'browser_press_key' || !isRecord(values) || (values.action !== undefined && values.action !== 'press')) return false
+  if (typeof values.key !== 'string') return false
+  const modifiers = new Set(Array.isArray(values.modifiers)
+    ? values.modifiers.filter(value => typeof value === 'string').map(value => value.trim().toLowerCase())
+    : [])
+  const parts = values.key.split('+')
+  const key = parts.pop()?.trim() ?? ''
+  for (const part of parts) modifiers.add(part.trim().toLowerCase())
+  if (!/^(?:z|keyz)$/iu.test(key) || modifiers.has('alt') || modifiers.has('shift')) return false
+  return ['ctrl', 'control', 'meta', 'cmd', 'command'].some(modifier => modifiers.has(modifier))
+}
+
+function undoMetadata(name, args) {
+  if (name !== 'browser_batch') {
+    const undoCount = isUndoKeyCall(name, args) ? 1 : 0
+    return { undoCount, editFingerprints: new Set(), interspersedUndo: false }
+  }
+  let values = args
+  if (typeof values === 'string') {
+    try { values = JSON.parse(values) } catch { values = null }
+  }
+  const actions = isRecord(values) && Array.isArray(values.actions) ? values.actions : []
+  const editFingerprints = new Set()
+  let undoCount = 0
+  let interspersedUndo = false
+  let sawUndo = false
+  let editBetweenUndos = false
+  for (const action of actions) {
+    if (!isRecord(action) || typeof action.op !== 'string') continue
+    const actionArgs = isRecord(action.args) ? action.args : action
+    if (action.op === 'press_key' && isUndoKeyCall('browser_press_key', actionArgs)) {
+      undoCount += 1
+      if (sawUndo && editBetweenUndos) interspersedUndo = true
+      sawUndo = true
+      editBetweenUndos = false
+      continue
+    }
+    const toolName = `browser_${action.op}`
+    if (toolClass(toolName) !== 'act') continue
+    editFingerprints.add(toolFingerprint(toolName, actionArgs))
+    if (sawUndo) editBetweenUndos = true
+  }
+  return { undoCount, editFingerprints, interspersedUndo }
+}
+
+function recentNonControlEvents(events) {
+  return events
+    .filter(event => event.toolClass !== 'control' && !CONTROL_TOOLS.has(event.name))
+    .slice(-WATCH_THRESHOLDS.thrashWindow)
+}
+
+/** Bounded, deterministic top-four frequency summary for the last 18 non-control calls. */
+export function summarizeToolCalls(events) {
+  const counts = new Map()
+  for (const event of recentNonControlEvents(events)) {
+    const name = clip(event.name, WATCH_LIMITS.toolSummaryNameChars).replace(/[^a-zA-Z0-9_-]+/gu, '_') || 'unknown'
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, WATCH_LIMITS.toolSummaryEntries)
+    .map(([name, count]) => `${name} ×${count}`)
+    .join(', ')
 }
 
 /** The leading error code of a result text (`CODE: …` or `refused CODE: …`). */
@@ -573,6 +648,7 @@ export class WatchLedger {
       ? isAdvancingScrollResult(name, ok, noEffect, text) || isAdvancingStepperClick(name, ok, noEffect, text, controlName)
       : effectful && ((name === 'browser_scroll' && evidence.moved)
         || (name === 'browser_click' && controlName !== null && STEPPER_CONTROL_PATTERN.test(controlName)))
+    const undoFacts = undoMetadata(name, args)
     this.state.events.push({
       n: this.state.eventCount,
       at,
@@ -587,6 +663,10 @@ export class WatchLedger {
       toolClass: cls,
       noEffect,
       advancingStep,
+      undo: undoFacts.undoCount > 0,
+      undoCount: undoFacts.undoCount,
+      interspersedUndo: undoFacts.interspersedUndo,
+      editFingerprints: undoFacts.editFingerprints,
       pageKey,
       controlName,
     })
@@ -824,8 +904,44 @@ export function assess(state, now) {
 
   // OBSERVE_ONLY — the last 12 calls are all read-only.
   const last12 = events.slice(-t.observeOnlyWindow)
-  if (last12.length >= t.observeOnlyWindow && last12.every(event => event.readOnly)) {
+  const observeOnly = last12.length >= t.observeOnlyWindow && last12.every(event => event.readOnly)
+  if (observeOnly) {
     push('OBSERVE_ONLY', 'suspect', `last ${last12.length} calls are all observation`)
+  }
+
+  // UNDO_THRASH / SCREENSHOT_CHURN — soft loop signals over the last 18
+  // non-control calls. Unlike TuffAgent, screenshot churn does not wait for a
+  // full window; it does require interleaved acts and stays quiet when the
+  // all-observation signal already covers the same stretch.
+  const thrashEvents = recentNonControlEvents(events)
+  const toolSummary = summarizeToolCalls(events)
+  const undoIndexes = thrashEvents.flatMap((event, index) => event.undoCount > 0 ? [index] : [])
+  const undoCount = thrashEvents.reduce((total, event) => total + (event.undoCount ?? (event.undo ? 1 : 0)), 0)
+  if (undoCount >= t.undoThrashCount) {
+    const firstUndo = undoIndexes[0]
+    const lastUndo = undoIndexes[undoIndexes.length - 1]
+    const edits = new Set(thrashEvents
+      .filter(event => event.toolClass === 'act' && !event.undo)
+      .map(event => event.fingerprint))
+    for (const event of thrashEvents) {
+      for (const fingerprint of event.editFingerprints ?? []) edits.add(fingerprint)
+    }
+    const interspersed = thrashEvents.some(event => event.interspersedUndo === true)
+      || thrashEvents.slice(firstUndo + 1, lastUndo).some(event => event.toolClass === 'act' && !event.undo)
+    if (edits.size >= 2 && interspersed) {
+      push('UNDO_THRASH', 'suspect', `${undoCount} undo calls with ${edits.size} distinct edits in the last ${thrashEvents.length} calls (${toolSummary})`)
+    }
+  }
+  const screenshotIndexes = thrashEvents.flatMap((event, index) => event.name === 'browser_screenshot' ? [index] : [])
+  if (screenshotIndexes.length >= t.screenshotChurnCount && !observeOnly) {
+    const firstShot = screenshotIndexes[0]
+    const lastShot = screenshotIndexes[screenshotIndexes.length - 1]
+    const interleaved = thrashEvents
+      .slice(firstShot + 1, lastShot)
+      .some(event => event.toolClass === 'act')
+    if (interleaved) {
+      push('SCREENSHOT_CHURN', 'suspect', `${screenshotIndexes.length} screenshots interleaved with actions in the last ${thrashEvents.length} calls (${toolSummary})`)
+    }
   }
 
   // NO_EFFECT (V2) — at least 4 of the last 8 ACT results had no visible effect

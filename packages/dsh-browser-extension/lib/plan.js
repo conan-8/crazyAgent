@@ -17,7 +17,7 @@ export const PLAN_LIMITS = deepFreeze({
 export const BROWSER_PLAN_TOOL = deepFreeze({
   name: 'browser_plan',
   rawName: 'browser_plan',
-  description: 'Replace the complete live plan for a multi-step task. This changes only plan state, never the page, and is not evidence that browser work succeeded. Send every item each time with expected_revision (initially 0, then the latest returned revision). Status is pending | in_progress | completed | blocked. Keep exactly one item in_progress while pending work remains; at most one is allowed otherwise. completed is a model report, not independent verification. blocked is an explicit terminal state after genuine attempts and permits an honest blocked stop. For blocked items, put why in reason and keep content unchanged. If user input is needed, send the unchanged complete list with user_input_needed:true, then stop and ask rather than marking actionable work complete or blocked just to finish. Open items may be removed or have their content rewritten only with acknowledge_open_removal:true and a specific reason; otherwise preserve them in the complete replacement. Do not send an unchanged list except with user_input_needed:true, and do not use this tool for trivial single-step tasks.',
+  description: 'Create or replace the complete live plan for a long or complex multi-step task (3+ distinct steps, multi-page/multi-section work, or compound edits); skip this tool for trivial or short single-step tasks. This changes only plan state, never the page, and is not independent verification that browser work succeeded. Start each fresh turn at expected_revision:0 (or the carried revision in Marathon mode), then pass the latest returned revision each time. Update immediately as each item finishes or blocks—never save updates for the end. Status is pending | in_progress | completed | blocked. Keep one item in_progress while pending work remains; at most one otherwise. completed is a model report, not independent verification. blocked is an explicit terminal state after genuine attempts: keep content unchanged and put why in reason. If user input is needed, send the unchanged complete list with user_input_needed:true, then stop and ask rather than marking open work completed or blocked to finish. Removing or rewriting open items requires acknowledge_open_removal:true and a specific reason. Never resend an unchanged list without user_input_needed:true.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -304,7 +304,10 @@ export function replacePlan(state, args) {
     return failedReplacement(state, 'PLAN_REVISION_INVALID', 'expected_revision must be a non-negative safe integer')
   }
   if (args.expected_revision !== state.revision) {
-    return failedReplacement(state, 'PLAN_REVISION_CONFLICT', `expected_revision ${args.expected_revision} does not match current revision ${state.revision}; read the latest plan and retry without overwriting newer work`)
+    const detail = state.revision === 0
+      ? `expected_revision ${args.expected_revision} does not match current revision 0 (this turn has no plan yet; start fresh with expected_revision:0)`
+      : `expected_revision ${args.expected_revision} does not match current revision ${state.revision}; read the latest plan and retry without overwriting newer work`
+    return failedReplacement(state, 'PLAN_REVISION_CONFLICT', detail)
   }
   const normalized = normalizeItems(args.items)
   if (normalized.error) return failedReplacement(state, normalized.error.code, normalized.error.message)

@@ -18,6 +18,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { isRecord } from './protocol.mjs'
+import { extractOpenRouterCostUsd } from './openrouter.mjs'
+import { isOpenRouterBaseUrl } from './openrouter-proxy.mjs'
 import { parsePageKey } from './watch-ledger.mjs'
 import {
   DEFAULT_DECISION_MODEL_ID,
@@ -348,6 +350,8 @@ function parseCompletionBody(body, context) {
     usage.totalTokens = num(u.total_tokens) || usage.inputTokens + usage.outputTokens
     usage.reasoningTokens = num(u.completion_tokens_details?.reasoning_tokens)
     usage.cacheReadTokens = num(u.prompt_tokens_details?.cached_tokens)
+    const costUsd = extractOpenRouterCostUsd(u)
+    if (costUsd !== null) usage.costUsd = costUsd
   }
   const choice = isRecord(body) && Array.isArray(body.choices) ? body.choices[0] : undefined
   const finishReason = isRecord(choice) && typeof choice.finish_reason === 'string' ? choice.finish_reason : null
@@ -526,6 +530,7 @@ export function createDiarySuggester(options) {
       temperature: 0,
       response_format: { type: 'json_object' },
       stream: false,
+      ...(isOpenRouterBaseUrl(baseUrl) ? { usage: { include: true } } : {}),
       ...(routing === 'pinned' ? {
         provider: {
           order: [...JUDGE_PROVIDER_ORDER],

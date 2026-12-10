@@ -127,6 +127,10 @@ export function fakeBridge() {
       this.turnGuards.push({ id, confirmGuard: options.confirmGuard === true })
       this.turnSeeds.push({ id, seed: options.planSeed ?? null })
     },
+    docsModes: [],
+    setDocsMode(enabled) {
+      this.docsModes.push(enabled === true)
+    },
     async requestUi(command) {
       this.requests.push(command)
       return { view: 'compact', screenshotSkipped: true }

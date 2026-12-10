@@ -1,6 +1,6 @@
 /**
  * Pure Diary state normalization, search/filter, URL/site parsing, and
- * activity formatting helpers shared by `app.js` and `extension/test/diary-panel.test.mjs`.
+ * activity formatting helpers shared by `app.js` and `extension/test/ui/diary-panel.test.mjs`.
  *
  * Dependency-free: no `chrome`, `window`, or DOM access.
  */

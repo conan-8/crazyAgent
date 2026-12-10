@@ -46,6 +46,7 @@ function sanitizeEffortList(efforts, reasoning, mandatory = false) {
 /**
  * Normalize OpenRouter's per-model `reasoning` metadata into ordered DSH thinking levels.
  * Maps OpenRouter `'none'` to `'off'`, excludes `'off'` when reasoning is mandatory,
+ * detects intermediate Medium support when both Low and High are advertised,
  * and returns `[]` for non-reasoning models.
  * @param {unknown} rawReasoning
  * @param {boolean} reasoning
@@ -56,7 +57,10 @@ export function normalizeSupportedEfforts(rawReasoning, reasoning) {
   const meta = rawReasoning && typeof rawReasoning === 'object' ? rawReasoning : null
   const mandatory = meta?.mandatory === true
   const normalized = sanitizeEffortList(meta?.supported_efforts, true, mandatory)
-  if (normalized && normalized.length > 0) return normalized
+  if (normalized && normalized.length > 0) {
+    const detected = normalized.includes('low') && normalized.includes('high') ? [...normalized, 'medium'] : normalized
+    return THINKING_LEVELS.filter(level => detected.includes(level))
+  }
   return mandatory ? ['low', 'medium', 'high'] : ['off', 'low', 'medium', 'high']
 }
 
@@ -343,10 +347,10 @@ export function writeLlmPatch(path, config, options = {}) {
   writeFileSync(path, buildLlmPatch(config, options), 'utf8')
 }
 
-export const OPENROUTER_ROUTING_SUFFIXES = Object.freeze([':nitro', ':floor', ':online'])
+export const OPENROUTER_ROUTING_SUFFIXES = Object.freeze([':floor', ':online'])
 
 /**
- * Split a dynamic OpenRouter routing suffix (`:nitro`, `:floor`, `:online`)
+ * Split a dynamic OpenRouter routing suffix (`:floor`, `:online`)
  * from a model id. Exact cataloged variants (such as `:free`) stay intact.
  * @param {unknown} id
  * @returns {{ baseId: string, suffix: string | undefined }}
@@ -363,7 +367,7 @@ export function splitRoutingSuffix(id) {
 
 /**
  * Resolve a model from the OpenRouter catalog, honoring dynamic routing
- * suffixes (`:nitro`, `:floor`, `:online`) by inheriting the base model's
+ * suffixes (`:floor`, `:online`) by inheriting the base model's
  * capabilities, pricing, and supported reasoning efforts.
  * @param {Record<string, any>[]} models
  * @param {string} id
@@ -380,4 +384,35 @@ export function findModel(models, id) {
     id: `${base.id}${suffix}`,
     name: `${base.name} (${suffix.slice(1)})`,
   }
+}
+
+function validNonNegativeNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+/**
+ * Extract the exact billed USD cost from an OpenRouter `usage` object.
+ * Supports standard OpenRouter billing (`usage.cost`) and BYOK (`usage.cost` +
+ * `cost_details.upstream_inference_cost` or prompt+completions fallback).
+ * Returns `null` when complete cost accounting is absent or invalid.
+ * @param {unknown} rawUsage
+ * @returns {number | null}
+ */
+export function extractOpenRouterCostUsd(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return null
+  if (!validNonNegativeNumber(rawUsage.cost)) return null
+  if (rawUsage.is_byok === true) {
+    const details = rawUsage.cost_details
+    if (!details || typeof details !== 'object' || Array.isArray(details)) return null
+    let upstream = details.upstream_inference_cost
+    if (upstream === null || upstream === undefined) {
+      const promptCost = details.upstream_inference_prompt_cost
+      const completionCost = details.upstream_inference_completions_cost
+      if (!validNonNegativeNumber(promptCost) || !validNonNegativeNumber(completionCost)) return null
+      upstream = promptCost + completionCost
+    }
+    if (!validNonNegativeNumber(upstream)) return null
+    return Math.round((rawUsage.cost + upstream) * 1e8) / 1e8
+  }
+  return Math.round(rawUsage.cost * 1e8) / 1e8
 }

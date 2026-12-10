@@ -9,6 +9,7 @@ import {
   seedPlanState,
   summarizePlan,
 } from './plan.js'
+import { unknownArgumentMessage } from './validate.js'
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -70,48 +71,60 @@ function toolContent(plan, prefix) {
 
 export function createPlanRuntime({ ctx, bridge }) {
   let pendingTurnId = null
+  let pendingMarathon = false
   let pendingSeed = null
   let active = null
   let disposed = false
+  let toolUnregister = null
 
   const log = (type, data, severity = 'info') => {
     bridge.logEvent(type, data, severity)
   }
 
-  function cleanup(plan, reason) {
-    if (active === plan) active = null
-    if (!plan.unregister) return
-    try {
-      plan.unregister()
-    } catch (error) {
-      log('plan.mode.cleanup_error', {
-        turnId: plan.turnId,
-        message: error instanceof Error ? error.message : String(error),
-      }, 'warn')
-    }
-    plan.unregister = null
-    if (reason) log('plan.mode.ended', { turnId: plan.turnId, reason })
+  try {
+    const definition = createMcpToolDefinition(ctx, {
+      ...BROWSER_PLAN_TOOL,
+      call: (args, exec) => replace(args, exec),
+    })
+    toolUnregister = ctx.tools.register(definition)
+  } catch (error) {
+    log('plan.mode.error', {
+      message: error instanceof Error ? error.message : String(error),
+    }, 'error')
   }
 
   function setMode(frame) {
     if (disposed) return
-    if (frame?.enabled !== true || typeof frame.turnId !== 'string' || frame.turnId.length === 0) {
+    if (typeof frame?.turnId !== 'string' || frame.turnId.length === 0) {
       pendingTurnId = null
+      pendingMarathon = false
       pendingSeed = null
       return
     }
     if (active?.turnId === frame.turnId) return
     pendingTurnId = frame.turnId
-    // M2: the companion may carry the previous turn's open plan into this one.
+    pendingMarathon = frame.enabled === true
+    // M2 / mid-turn rerun: the companion may carry the previous turn's open
+    // marathon plan OR the current turn's plan on a MALFORMED_RESPONSE rerun.
     // Validation happens at claim (seedPlanState); an invalid seed falls back
     // to an empty plan and logs plan.seed.rejected — fail closed.
     pendingSeed = isRecord(frame.seed) ? frame.seed : null
   }
 
-  async function replace(plan, args) {
-    if (disposed || active !== plan) {
-      throw planError('PLAN_MODE_INACTIVE', 'browser_plan is available only in the active marathon turn (started with /marathon or the legacy /plan alias)')
+  async function replace(args, exec) {
+    if (isRecord(args)) {
+      const allowed = Object.keys(BROWSER_PLAN_TOOL.inputSchema.properties)
+      const unknown = Object.keys(args).find(key => !allowed.includes(key))
+      if (unknown !== undefined) {
+        throw planError('PLAN_ARGUMENT_FIELDS_INVALID', unknownArgumentMessage(BROWSER_PLAN_TOOL.name, unknown, allowed))
+      }
     }
+    const execSessionId = exec?.agent?.session?.id
+    if (disposed || active === null
+      || (execSessionId !== undefined && execSessionId !== null && String(execSessionId) !== active.sessionId)) {
+      throw planError('PLAN_MODE_INACTIVE', 'browser_plan can only be called during an active turn')
+    }
+    const plan = active
     if (isRecord(args) && args.user_input_needed !== undefined && typeof args.user_input_needed !== 'boolean') {
       throw planError('PLAN_WAIT_INVALID', 'user_input_needed must be a boolean')
     }
@@ -164,17 +177,25 @@ export function createPlanRuntime({ ctx, bridge }) {
   }
 
   function claim(agent, turn) {
-    if (disposed || pendingTurnId === null || !Number.isSafeInteger(turn) || !agent?.session) return
+    if (disposed || !Number.isSafeInteger(turn) || !agent?.session) return
     const sessionId = String(agent.session.id)
     if (active?.key === turnKey(sessionId, turn)) {
       pendingTurnId = null
+      pendingMarathon = false
       pendingSeed = null
       return
     }
-    if (active) cleanup(active, 'superseded')
-    const turnId = pendingTurnId
+    if (active) {
+      if (active.marathon || active.seeded || active.planCalls > 0) {
+        log('plan.mode.ended', { turnId: active.turnId, reason: 'superseded' })
+      }
+      active = null
+    }
+    const turnId = pendingTurnId ?? `turn-${turn}`
+    const marathon = pendingMarathon
     const seed = pendingSeed
     pendingTurnId = null
+    pendingMarathon = false
     pendingSeed = null
     let state = createPlanState()
     let seeded = false
@@ -199,12 +220,13 @@ export function createPlanRuntime({ ctx, bridge }) {
         })
       }
     }
-    const plan = {
+    active = {
       key: turnKey(sessionId, turn),
       turnId,
       sessionId,
       turn,
       agent,
+      marathon,
       state,
       seeded,
       callIds: new Set(),
@@ -212,23 +234,16 @@ export function createPlanRuntime({ ctx, bridge }) {
       nonPlanResults: 0,
       waitingForUser: false,
       finalOutcome: null,
-      unregister: null,
     }
-    try {
-      const definition = createMcpToolDefinition(ctx, {
-        ...BROWSER_PLAN_TOOL,
-        call: args => replace(plan, args),
-      })
-      plan.unregister = ctx.tools.register(definition)
-      active = plan
-      log('plan.mode.started', { turnId, sessionId, turn, revision: state.revision, seeded })
-    } catch (error) {
-      log('plan.mode.error', {
+    if (marathon || seeded) {
+      log('plan.mode.started', {
         turnId,
         sessionId,
         turn,
-        message: error instanceof Error ? error.message : String(error),
-      }, 'error')
+        revision: state.revision,
+        seeded,
+        ...(marathon ? {} : { mode: 'normal' }),
+      })
     }
   }
 
@@ -275,15 +290,16 @@ export function createPlanRuntime({ ctx, bridge }) {
     })
   }
 
-  function stopping({ agent, turn, signal }) {
+  function stopping({ agent, turn, signal, awaitingUser = false }) {
     const plan = forTurn(agent?.session?.id, turn)
     if (!plan) return false
+    if (!plan.marathon && !plan.seeded && plan.planCalls === 0 && plan.state.revision === 0) return false
     // M2 seeded-but-untouched rule: a carried plan must not hijack an unrelated
     // quick question. When the plan was seeded, the model made no browser_plan
     // call, and the turn had zero non-plan tool results, allow the answer with
     // outcome not-assessed. Any tool activity makes the ordinary nudge apply.
     if (plan.seeded && plan.planCalls === 0 && plan.nonPlanResults === 0
-      && signal?.aborted !== true && !plan.waitingForUser) {
+      && signal?.aborted !== true && !plan.waitingForUser && awaitingUser !== true) {
       plan.finalOutcome = 'not-assessed'
       log('plan.final', {
         turnId: plan.turnId,
@@ -299,7 +315,7 @@ export function createPlanRuntime({ ctx, bridge }) {
     }
     const decision = decidePlanFinalAnswer(plan.state, {
       aborted: signal?.aborted === true,
-      userInputNeeded: plan.waitingForUser,
+      userInputNeeded: plan.waitingForUser || (awaitingUser === true && plan.state.items.length > 0),
     })
     plan.state = decision.state
     plan.finalOutcome = decision.outcome
@@ -328,37 +344,56 @@ export function createPlanRuntime({ ctx, bridge }) {
   function endTurn(session, turn, data) {
     const plan = forTurn(session?.id, turn)
     if (!plan) return
-    const summary = summarizePlan(plan.state)
-    const outcome = plan.finalOutcome ?? (summary.counts.open > 0
-      ? 'unfinished'
-      : summary.total === 0
-        ? 'not-assessed'
-        : summary.counts.blocked > 0 ? 'blocked' : 'reported-complete')
-    if (isRecord(data)) {
-      data.planOutcome = outcome
-      data.planRevision = plan.state.revision
-      data.planCounts = { ...summary.counts }
+    if (plan.marathon || plan.seeded || plan.planCalls > 0 || plan.state.revision > 0) {
+      const summary = summarizePlan(plan.state)
+      const outcome = plan.finalOutcome ?? (summary.counts.open > 0
+        ? 'unfinished'
+        : summary.total === 0
+          ? 'not-assessed'
+          : summary.counts.blocked > 0 ? 'blocked' : 'reported-complete')
+      if (isRecord(data)) {
+        data.planOutcome = outcome
+        data.planRevision = plan.state.revision
+        data.planCounts = { ...summary.counts }
+      }
+      log('plan.mode.ended', {
+        turnId: plan.turnId,
+        sessionId: plan.sessionId,
+        turn,
+        outcome,
+        revision: plan.state.revision,
+        counts: summary.counts,
+        ...(plan.marathon ? {} : { mode: 'normal' }),
+      }, outcome === 'unfinished' ? 'warn' : 'info')
     }
-    log('plan.mode.ended', {
-      turnId: plan.turnId,
-      sessionId: plan.sessionId,
-      turn,
-      outcome,
-      revision: plan.state.revision,
-      counts: summary.counts,
-    }, outcome === 'unfinished' ? 'warn' : 'info')
-    cleanup(plan)
+    if (active === plan) active = null
   }
 
   function dispose() {
     disposed = true
     pendingTurnId = null
+    pendingMarathon = false
     pendingSeed = null
-    if (active) cleanup(active)
+    active = null
+    if (!toolUnregister) return
+    try {
+      toolUnregister()
+    } catch (error) {
+      log('plan.mode.cleanup_error', {
+        message: error instanceof Error ? error.message : String(error),
+      }, 'warn')
+    }
+    toolUnregister = null
+  }
+
+  /** True while a Marathon turn, a seeded plan, or a model-written plan is in play. */
+  function isActive() {
+    return active !== null && (active.marathon === true || active.seeded === true || active.planCalls > 0)
   }
 
   return Object.freeze({
     setMode,
+    isActive,
     claim,
     observeToolCall,
     observeToolResult,

@@ -223,7 +223,7 @@ const HELLO_FRAMES = [
     ok: true,
     baseUrl: 'https://openrouter.ai/api/v1',
     models: [
-      { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, reasoningEfforts: ['off', 'low', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000, pricing: { prompt: 0.00000015, completion: 0.0000006, cacheRead: 0.000000003 } },
+      { id: 'deepseek/deepseek-v4.1-flash-1017', name: 'DeepSeek: DeepSeek V4.1 Flash 1017', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000, pricing: { prompt: 0.00000015, completion: 0.0000006, cacheRead: 0.000000003 } },
       { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', reasoning: true, reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 1000000 },
       { id: 'openai/gpt-5', name: 'GPT-5', reasoning: true, reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh'], reasoningMandatory: true, imageInput: true, tools: true, contextWindow: 400000 },
       { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini', reasoning: false, reasoningEfforts: [], reasoningMandatory: false, imageInput: true, tools: true, contextWindow: 128000 },
@@ -445,37 +445,11 @@ async function playToolScenario(page, shot) {
   assert.equal(modelMeta.effortTitle, 'Reasoning effort: Medium')
   assert.equal(modelMeta.effortColor, 'rgb(255, 195, 0)')
   assert.match(modelMeta.buttonTitle, /deepseek\/deepseek-v4\.1-flash-1017\s/)
-  const nitroOff = await page.evaluate(`(() => {
-    const btn = document.getElementById('composer-nitro')
-    return { hidden: btn.hidden, pressed: btn.getAttribute('aria-pressed'), active: btn.classList.contains('active') }
-  })()`)
-  assert.deepEqual(nitroOff, { hidden: false, pressed: 'false', active: false })
-  await page.evaluate(`document.getElementById('composer-nitro').click()`)
-  await recv({
-    v: 1,
-    type: 'llm.configured',
-    ok: true,
-    dsh: { state: 'ready' },
-    llm: {
-      provider: 'openrouter',
-      baseUrl: 'https://openrouter.ai/api/v1',
-      model: { id: 'deepseek/deepseek-v4.1-flash-1017:nitro', name: 'DeepSeek: DeepSeek V4.1 Flash 1017 (nitro)', reasoning: true, imageInput: true, tools: true, contextWindow: 1000000 },
-      reasoningEffort: 'medium',
-    },
-    credentials: { configured: true, source: 'stored' },
-  })
-  await sleep(200)
-  const nitroOn = await page.evaluate(`(() => {
-    const btn = document.getElementById('composer-nitro')
-    return {
-      pressed: btn.getAttribute('aria-pressed'),
-      active: btn.classList.contains('active'),
-      color: getComputedStyle(btn).color,
-      modelName: document.getElementById('composer-model-name').textContent,
-    }
-  })()`)
-  assert.deepEqual(nitroOn, { pressed: 'true', active: true, color: 'rgb(255, 195, 0)', modelName: 'DS V4.1 1017' })
-  await shot('nitro-on', false)
+  const nitroGone = await page.evaluate(`(() => ({
+    button: Boolean(document.getElementById('composer-nitro')),
+    icon: Boolean(document.getElementById('icon-nitro')),
+  }))()`)
+  assert.deepEqual(nitroGone, { button: false, icon: false }, 'the composer has no nitro toggle or lightning icon')
   await recv({
     v: 1,
     type: 'llm.configured',
@@ -1114,14 +1088,21 @@ async function playPlanScenario(page, capture) {
   assert.equal(sticky.top, '0px')
   assert.ok(Math.abs(sticky.after - sticky.before) < 1, `plan dock moved with the feed: ${JSON.stringify(sticky)}`)
   await capture('sticky')
-  const expandedDockHeight = await page.evaluate(`document.getElementById('plan-dock').offsetHeight`)
+  const measureDock = () => page.evaluate(`(() => ({
+    dock: document.getElementById('plan-dock').offsetHeight,
+    panel: document.querySelector('#plan-dock .plan-panel').offsetHeight,
+    feedTop: Math.round(document.getElementById('activity-log').getBoundingClientRect().top),
+  }))()`)
+  const expandedDock = await measureDock()
 
   await page.evaluate(`document.querySelector('#plan-dock .plan-panel-toggle').click()`)
   assert.equal((await panel()).detailsHidden, true)
   await sleep(MOTION_SETTLE_MS)
   assert.ok(await page.evaluate(`document.querySelector('#plan-dock .plan-panel-current').getClientRects().length`) > 0, 'Current summary shows on its own row when collapsed')
-  const collapsedDockHeight = await page.evaluate(`document.getElementById('plan-dock').offsetHeight`)
-  assert.ok(collapsedDockHeight < expandedDockHeight, 'collapse must shrink the sticky dock')
+  const collapsedDock = await measureDock()
+  assert.ok(collapsedDock.panel < expandedDock.panel, 'collapse must shrink the plan banner')
+  assert.equal(expandedDock.dock, collapsedDock.dock, 'the expanded checklist overlays the feed instead of growing the dock')
+  assert.equal(expandedDock.feedTop, collapsedDock.feedTop, 'expanding the checklist must not push the feed down')
   await capture('collapsed')
   await recv({
     v: 1,
@@ -1140,7 +1121,7 @@ async function playPlanScenario(page, capture) {
   await page.evaluate(`document.querySelector('#plan-dock .plan-panel-toggle').click()`)
   assert.equal((await panel()).detailsHidden, false)
   await sleep(MOTION_SETTLE_MS)
-  assert.ok(await page.evaluate(`document.getElementById('plan-dock').offsetHeight`) > collapsedDockHeight, 'expansion must restore the checklist')
+  assert.ok(await page.evaluate(`document.querySelector('#plan-dock .plan-panel').offsetHeight`) > collapsedDock.panel, 'expansion must restore the checklist')
   await recv({
     v: 1,
     type: 'chat.done',
@@ -1720,6 +1701,49 @@ async function playMarathonScenario(page, capture) {
   assert.equal(await page.evaluate(`document.querySelector('#plan-dock .plan-panel')?.dataset.m1Marker`), 'kept', 'the unarmed turn creates no plan panel of its own')
   await finishPrompt(page, 'session-preview0001', '42')
 
+  // 5b. A normal (non-marathon) turn stays unmounted on malformed/empty plan
+  // frames and lazily mounts the sticky checklist when a valid plan arrives.
+  await sendPrompt(page, 'Complete a complex non-marathon multi-step task')
+  assert.equal((await chip()).visible, false)
+  assert.equal(await page.evaluate(`document.querySelectorAll('.activity-turn:last-of-type .marathon-turn-badge').length`), 0)
+  await recv({ v: 1, type: 'chat.activity', kind: 'plan', revision: 1, items: 'not-an-array' })
+  await recv({ v: 1, type: 'chat.activity', kind: 'plan', revision: 1, items: [] })
+  await sleep(100)
+  assert.equal(await page.evaluate(`document.querySelector('#plan-dock .plan-panel')?.dataset.m1Marker`), 'kept', 'malformed or empty plan frames never mount')
+  await recv({
+    v: 1,
+    type: 'chat.activity',
+    kind: 'plan',
+    revision: 1,
+    items: [
+      { content: 'Gather page details', status: 'completed' },
+      { content: 'Fill and verify multi-step form', status: 'in_progress' },
+      { content: 'Check final state', status: 'pending' },
+    ],
+  })
+  await sleep(150)
+  const normalPlan = await page.evaluate(`(() => {
+    const root = document.querySelector('#plan-dock .plan-panel');
+    return {
+      present: Boolean(root),
+      marker: root?.dataset.m1Marker ?? null,
+      visible: !document.getElementById('plan-dock').hidden,
+      count: root?.querySelector('.plan-panel-count')?.textContent,
+      current: root?.querySelector('.plan-panel-current')?.textContent,
+      statuses: [...(root?.querySelectorAll('.plan-panel-item') ?? [])].map(row => row.dataset.status),
+    };
+  })()`)
+  assert.deepEqual(normalPlan, {
+    present: true,
+    marker: null,
+    visible: true,
+    count: '1/3',
+    current: 'Fill and verify multi-step form',
+    statuses: ['completed', 'in_progress', 'pending'],
+  })
+  await capture('normal-plan')
+  await finishPrompt(page, 'session-preview0001', 'DONE — all three steps verified.')
+
   // 6. chat.hello resyncs the chip after a reconnect.
   await recv({ ...HELLO_FRAMES.find(frame => frame.type === 'chat.hello'), marathon: stateFrame(true, { origin: 'remote' }) })
   await sleep(150)
@@ -1757,8 +1781,10 @@ async function playComposerScenario(page, capture) {
     const menuRect = menu.getBoundingClientRect();
     const closeRect = closeBtn.getBoundingClientRect();
     const closeStyle = getComputedStyle(closeBtn);
-    const rows = [...document.querySelectorAll('.model-menu-row')];
+    const rows = [...document.querySelectorAll('.model-menu-row:not(.recent)')];
     return {
+      recentIds: [...document.querySelectorAll('.model-menu-row.recent')].map(row => row.dataset.modelId),
+      sections: [...document.querySelectorAll('.model-menu-section')].map(el => el.textContent),
       insideShell: shell.contains(menu),
       widthDelta: Math.abs(menuRect.width - shellRect.width),
       menuZ: Number(getComputedStyle(menu).zIndex),
@@ -1769,20 +1795,35 @@ async function playComposerScenario(page, capture) {
       rowIds: rows.map(row => row.dataset.modelId),
       unavailableCount: document.querySelectorAll('.model-menu-item.unavailable, .model-menu-row.unavailable').length,
       hoverWraps: document.querySelectorAll('.model-menu-efforts-wrap').length,
-      firstItemCopy: [...document.querySelectorAll('.model-menu-item > span:first-child > *')].map(el => el.textContent),
-      allProviderSubtitles: [...document.querySelectorAll('.model-menu-item small')].map(el => el.textContent),
+      firstItemCopy: [...document.querySelectorAll('.model-menu-row:not(.recent) .model-menu-item > span:first-child > *')].map(el => el.textContent),
+      allProviderSubtitles: [...document.querySelectorAll('.model-menu-row:not(.recent) .model-menu-item small')].map(el => el.textContent),
     };
   })()`)
   assert.equal(menuGeometry.insideShell, true, 'model menu lives inside .composer-shell so it rises from behind the glowing box')
   assert.ok(menuGeometry.widthDelta <= 1, `model menu must match .composer-shell width (delta=${menuGeometry.widthDelta})`)
   assert.ok(menuGeometry.menuZ < menuGeometry.auraZ && menuGeometry.auraZ < menuGeometry.fieldZ, `stacking order must place menu (${menuGeometry.menuZ}) behind aura (${menuGeometry.auraZ}) and field (${menuGeometry.fieldZ})`)
   assert.equal(menuGeometry.closeRound, true, 'top-right close button must be round')
+  assert.deepEqual(menuGeometry.sections, ['Recent', 'All models'], 'recently used models get their own group above the full list')
+  assert.deepEqual(menuGeometry.recentIds, ['deepseek/deepseek-v4.1-flash-1017'], 'the applied model seeds the recent group')
   assert.equal(menuGeometry.rowCount, 4, 'only usable models should appear (text-only excluded)')
   assert.equal(menuGeometry.rowIds.includes('acme/text-only'), false, 'text-only model must not be rendered or grayed out')
   assert.equal(menuGeometry.unavailableCount, 0)
   assert.equal(menuGeometry.hoverWraps, 0, 'hover effort trays must be removed')
   assert.deepEqual(menuGeometry.firstItemCopy.slice(0, 2), ['DS V4.1 1017', 'OpenRouter'])
   assert.equal(menuGeometry.allProviderSubtitles.every(label => label === 'OpenRouter'), true, 'subtitles must show provider name, not raw model id')
+  assert.equal(
+    await page.evaluate(`document.querySelector('#model-effort-slider [data-effort="medium"]')?.dataset.effort`),
+    'medium',
+    'DeepSeek 1017 must offer its live-verified Medium effort even when OpenRouter omits it from catalog metadata',
+  )
+  assert.equal(
+    await page.evaluate(`document.querySelector('#model-effort-slider button.active')?.dataset.effort`),
+    'medium',
+    'a configured Medium policy must stay selected for DeepSeek 1017',
+  )
+  await page.evaluate(`document.getElementById('model-effort-toggle').click()`)
+  await sleep(240)
+  await capture('model-deepseek-medium')
 
   // Round X closes the model menu and returns focus to the composer.
   await page.evaluate(`document.getElementById('model-menu-close').click()`)
@@ -1829,6 +1870,12 @@ async function playComposerScenario(page, capture) {
   // Thinking effort side-dropdown expands full-width below to show a yellow-selected pill slider.
   await page.evaluate(`document.getElementById('composer-model').click()`)
   await sleep(220)
+  assert.deepEqual(
+    await page.evaluate(`[...document.querySelectorAll('.model-menu-row.recent')].map(row => row.dataset.modelId)`),
+    ['anthropic/claude-sonnet-4.5', 'deepseek/deepseek-v4.1-flash-1017'],
+    'the newly applied model moves to the top of Recent, ahead of the previous one',
+  )
+  await capture('model-recent')
   const initialEffortUi = await page.evaluate(`(() => ({
     expanded: document.getElementById('model-effort-toggle').getAttribute('aria-expanded'),
     value: document.getElementById('model-effort-value').textContent,
@@ -2560,7 +2607,7 @@ async function playSlashScenario(page, capture) {
  * Q10: both dead-turn endings in the real panel on the mock bridge.
  *
  * The frame sequences mirror what the companion actually emits (verified
- * against companion/test/session-controller.test.mjs and recorded harness
+ * against companion/test/runtime/session-controller.test.mjs and recorded harness
  * runs): a MALFORMED_RESPONSE step streams a tool-call delta with broken JSON
  * plus the DSML tail as text, the companion retries once (a new model run, no
  * user prompt), and a second rejection ends as chat.error; a turn whose final
@@ -3369,7 +3416,7 @@ async function playProvidersScenario(page, shot) {
 
   await page.evaluate(`document.getElementById('composer-model').click()`)
   await sleep(200)
-  const menuItems = await page.evaluate(`[...document.querySelectorAll('.model-menu-item')].map(btn => ({
+  const menuItems = await page.evaluate(`[...document.querySelectorAll('.model-menu-row:not(.recent) .model-menu-item')].map(btn => ({
     name: btn.querySelector('span > span')?.textContent ?? '',
     provider: btn.querySelector('span > small')?.textContent ?? '',
   }))`)
@@ -3378,7 +3425,7 @@ async function playProvidersScenario(page, shot) {
     { name: 'Alpha Custom', provider: 'Gateway One' },
     { name: 'One Model 1', provider: 'Gateway One' },
   ])
-  await page.evaluate(`document.querySelectorAll('.model-menu-item')[1].click()`)
+  await page.evaluate(`document.querySelectorAll('.model-menu-row:not(.recent) .model-menu-item')[1].click()`)
   await sleep(200)
   state = await read()
   assert.deepEqual(state.configured.at(-1), {
@@ -4561,7 +4608,7 @@ async function main() {
     await sleep(200)
     assert.match(await page.evaluate(`document.querySelector('.turn-prompt').textContent`), /Review the notes/)
     await page.evaluate(`document.getElementById('composer-model').click()`)
-    await page.evaluate(`document.querySelectorAll('.model-menu-item')[1].click()`)
+    await page.evaluate(`document.querySelectorAll('.model-menu-row:not(.recent) .model-menu-item')[1].click()`)
     const configured = await page.evaluate(`window.__frames.filter(frame => frame.type === 'llm.configure').at(-1)`)
     assert.equal(configured.model, 'anthropic/claude-sonnet-4.5')
     assert.equal(await page.evaluate(`document.activeElement.id`), 'input', 'selecting a model must return focus to the composer')

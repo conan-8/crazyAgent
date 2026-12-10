@@ -106,6 +106,7 @@ export class Bridge {
     this.currentTurnId = undefined
     this.currentPlanMode = false
     this.currentConfirmMode = false
+    this.currentDocsMode = false
     this.currentTurnPrompt = ''
     this.currentEffortCarry = null
     this.currentDiaryContext = null
@@ -240,11 +241,12 @@ export class Bridge {
     })
   }
 
-  /** @param {string | undefined} turnId @param {{planMode?: boolean, confirmMode?: boolean, confirmGuard?: boolean, userPrompt?: string, planSeed?: {revision: number, items: Array<{content: string, status: string, reason?: string}>} | null, diaryContext?: {entries?: unknown[], deliveredIds?: unknown[]}}} [options] */
+  /** @param {string | undefined} turnId @param {{planMode?: boolean, confirmMode?: boolean, confirmGuard?: boolean, docsMode?: boolean, userPrompt?: string, planSeed?: {revision: number, items: Array<{content: string, status: string, reason?: string}>} | null, diaryContext?: {entries?: unknown[], deliveredIds?: unknown[]}}} [options] */
   setTurnId(turnId, options = {}) {
     this.currentTurnId = turnId
     this.currentPlanMode = turnId !== undefined && options.planMode === true
     this.currentConfirmMode = turnId !== undefined && options.confirmMode === true
+    this.currentDocsMode = turnId !== undefined && options.docsMode === true
     this.currentTurnPrompt = turnId !== undefined && typeof options.userPrompt === 'string' ? options.userPrompt : ''
     this.currentEffortCarry = turnId !== undefined && isRecord(options.effortCarry) ? options.effortCarry : null
     // Backstop for the confirmation setting: on for a turn that has the
@@ -268,6 +270,11 @@ export class Bridge {
     this.#syncConfirmMode()
     this.#syncTurnContext()
     this.#syncDiaryContext()
+  }
+
+  setDocsMode(enabled) {
+    this.currentDocsMode = enabled === true
+    this.#syncTurnContext()
   }
 
   /**
@@ -304,6 +311,7 @@ export class Bridge {
       type: 'turn.context',
       turnId: this.currentTurnId ?? null,
       prompt: this.currentTurnPrompt,
+      ...(this.currentDocsMode ? { docsMode: true } : {}),
       ...(this.currentEffortCarry === null ? {} : { effortCarry: this.currentEffortCarry }),
     })
   }

@@ -27,7 +27,7 @@ Logs, screenshots, model reasoning, `turn.ok:true`, `changed:true`, DOM mutation
 
 Use the cheapest gate that can detect the change, then the next:
 
-1. `npm test` for contracts, validation, serialization, and state handling.
+1. `npm run test:changed` or `npm run test:<suite>` (`docs`, `targeting`, `executor`, `ui`, `watcher`, `remote`, `companion`, `provider`, `scripts`; `npm run test:list`) for fast iteration, and `npm test` for the full unit gate.
 2. Real-extension fixture suites for executor changes (`scripts/edge-*-e2e.mjs`). They inspect page state directly but do not evaluate model decisions.
 3. A complete real-sidebar scenario for behavior changes, from a known initial state with independent final-state inspection. `scripts/model-eval.mjs` runs scripted real-model scenarios on an isolated profile with independent checkers.
 
@@ -41,7 +41,7 @@ Priorities: (1) exact deletion/replacement preserving formatting and neighbors; 
 
 ## Core invariants
 
-- **Tools & concurrency:** 34 standing model-facing tools (25 general, 8 guarded Docs, `agent_request_help`); `/marathon` (legacy alias `/plan`) adds `browser_plan` and opt-in `confirmIrreversible` adds `agent_request_confirmation` (coexisting). Mutations run exclusively in model order; only `browser_tabs`, `browser_places`, `browser_read_text`, `browser_docs_read`, and `browser_downloads` are parallel-safe.
+- **Tools & concurrency:** 27 standing model-facing tools (25 general + `agent_request_help` + `browser_plan`); the 8 guarded Docs tools arm as a session-pinned conditional site pack only from Chrome-authenticated Docs URLs and reset on `/new`/session switch/compaction/restart. `/marathon` (legacy alias `/plan`) adds sticky mandatory planning, cross-turn carry-over, `ended-incomplete` alerts, and sustained Marathon steering; opt-in `confirmIrreversible` adds `agent_request_confirmation` (all coexisting). Mutations run exclusively in model order; only `browser_tabs`, `browser_places`, `browser_read_text`, `browser_docs_read` (while armed), and `browser_downloads` are parallel-safe.
 - **Fail closed:** Ambiguity, stale or drifted views, unsupported frames, paths outside Downloads, viewport capture drift (`CAPTURE_VIEWPORT_MISMATCH`), and unavailable colors fail with a code instead of guessing or substituting. `ctrl`/`cmd`+`W`, `ctrl`/`cmd`+`F4`, and `alt`+`F4` are rejected in code.
 - **Refusals stay refusals:** Pre-input coordinate refusals (`STALE_VIEW`/`AMBIGUOUS_VIEW`/`NO_VIEW`) return `attempted:false` with a fresh full view and stay refused until re-measured. Drags revalidate endpoints and cancel with `DRAG_STALE_TARGET` on unexpected drift or obstruction; iframe/canvas/video drags report `unknown`. After two consecutive `SIDE_PANEL_CLOSED` results, browser calls fail fast until recovery or a new turn.
 - **DOM & canvas targeting:** Never mutate `contenteditable` with `execCommand` or `selectNodeContents` (use the trusted CDP pipeline). Keep hitboxes, coordinate grids, and loupes model-only (`displayImage` stays clean for humans; yellow cursor hides before capture). Do not relax canvas-editor coordinate/batching/verification guards.
@@ -59,7 +59,7 @@ Before modifying a subsystem, read its detailed contract:
 
 | Area / files | Detailed invariants |
 |---|---|
-| `extension/sidepanel/{browser,role-click,coord-overlay}.js`, `packages/dsh-browser-extension/lib/{view-delta,view-labels,os-clipboard,repeat-guards,action-expect}.js` | [`docs/invariants/targeting-and-views.md`](docs/invariants/targeting-and-views.md) |
+| `extension/sidepanel/{browser,role-click,coord-overlay,plain-input}.js`, `packages/dsh-browser-extension/lib/{view-delta,view-labels,os-clipboard,repeat-guards,action-expect}.js` | [`docs/invariants/targeting-and-views.md`](docs/invariants/targeting-and-views.md) |
 | Google Docs tools & flows (`extension/sidepanel/{browser,docs-*}.js`, `packages/dsh-browser-extension/lib/{docs-*,validate,index}.js`) | [`docs/invariants/google-docs.md`](docs/invariants/google-docs.md) |
 | Marathon switch, `browser_plan`, `companion/{marathon,watcher,watch-ledger,watch-judge}.mjs`, `watch-steer.js`, `plan-panel.js` | [`docs/invariants/marathon-and-watcher.md`](docs/invariants/marathon-and-watcher.md) |
 | `Auto` reasoning, retries, confirmation, `companion/{session-controller,bridge,updater,diary*,session-rules,lifetime-usage,remote-*}.mjs`, `android/`, streaming latency | [`docs/invariants/companion-and-ui.md`](docs/invariants/companion-and-ui.md) |

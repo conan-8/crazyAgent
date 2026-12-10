@@ -371,6 +371,7 @@ try {
   assert.equal(result.outcome.ok, true)
   assert.equal(result.mutationPossible, true)
   assert.ok(result.drag.sourceOutcome.signals.includes('index-changed'))
+  assert.deepEqual(result.drag.listOrder?.items.map(item => item.text), ['Beta', 'Gamma', 'Alpha'])
   assert.deepEqual((await state()).pointerOrder, ['Beta', 'Gamma', 'Alpha'])
   assert.equal((await state()).html5Parent, 'html5-origin')
   assert.equal((await state()).cloneCopies, 0)

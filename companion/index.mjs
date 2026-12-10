@@ -22,7 +22,7 @@ import { Bridge } from './bridge.mjs'
 import { DshRunner } from './dsh.mjs'
 import { LogStore, formatTerminalMessage } from './log-store.mjs'
 import { captureSourceIdentity } from './source-identity.mjs'
-import { LifetimeUsageStore } from './lifetime-usage.mjs'
+import { LifetimeUsageStore, createTurnCostTracker } from './lifetime-usage.mjs'
 import { SessionController, uiRejectionFrame } from './session-controller.mjs'
 import { marathonFrameBody } from './marathon.mjs'
 import { createAdaptiveWatchJudge } from './watch-judge.mjs'
@@ -487,11 +487,12 @@ function remoteHealth() {
 
 /** @type {Awaited<ReturnType<typeof createOpenRouterRoutingProxy>> | undefined} */
 let openRouterProxy
+const turnCostTracker = createTurnCostTracker()
 
 /** @param {string} baseUrl */
 async function syncOpenRouterProxy(baseUrl) {
   const activeUrl = normalizeBaseUrl(baseUrl)
-  const shouldProxy = !noDsh && openRouterRouting !== 'off' && isOpenRouterBaseUrl(activeUrl)
+  const shouldProxy = !noDsh && isOpenRouterBaseUrl(activeUrl)
   if (!shouldProxy) {
     if (openRouterProxy) {
       await openRouterProxy.stop().catch(() => {})
@@ -506,6 +507,7 @@ async function syncOpenRouterProxy(baseUrl) {
   openRouterProxy = await createOpenRouterRoutingProxy({
     upstreamBaseUrl: activeUrl,
     routing: openRouterRouting,
+    onUsage: event => turnCostTracker.recordStep(event),
     onError: message => {
       logStore?.error(`OpenRouter routing proxy error: ${message}`, { code: 'OPENROUTER_PROXY_ERROR' })
     },
@@ -1223,11 +1225,21 @@ const controller = new SessionController({
 controller.syncDiaryToTools()
 
 controller.addObserver({
+  turnStarted: info => {
+    turnCostTracker.beginTurn(info.turnId)
+  },
   turnEnded: info => {
+    const tracked = turnCostTracker.finishTurn(info.turnId)
     try {
       const result = lifetimeUsage.record(info.turnId, info.usage, {
         pricing: currentModelPricing(),
         durationMs: info.timings?.totalMs,
+        ...(tracked?.hasExactCost
+          ? {
+              costUsd: tracked.costUsd,
+              ...(tracked.allStepsExact ? {} : { costedTokens: tracked.exactTokens }),
+            }
+          : {}),
       })
       if (!result.changed) return
       bridge.sendToUi({ v: PROTOCOL_VERSION, type: 'usage.updated', lifetimeUsage: result.usage })

@@ -29,11 +29,13 @@ function roundUsd(value) {
 }
 
 function validRate(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 ? number : null
 }
 
 function validCost(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
   const number = Number(value)
   return Number.isFinite(number) && number >= 0 ? roundUsd(number) : null
 }
@@ -157,6 +159,9 @@ export class LifetimeUsageStore {
       && (validRate(options.pricing.prompt) !== null || validRate(options.pricing.completion) !== null)
     const hasPricing = hasExplicitCost || hasRates
     const turnCost = validCost(options?.costUsd) ?? validCost(value?.costUsd) ?? estimateUsageCostUsd(usage, options?.pricing)
+    const turnCostedTokens = hasExplicitCost && options?.costedTokens !== undefined
+      ? Math.min(usage.totalTokens, count(options.costedTokens))
+      : hasPricing ? usage.totalTokens : 0
     const durationMs = count(options?.durationMs ?? value?.durationMs)
     const next = {
       turns: add(this.state.turns, 1),
@@ -167,7 +172,7 @@ export class LifetimeUsageStore {
       reasoningTokens: add(this.state.reasoningTokens, usage.reasoningTokens),
       totalTokens: add(this.state.totalTokens, usage.totalTokens),
       totalCostUsd: roundUsd(this.state.totalCostUsd + (turnCost ?? 0)),
-      costedTokens: hasPricing ? add(this.state.costedTokens, usage.totalTokens) : this.state.costedTokens,
+      costedTokens: add(this.state.costedTokens, turnCostedTokens),
       totalDurationMs: add(this.state.totalDurationMs, durationMs),
       longestRunMs: Math.max(this.state.longestRunMs, durationMs),
       startedAt: this.state.startedAt,
@@ -185,5 +190,53 @@ export class LifetimeUsageStore {
     renameSync(temp, this.file)
     this.state = next
     return { changed: true, usage: this.snapshot() }
+  }
+}
+
+function rawUsageTotalTokens(rawUsage) {
+  if (!isRecord(rawUsage)) return 0
+  const total = count(rawUsage.total_tokens)
+  if (total > 0) return total
+  return add(count(rawUsage.prompt_tokens), count(rawUsage.completion_tokens))
+}
+
+/**
+ * Accumulates exact provider-reported per-step costs for the active turn so
+ * multi-step tool-calling turns record the sum of actual OpenRouter charges.
+ */
+export function createTurnCostTracker() {
+  /** @type {{ turnId: string, costUsd: number, exactSteps: number, totalSteps: number, exactTokens: number } | null} */
+  let active = null
+
+  return {
+    beginTurn(turnId) {
+      if (typeof turnId !== 'string' || turnId.length === 0) {
+        active = null
+        return
+      }
+      active = { turnId, costUsd: 0, exactSteps: 0, totalSteps: 0, exactTokens: 0 }
+    },
+    recordStep({ costUsd, rawUsage } = {}) {
+      if (!active) return
+      active.totalSteps += 1
+      const valid = validCost(costUsd)
+      if (valid === null) return
+      active.exactSteps += 1
+      active.costUsd = roundUsd(active.costUsd + valid)
+      active.exactTokens = add(active.exactTokens, rawUsageTotalTokens(rawUsage))
+    },
+    finishTurn(turnId) {
+      if (!active || active.turnId !== turnId) return null
+      const snapshot = {
+        hasExactCost: active.exactSteps > 0,
+        allStepsExact: active.exactSteps > 0 && active.exactSteps === active.totalSteps,
+        costUsd: active.costUsd,
+        exactSteps: active.exactSteps,
+        totalSteps: active.totalSteps,
+        exactTokens: active.exactTokens,
+      }
+      active = null
+      return snapshot
+    },
   }
 }

@@ -31,7 +31,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { assess } from './watch-ledger.mjs'
+import { assess, summarizeToolCalls } from './watch-ledger.mjs'
 import { buildDigest, sanitizeWatchSteer, WALL_BLOCKERS, WALL_STEER_FALLBACK } from './watch-judge.mjs'
 
 export const WATCH_TICK_MS = 20_000
@@ -49,6 +49,8 @@ const DETERMINISTIC_STUCK_FRICTION_KINDS = new Set([
   'REPEAT_LOOP',
   'NO_EFFECT',
   'OBSERVE_ONLY',
+  'UNDO_THRASH',
+  'SCREENSHOT_CHURN',
   'SUBGOAL_DWELL',
 ])
 
@@ -477,12 +479,14 @@ export class Watcher {
       return
     }
     if (this.onSteer === null) return
+    const thrash = assessment.signals.some(signal => signal.kind === 'UNDO_THRASH' || signal.kind === 'SCREENSHOT_CHURN')
+    const recentTools = thrash ? summarizeToolCalls(state.events) : ''
     const verdict = {
       state: 'stuck',
       confidence: 1,
       blocker: null,
       reason: 'Stall signals persisted for at least one minute.',
-      steer: null,
+      steer: recentTools ? `Stop the edit/undo/screenshot loop; use a different tool or UI route. Recent: ${recentTools}` : null,
     }
     const steerDecision = decideWatchSteer({
       autoSteerEnabled: this.autoSteerEnabled() === true,

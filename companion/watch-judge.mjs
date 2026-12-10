@@ -33,6 +33,9 @@ import {
   resolveDecisionsEndpoint,
   requestDecisions,
 } from './decision-client.mjs'
+import { summarizeToolCalls } from './watch-ledger.mjs'
+import { extractOpenRouterCostUsd } from './openrouter.mjs'
+import { isOpenRouterBaseUrl } from './openrouter-proxy.mjs'
 
 // V5.1 / W2: raise max_tokens 400->1200 while keeping low effort + pinned
 // routing/seed so large digests do not exhaust tokens inside reasoning before
@@ -188,6 +191,7 @@ export function buildDigest(state, now, context = {}) {
     plan,
     ...(carriedFrom.length > 0 ? { carriedFrom } : {}),
     signals,
+    recentToolCounts: summarizeToolCalls(state.events),
     events: state.events.map(event => ({
       n: event.n,
       ageSec: sec(now - event.at),
@@ -264,6 +268,8 @@ export function parseCompletion(body) {
     usage.totalTokens = num(u.total_tokens) || usage.inputTokens + usage.outputTokens
     usage.reasoningTokens = num(u.completion_tokens_details?.reasoning_tokens)
     usage.cacheReadTokens = num(u.prompt_tokens_details?.cached_tokens)
+    const costUsd = extractOpenRouterCostUsd(u)
+    if (costUsd !== null) usage.costUsd = costUsd
   }
   const choice = isRecord(body) && Array.isArray(body.choices) ? body.choices[0] : undefined
   const finishReason = isRecord(choice) && typeof choice.finish_reason === 'string' ? choice.finish_reason : null
@@ -367,6 +373,7 @@ export function createWatchJudge(options) {
       temperature: 0,
       response_format: { type: 'json_object' },
       stream: false,
+      ...(isOpenRouterBaseUrl(baseUrl) ? { usage: { include: true } } : {}),
       // V5 candidate 3: pinned provider routing + fixed seed for verdict
       // stability (see JUDGE_PROVIDER_ORDER note), only where it was measured
       // (judgeRoutingPinned). require_parameters guarantees the provider

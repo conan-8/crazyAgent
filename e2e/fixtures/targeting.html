@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>crazyAgent Targeting Labels Fixture</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+    button { font: inherit; min-width: 36px; min-height: 36px; margin: 6px 8px 6px 0; }
+    section { padding: 12px; border: 1px solid #94a3b8; border-radius: 8px; }
+    svg { vertical-align: middle; }
+    #targeting-state { padding: 10px; background: #111827; color: #f9fafb; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Targeting labels fixture</h1>
+  <p>Independent click counters are below. Dense SVG and accessibility-mirror DOM stays present so label suppression can be checked rather than inferred.</p>
+  <section id="p34-targeting">
+    <button type="button" data-p34="unnamed" aria-label=""><svg width="24" height="24" viewBox="0 0 24 24"><use href="#icon-trash"></use></svg></button>
+    <button type="button" data-p34="named" aria-label="P34 named icon"><svg width="24" height="24" viewBox="0 0 24 24"><use href="#icon-trash"></use></svg></button>
+    <svg data-p34="sparse" width="120" height="40" viewBox="0 0 120 40" role="group" aria-label="P34 sparse diagram">
+      <g data-p34="sparse-aria" aria-label="P34 SVG aria node" transform="translate(4 4)"><rect width="24" height="24" fill="#2563eb"></rect></g>
+      <g data-p34="sparse-role" role="button" aria-label="P34 SVG role node" transform="translate(44 4)"><rect width="24" height="24" fill="#059669"></rect></g>
+    </svg>
+    <svg data-p34="dense" width="600" height="20" viewBox="0 0 600 20" aria-hidden="true"></svg>
+    <button type="button" data-p34="mirror-copy">P34 mirror duplicate</button>
+    <div id="accessibility_dom_p34"><button type="button" data-p34="mirror-copy">P34 mirror duplicate</button><button type="button" aria-label="P34 mirror only"></button></div>
+  </section>
+  <pre id="targeting-state" aria-label="Targeting fixture ground truth"></pre>
+  <script>
+    const fixture = document.getElementById('p34-targeting')
+    const dense = fixture.querySelector('[data-p34="dense"]')
+    for (let index = 0; index < 81; index += 1) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', 'g')
+      node.setAttribute('role', 'button')
+      node.setAttribute('aria-label', 'P34 dense ' + index)
+      const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+      rect.setAttribute('x', String(index * 7))
+      rect.setAttribute('y', '0')
+      rect.setAttribute('width', '6')
+      rect.setAttribute('height', '10')
+      rect.setAttribute('fill', '#888')
+      node.append(rect)
+      dense.append(node)
+    }
+    window.__p34Clicks = { unnamed: 0, named: 0, sparse: 0 }
+    fixture.querySelector('[data-p34="unnamed"]').addEventListener('click', () => { window.__p34Clicks.unnamed += 1 })
+    fixture.querySelector('[data-p34="named"]').addEventListener('click', () => { window.__p34Clicks.named += 1 })
+    fixture.querySelector('[data-p34="sparse-aria"]').addEventListener('click', () => { window.__p34Clicks.sparse += 1 })
+    const render = () => {
+      document.getElementById('targeting-state').textContent = JSON.stringify({
+        clicks: window.__p34Clicks,
+        denseDomNodes: dense.querySelectorAll('[aria-label],[role],[tabindex],a[href]').length,
+        sparseDomNodes: fixture.querySelector('[data-p34="sparse"]').querySelectorAll('[aria-label],[role],[tabindex],a[href]').length,
+        mirrorDomCopies: document.querySelectorAll('[data-p34="mirror-copy"]').length,
+      }, null, 2)
+    }
+    fixture.addEventListener('click', render)
+    render()
+  </script>
+</body>
+</html>

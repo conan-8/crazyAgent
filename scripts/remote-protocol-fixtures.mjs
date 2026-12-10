@@ -11,7 +11,7 @@
  *   node scripts/remote-protocol-fixtures.mjs          # rewrite the fixtures
  *   node scripts/remote-protocol-fixtures.mjs --check  # exit 1 if stale
  *
- * `npm test` runs the check (companion/test/remote-protocol-fixtures.test.mjs).
+ * `npm test` runs the check (companion/test/remote/remote-protocol-fixtures.test.mjs).
  */
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'

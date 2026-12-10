@@ -645,7 +645,27 @@ export async function findScrollScanProbe(request) {
     }
   })
 
-  const container = pickContainer()
+  const pickContainerAt = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const hit = document.elementFromPoint?.(x, y) ?? null
+    const cache = new WeakMap()
+    let el = hit
+    while (el && el !== doc && el !== document.documentElement && el !== document.body) {
+      const style = getComputedStyle(el)
+      if (['auto', 'scroll', 'overlay'].includes(style.overflowY) && el.scrollHeight > el.clientHeight + 40 && !isHidden(el, cache)) return el
+      el = el.parentElement
+    }
+    return null
+  }
+  const container = pickContainerAt(Number(request?.at?.x), Number(request?.at?.y)) ?? pickContainer()
+  const hasCanvas = (() => {
+    try {
+      if (container && container !== doc && typeof container.querySelector === 'function') return Boolean(container.querySelector('canvas'))
+      return Boolean(document.querySelector?.('canvas'))
+    } catch {
+      return false
+    }
+  })()
   const originalTop = Number(container?.scrollTop) || 0
   const maxScroll = Math.max(0, (Number(container?.scrollHeight) || 0) - (Number(container?.clientHeight) || 0))
   const stepPx = Math.max(80, Math.floor((Number(container?.clientHeight) || vh || 600) * 0.85))
@@ -923,7 +943,7 @@ export async function findScrollScanProbe(request) {
   })
 
   if (occurrence === 'last' && truncated) {
-    return { ok: false, code: 'FIND_REFINE_QUERY', restored: restore(), message: 'The last occurrence is unknown because scanning or matching was truncated; refine the query' }
+    return { ok: false, code: 'FIND_REFINE_QUERY', restored: restore(), hasCanvas, message: 'The last occurrence is unknown because scanning or matching was truncated; refine the query' }
   }
   let selectedIndex
   if (occurrence === 'first') selectedIndex = ordered.length > 0 ? 0 : undefined
@@ -933,15 +953,15 @@ export async function findScrollScanProbe(request) {
   if (occurrence !== undefined && selectedIndex === undefined) {
     const restored = restore()
     if (truncated) {
-      return { ok: false, code: 'FIND_REFINE_QUERY', restored, message: `Occurrence ${String(occurrence)} is outside the bounded result set; refine the query` }
+      return { ok: false, code: 'FIND_REFINE_QUERY', restored, hasCanvas, message: `Occurrence ${String(occurrence)} is outside the bounded result set; refine the query` }
     }
-    return { ok: false, code: 'FIND_OCCURRENCE_NOT_FOUND', restored, message: `Occurrence ${String(occurrence)} of ${JSON.stringify(query)} was not found; ${ordered.length} match(es) are available` }
+    return { ok: false, code: 'FIND_OCCURRENCE_NOT_FOUND', restored, hasCanvas, message: `Occurrence ${String(occurrence)} of ${JSON.stringify(query)} was not found; ${ordered.length} match(es) are available` }
   }
   if (reveal && ordered.length === 0) {
-    return { ok: false, code: 'FIND_NOT_FOUND', restored: restore(), message: `No rendered match for ${JSON.stringify(query)} was found; nothing was scrolled` }
+    return { ok: false, code: 'FIND_NOT_FOUND', restored: restore(), hasCanvas, message: `No rendered match for ${JSON.stringify(query)} was found; nothing was scrolled` }
   }
   if (reveal && occurrence === undefined && truncated) {
-    return { ok: false, code: 'FIND_REFINE_QUERY', restored: restore(), message: 'The search was truncated, so uniqueness is unknown; refine the query or pass an explicit occurrence. Nothing was scrolled.' }
+    return { ok: false, code: 'FIND_REFINE_QUERY', restored: restore(), hasCanvas, message: 'The search was truncated, so uniqueness is unknown; refine the query or pass an explicit occurrence. Nothing was scrolled.' }
   }
   if (reveal && occurrence === undefined && ordered.length !== 1) {
     const candidates = ordered.slice(0, 5).map((item, index) => `#${index + 1} ${String(item.role || item.tag || 'text').slice(0, 32)} ${JSON.stringify(String(item.snippet ?? '').slice(0, 140))}`).join('; ')
@@ -949,6 +969,7 @@ export async function findScrollScanProbe(request) {
       ok: false,
       code: 'FIND_AMBIGUOUS',
       restored: restore(),
+      hasCanvas,
       message: `Found ${ordered.length} matches for ${JSON.stringify(query)}; nothing was scrolled or changed. The user gave no ordinal: do not pick, reveal, or scroll to an occurrence, and do not claim you revealed the text. Report the ambiguity (${ordered.length} matches) and stop or ask which one. occurrence:"first", "last", or a one-based integer is only for an ordinal the user named. You may refine the query using these candidates without choosing an occurrence. Candidates in ${scrollContainer}: ${candidates}`,
     }
   }
@@ -956,6 +977,7 @@ export async function findScrollScanProbe(request) {
     return {
       ok: true,
       restored: restore(),
+      hasCanvas,
       matches: ordered.map(serialize),
       truncated,
       scannedNodes: totalScannedNodes,
@@ -984,7 +1006,7 @@ export async function findScrollScanProbe(request) {
   let post = scanRoot(container)
   const picked = pickLiveMatch(post, target)
   if (!picked || !picked.element?.isConnected || isHidden(picked.element)) {
-    return { ok: false, code: 'FIND_STALE', restored: restore(), message: 'The matched content changed before reveal; nothing was scrolled. Search again.' }
+    return { ok: false, code: 'FIND_STALE', restored: restore(), hasCanvas, message: 'The matched content changed before reveal; nothing was scrolled. Search again.' }
   }
   if (container && container !== doc) {
     // Center via container.scrollTop directly instead of element.scrollIntoView
@@ -1026,11 +1048,12 @@ export async function findScrollScanProbe(request) {
   const rect = finalMatch?.element?.isConnected ? finalMatch.element.getBoundingClientRect() : null
   const inViewport = Boolean(finalMatch && !isHidden(finalMatch.element) && isRectVisible(rect))
   if (!inViewport) {
-    return { ok: false, code: 'FIND_REVEAL_FAILED', restored: restore(), message: 'The matched element could not be brought into its frame viewport; inspect the page visually.' }
+    return { ok: false, code: 'FIND_REVEAL_FAILED', restored: restore(), hasCanvas, message: 'The matched element could not be brought into its frame viewport; inspect the page visually.' }
   }
   const serialized = ordered.map((m, idx) => idx === target.localIndex ? { ...serialize(m), inViewport: true } : serialize(m))
   return {
     ok: true,
+    hasCanvas,
     matches: serialized,
     truncated,
     scannedNodes: totalScannedNodes,

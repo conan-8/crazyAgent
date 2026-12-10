@@ -7,6 +7,7 @@
  */
 
 import { DEFAULT_SETTINGS, execute, testCapture, imageDataUrl, beginDebuggerRun, endDebuggerRun, cleanImageFor, displayImageField } from './browser.js'
+import { createPromptHistory, errorHelp } from './panel-ux.js'
 import { foreignPrompt, helpNotice, confirmNotice, isBusyRefusal, runningTurnPrompt } from './remote-turn.js'
 import { textStreamDeltaAction, hasLeakedReplyRow, removeLeakedReplyRows } from './leaked-markup.js'
 import { ClientLogger } from './logger.js'
@@ -19,6 +20,7 @@ import { completedUpdateNotice, settingsUpdateAction, settingsUpdateDetails, upd
 import { formatCompactTokenCount, formatLifetimeDuration, formatLifetimeDurationLong, formatTokenRatio, formatUsdCost, normalizeLifetimeUsage, resolveLifetimeCost } from './usage-meter.js'
 import { DIARY_CONTENT_MAX_CHARS, filterDiaryEntries, formatDiaryAppliedText, formatDiaryHeaderPill, mergeDiaryAppliedEntries, normalizeDiarySnapshot, normalizeDiarySuggestions, parseSitesInput, siteFromTabUrl } from './diary-panel.js'
 import { PROVIDERS_KEY, PROVIDER_PRESETS, PROVIDER_PRESET_OTHER, addManualModel, addProvider, defaultProviderPreset, findProviderByBaseUrl, maskApiKey, normalizeProviderBaseUrl, normalizeProviders, providerDisplayName, providerLabel, removeManualModel, removeProvider, resolveProviderBaseUrl } from './providers.js'
+import { RECENT_MODELS_KEY, normalizeRecentModels, pickRecentEntries, recordRecentModel, sameRecentModels } from './recent-models.js'
 import { createInteractiveAuraState, createSpeechAuraState, estimateCaretFocusX, measureAudioFrame, stepInteractiveAura, stepSpeechAura, transcriptImpulse } from './speech-aura.js'
 import { browserErrorSummary, browserResultSummary, browserRunningText, chatErrorSummary, reasoningActivityText, toolResultSummary, toolRunningText } from './activity-presenter.js'
 import { createStreamBatcher } from './stream-batcher.js'
@@ -109,6 +111,8 @@ let currentLogPath = ''
 let copySummaryRequested = false
 /** @type {{provider: string, baseUrl: string, model: Record<string, any> | null, reasoningEffort?: string | null}} */
 let llmState = { provider: 'openrouter', baseUrl: '', model: null }
+/** Last few applied models, most recent first; shown atop the model menu. */
+let recentModels = []
 /** @type {{configured: boolean, source: string}} */
 let credentialState = { configured: false, source: 'none' }
 /** Companion-owned behavior settings, mirrored from chat.hello / settings.updated. */
@@ -362,7 +366,6 @@ const els = {
   composerModel: $('composer-model'),
   composerModelName: $('composer-model-name'),
   composerModelEffort: $('composer-model-effort'),
-  composerNitro: $('composer-nitro'),
   composerTps: $('composer-tps'),
   composerModelContext: $('composer-model-context'),
   composerContextProgress: $('composer-context-progress'),
@@ -441,7 +444,8 @@ function applyVerboseActivityMode() {
 
 async function loadSettings() {
   try {
-    const stored = await chrome.storage.local.get([SETTINGS_KEY, UPDATE_NOTICE_PREFS_KEY, PROVIDERS_KEY])
+    const stored = await chrome.storage.local.get([SETTINGS_KEY, UPDATE_NOTICE_PREFS_KEY, PROVIDERS_KEY, RECENT_MODELS_KEY])
+    recentModels = normalizeRecentModels(stored?.[RECENT_MODELS_KEY])
     const value = stored?.[SETTINGS_KEY]
     if (value && typeof value === 'object') {
       settings = { ...DEFAULT_SETTINGS, ...value }
@@ -472,6 +476,15 @@ async function saveSettings() {
   }
 }
 
+/** Moves the applied model to the front of the recent list and persists it. */
+function noteRecentModel() {
+  const baseUrl = normalizeProviderBaseUrl(llmState.baseUrl)
+  const next = recordRecentModel(recentModels, { baseUrl, id: llmState.model?.id })
+  if (sameRecentModels(next, recentModels)) return
+  recentModels = next
+  void chrome.storage.local.set({ [RECENT_MODELS_KEY]: recentModels }).catch(() => {})
+}
+
 async function saveProviders() {
   try {
     await chrome.storage.local.set({ [PROVIDERS_KEY]: customProviders })
@@ -491,27 +504,16 @@ function populateSettings() {
   renderVerboseToggle()
 }
 
-function stripNitroSuffix(id) {
-  return typeof id === 'string' && id.endsWith(':nitro') ? id.slice(0, -':nitro'.length) : (typeof id === 'string' ? id : '')
-}
-
-function isNitroModelId(id) {
-  return typeof id === 'string' && id.endsWith(':nitro')
-}
-
-function canToggleNitro(model) {
-  const id = typeof model?.id === 'string' ? model.id.trim() : ''
-  if (!id) return false
-  if (isNitroModelId(id)) return true
-  return !/:(?:free|floor|online)$/iu.test(id)
+function modelIdOf(id) {
+  return typeof id === 'string' ? id : ''
 }
 
 function shortModelName(model) {
-  const baseId = stripNitroSuffix(model?.id)
+  const baseId = modelIdOf(model?.id)
   if (baseId === 'deepseek/deepseek-v4.1-flash-1017') return 'DS V4.1 1017'
   const raw = model?.name || baseId.split('/').pop() || 'Select model'
   const withoutPath = raw.includes('/') ? raw.split('/').pop() : raw
-  const cleaned = withoutPath.replace(/^[^:]+:\s*/u, '').replace(/\s*\(nitro\)\s*$/iu, '')
+  const cleaned = withoutPath.replace(/^[^:]+:\s*/u, '')
   return cleaned || withoutPath
 }
 
@@ -535,9 +537,8 @@ function providerCatalog(baseUrl) {
 
 function findCatalogModel(baseUrl, modelId) {
   if (!baseUrl || !modelId) return undefined
-  const baseId = stripNitroSuffix(modelId)
   const catalog = providerCatalog(baseUrl)
-  return catalog.models.find(item => item.id === modelId || (baseId && item.id === baseId))
+  return catalog.models.find(item => item.id === modelId)
 }
 
 function buildManualModelDescriptor(manualModel, catalogModel) {
@@ -597,10 +598,10 @@ function usableModelsAcrossProviders() {
     }
   }
   const activeProvider = appliedProvider()
-  const activeBaseId = stripNitroSuffix(llmState.model?.id)
+  const activeBaseId = modelIdOf(llmState.model?.id)
   if (activeProvider && llmState.model && isAgentModel(llmState.model)) {
     const exists = out.some(entry =>
-      entry.provider.baseUrl === activeProvider.baseUrl && stripNitroSuffix(entry.model.id) === activeBaseId,
+      entry.provider.baseUrl === activeProvider.baseUrl && modelIdOf(entry.model.id) === activeBaseId,
     )
     if (!exists) {
       const displayName = llmState.model.manual
@@ -621,10 +622,10 @@ function usableModelsAcrossProviders() {
 function activeComposerEntry() {
   const activeProvider = appliedProvider()
   const currentId = llmState.model?.id
-  const baseId = stripNitroSuffix(currentId)
+  const baseId = modelIdOf(currentId)
   if (!activeProvider || !baseId) return null
   return usableModelsAcrossProviders().find(entry =>
-    entry.provider.baseUrl === activeProvider.baseUrl && stripNitroSuffix(entry.model.id) === baseId,
+    entry.provider.baseUrl === activeProvider.baseUrl && modelIdOf(entry.model.id) === baseId,
   ) ?? null
 }
 
@@ -635,8 +636,6 @@ function renderComposerModel() {
   const model = activeEntry?.model ?? llmState.model
   const policy = llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto'
   const context = contextWindowBadge(model)
-  const nitroOn = isNitroModelId(currentId)
-  const nitroSupported = canToggleNitro(llmState.model)
   // `med` / `min` keep the footer compact so more of the model name fits; the
   // tooltip still spells out the full effort label.
   const compactEffort = policy === 'medium' ? 'med' : policy === 'minimal' ? 'min' : policy
@@ -671,15 +670,6 @@ function renderComposerModel() {
     ? `${displayName}${activeProvider ? ` · ${providerDisplayName(activeProvider)}` : ''} · ${effortTitle}${context.title ? ` · ${context.title}` : ''}`
     : customProviders.length === 0 ? 'Add a provider in Settings' : 'Choose a model'
   els.composerModel.disabled = busy
-  if (els.composerNitro) {
-    els.composerNitro.hidden = !nitroSupported
-    els.composerNitro.classList.toggle('active', nitroOn)
-    els.composerNitro.setAttribute('aria-pressed', String(nitroOn))
-    els.composerNitro.disabled = busy
-    els.composerNitro.title = nitroOn
-      ? 'Nitro routing: ON (faster OpenRouter providers · click to turn off)'
-      : 'Nitro routing: OFF (click to enable faster OpenRouter providers)'
-  }
   renderModelEffortControl()
 }
 
@@ -935,7 +925,7 @@ function renderModelMenu() {
   const query = els.modelSearch.value.trim().toLowerCase()
   const available = usableModelsAcrossProviders()
   const activeBaseUrl = normalizeProviderBaseUrl(llmState.baseUrl) ?? ''
-  const activeBaseId = stripNitroSuffix(llmState.model?.id)
+  const activeBaseId = modelIdOf(llmState.model?.id)
   const models = available.filter(entry =>
     !query
     || entry.displayName.toLowerCase().includes(query)
@@ -961,39 +951,63 @@ function renderModelMenu() {
     renderModelEffortControl()
     return
   }
-  for (const entry of models.slice(0, 100)) {
-    const selected = entry.provider.baseUrl === activeBaseUrl && stripNitroSuffix(entry.model.id) === activeBaseId
-
-    const row = document.createElement('div')
-    row.className = 'model-menu-row'
-    row.classList.toggle('selected', selected)
-    row.dataset.modelId = entry.model.id
-    row.dataset.providerUrl = entry.provider.baseUrl
-
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'model-menu-item'
-    button.title = `${entry.displayName} · ${entry.providerName}`
-    button.setAttribute('role', 'option')
-    button.setAttribute('aria-selected', String(selected))
-    const copy = document.createElement('span')
-    const name = document.createElement('span')
-    name.textContent = entry.displayName
-    const providerSub = document.createElement('small')
-    providerSub.textContent = entry.providerName
-    copy.append(name, providerSub)
-    const check = document.createElement('span')
-    check.textContent = selected ? '✓' : ''
-    button.append(copy, check)
-    button.addEventListener('click', () => {
-      closeModelMenu({ focusComposer: true })
-      if (selected || busy) return
-      applyConfiguredModelChoice(entry)
-    })
-    row.appendChild(button)
-    els.modelMenuList.appendChild(row)
+  // With no search, recently used models get their own group above the full
+  // list (which still contains them); a search shows one flat result list.
+  const recent = query ? [] : pickRecentEntries(available, recentModels)
+  const appendSection = label => {
+    const heading = document.createElement('div')
+    heading.className = 'model-menu-section'
+    heading.setAttribute('role', 'presentation')
+    heading.textContent = label
+    els.modelMenuList.appendChild(heading)
   }
+  if (recent.length > 0) {
+    appendSection('Recent')
+    for (const entry of recent) appendModelMenuRow(entry, activeBaseUrl, activeBaseId, true)
+    appendSection('All models')
+  }
+  for (const entry of models.slice(0, 100)) appendModelMenuRow(entry, activeBaseUrl, activeBaseId)
   renderModelEffortControl()
+}
+
+/**
+ * @param {ReturnType<typeof usableModelsAcrossProviders>[number]} entry
+ * @param {string} activeBaseUrl
+ * @param {string} activeBaseId
+ * @param {boolean} [recent] row belongs to the Recent group
+ */
+function appendModelMenuRow(entry, activeBaseUrl, activeBaseId, recent = false) {
+  const selected = entry.provider.baseUrl === activeBaseUrl && modelIdOf(entry.model.id) === activeBaseId
+
+  const row = document.createElement('div')
+  row.className = 'model-menu-row'
+  row.classList.toggle('selected', selected)
+  row.classList.toggle('recent', recent)
+  row.dataset.modelId = entry.model.id
+  row.dataset.providerUrl = entry.provider.baseUrl
+
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'model-menu-item'
+  button.title = `${entry.displayName} · ${entry.providerName}`
+  button.setAttribute('role', 'option')
+  button.setAttribute('aria-selected', String(selected))
+  const copy = document.createElement('span')
+  const name = document.createElement('span')
+  name.textContent = entry.displayName
+  const providerSub = document.createElement('small')
+  providerSub.textContent = entry.providerName
+  copy.append(name, providerSub)
+  const check = document.createElement('span')
+  check.textContent = selected ? '✓' : ''
+  button.append(copy, check)
+  button.addEventListener('click', () => {
+    closeModelMenu({ focusComposer: true })
+    if (selected || busy) return
+    applyConfiguredModelChoice(entry)
+  })
+  row.appendChild(button)
+  els.modelMenuList.appendChild(row)
 }
 
 /* ------------------------------------------------------------------ */
@@ -2256,6 +2270,7 @@ function handleLlmConfigured(frame) {
   if (!els.modelMenu.classList.contains('hidden')) renderModelMenu()
   renderLifetimeUsage()
   if (frame.ok === true) {
+    noteRecentModel()
     if (configuredCreds?.baseUrl && configuredCreds?.apiKey) {
       lastConfiguredKeyByBaseUrl.set(configuredCreds.baseUrl, configuredCreds.apiKey)
     }
@@ -2287,9 +2302,9 @@ function handleLlmConfigured(frame) {
 
 /**
  * Signature of the configure request still awaiting `llm.configured`. A single
- * toggle can ask twice (Nitro plus a model refresh), and the duplicate frame
+ * toggle can ask twice (model change plus a refresh), and the duplicate frame
  * used to re-run the whole configure path (2026-12-02: two
- * `llm.configure.request` events and two resume warnings on one Nitro toggle).
+ * `llm.configure.request` events and two resume warnings on one toggle).
  */
 let inFlightLlmConfig = null
 
@@ -2372,11 +2387,11 @@ function renderLifetimeUsage() {
     if (resolved.estimated && resolved.costUsd > 0) {
       els.settingsUsageCost.title = `Estimated from token counts using current model rates: $${resolved.costUsd.toFixed(6)} USD`
     } else if (resolved.costUsd > 0) {
-      els.settingsUsageCost.title = `Estimated total cost: $${resolved.costUsd.toFixed(6)} USD`
+      els.settingsUsageCost.title = `Total cost: $${resolved.costUsd.toFixed(6)} USD`
     } else if (usage.totalTokens > 0 && !resolved.hasRates) {
       els.settingsUsageCost.title = 'Select or load a model with pricing to estimate token cost'
     } else {
-      els.settingsUsageCost.title = 'Estimated total cost: $0.00 USD'
+      els.settingsUsageCost.title = 'Total cost: $0.00 USD'
     }
   }
   if (els.settingsUsageRatio) {
@@ -3517,13 +3532,16 @@ function startTurn(text, attachments = [], options = {}) {
   turnHead.append(summary, diaryPill)
   const steps = document.createElement('div')
   steps.className = 'agent-turn-steps'
-  const planModel = options.marathon === true ? createPlanPanelModel() : null
-  const planRoot = options.marathon === true ? document.createElement('div') : null
+  const initialPlanItems = Array.isArray(options.initialPlan?.items)
+    ? options.initialPlan.items
+    : (options.marathon === true && marathonState.plan && Array.isArray(marathonState.plan.items) ? marathonState.plan.items : null)
+  const planModel = (options.marathon === true || initialPlanItems !== null) ? createPlanPanelModel() : null
+  const planRoot = planModel ? document.createElement('div') : null
   if (planRoot) {
-    // M2: a carried plan renders at the start of the turn from the mirrored
-    // marathon.state.plan; live plan activities then update it as usual.
-    if (planModel && marathonState.plan && Array.isArray(marathonState.plan.items)) {
-      planModel.update(marathonState.plan.items)
+    // M2: a carried plan (or mid-turn reconnect plan) renders at the start of
+    // the turn; live plan activities then update it as usual.
+    if (planModel && initialPlanItems !== null) {
+      planModel.update(initialPlanItems)
     }
     els.planDock.replaceChildren(planRoot)
     els.planDock.hidden = true
@@ -3786,6 +3804,10 @@ function pushActivity(kind, label, text, options = {}) {
   textEl.textContent = String(text ?? '')
   entry.append(kindEl, textEl)
   const created = { entry, kindEl, textEl, kind, durationEl: null }
+  if (kind === 'error') {
+    const help = errorHelp(text)
+    if (help) appendErrorHelp(entry, help)
+  }
   if (Number.isFinite(options.durationMs)) setEntryDuration(created, options.durationMs)
   activityContainer().appendChild(entry)
   if (options.glide === true && !reducedMotion.matches) {
@@ -3800,6 +3822,31 @@ function pushActivity(kind, label, text, options = {}) {
   els.activityLatest.title = String(latest ?? '')
   scrollActivity()
   return created
+}
+
+/** Plain-language recovery actions under an error row; they only open existing UI. */
+function appendErrorHelp(entry, help) {
+  const box = document.createElement('div')
+  box.className = 'act-help'
+  const title = document.createElement('div')
+  title.className = 'act-help-title'
+  title.textContent = help.title
+  const detail = document.createElement('div')
+  detail.className = 'act-help-detail'
+  detail.textContent = help.detail
+  box.append(title, detail)
+  for (const action of help.actions) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'act-help-action'
+    button.textContent = action.label
+    button.addEventListener('click', () => {
+      if (action.id === 'settings') openSettings()
+      else if (action.id === 'model') openModelMenu()
+    })
+    box.append(button)
+  }
+  entry.append(box)
 }
 
 /** @param {{entry: HTMLElement, durationEl: HTMLElement | null}} created @param {number} ms */
@@ -4095,7 +4142,19 @@ function handleActivity(frame) {
   switch (frame.kind) {
     case 'plan': {
       const turn = currentTurn
-      const update = turn?.planModel?.update(frame.items)
+      if (!turn) return
+      let update
+      if (turn.planModel && turn.planRoot) {
+        update = turn.planModel.update(frame.items)
+      } else {
+        const model = createPlanPanelModel()
+        update = model.update(frame.items)
+        if (!update.accepted || !update.state.visible) return
+        turn.planModel = model
+        turn.planRoot = document.createElement('div')
+        els.planDock.replaceChildren(turn.planRoot)
+        els.planDock.hidden = true
+      }
       if (!update?.accepted) return
       renderTurnPlan(turn)
       const state = update.state
@@ -4249,7 +4308,10 @@ function handleFrame(frame) {
       manualUpdateSupported = frame.manualUpdate === true
       dshState = frame.dsh?.state ?? 'unknown'
       if (typeof frame.companion === 'string') companionVersion = frame.companion
-      if (frame.llm && typeof frame.llm === 'object') llmState = { ...llmState, ...frame.llm }
+      if (frame.llm && typeof frame.llm === 'object') {
+        llmState = { ...llmState, ...frame.llm }
+        noteRecentModel()
+      }
       if (frame.credentials && typeof frame.credentials === 'object') credentialState = { ...credentialState, ...frame.credentials }
       renderProviders()
       renderComposerModel()
@@ -4821,6 +4883,7 @@ function startForeignTurn(prompt, options = {}) {
     originLabel: prompt.label,
     origin: prompt.origin,
     marathon: prompt.marathon ?? marathonState.enabled,
+    initialPlan: prompt.plan ?? null,
     preserveWatch: options.preserveWatch === true,
   })
   setActivityPhase('Working…', 'busy')
@@ -5156,6 +5219,7 @@ async function handleBrowserCommand(frame) {
     sendBrowserResult(frame.id, false, undefined, {
       code,
       message,
+      ...(typeof error?.attempted === 'boolean' ? { attempted: error.attempted } : {}),
       ...(typeof error?.mutationPossible === 'boolean' ? { mutationPossible: error.mutationPossible } : {}),
     })
   } finally {
@@ -5830,6 +5894,9 @@ function steerQueuedMessage(id) {
   stopTurn()
 }
 
+/** Sent prompts for terminal-style Up/Down recall in the composer. */
+const promptHistory = createPromptHistory()
+
 function sendMessage() {
   stopDictation()
   // Sending an exact `/command` runs it even when the palette was dismissed,
@@ -5898,6 +5965,7 @@ function sendMessage() {
       text,
       images: attachedImages,
     }
+    promptHistory.push(text)
     queuedMessages.push(item)
     clearComposerDraft()
     renderQueuedMessages()
@@ -5910,6 +5978,7 @@ function sendMessage() {
     }, 'info')
     return
   }
+  promptHistory.push(text)
   if (dispatchMessage({ id: '', text, images })) {
     clearComposerDraft()
   }
@@ -7230,33 +7299,6 @@ els.modelEffortToggle?.addEventListener('click', () => {
   modelEffortOpen = !modelEffortOpen
   syncModelEffortPanelVisibility()
 })
-if (els.composerNitro) {
-  els.composerNitro.addEventListener('click', () => {
-    if (busy || !canToggleNitro(llmState.model)) return
-    closeModelMenu()
-    const currentId = llmState.model.id
-    const baseId = stripNitroSuffix(currentId)
-    const nextModel = isNitroModelId(currentId) ? baseId : `${baseId}:nitro`
-    const provider = appliedProvider()
-    if (!provider) {
-      toast('Add a provider in Settings before changing routing')
-      return
-    }
-    const activeManual = provider.manualModels?.find(item => item.id === currentId || (baseId && item.id === baseId))
-    const needsKey = lastConfiguredKeyByBaseUrl.get(provider.baseUrl) !== provider.apiKey
-      || !credentialState.configured
-    sendLlmConfigure({
-      baseUrl: provider.baseUrl,
-      model: nextModel,
-      remember: true,
-      reasoningEffort: llmState.reasoningEffort ?? settings.reasoningEffort ?? 'auto',
-      ...(needsKey ? { apiKey: provider.apiKey } : {}),
-      ...(activeManual || llmState.model?.manual
-        ? { manual: true, displayName: activeManual?.name ?? llmState.model?.name }
-        : {}),
-    })
-  })
-}
 els.modelSearch.addEventListener('input', renderModelMenu)
 els.modelSearch.addEventListener('keydown', event => {
   if (event.key === 'Enter') {
@@ -7416,6 +7458,24 @@ els.input.addEventListener('keydown', event => {
       event.stopPropagation()
       closeSlashMenu()
       return
+    }
+  }
+  // Terminal-style recall: only at the start/end of the draft (or when empty),
+  // so ordinary multi-line caret movement is untouched.
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+    && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    const value = els.input.value
+    const atStart = els.input.selectionStart === 0 && els.input.selectionEnd === 0
+    const atEnd = els.input.selectionStart === value.length && els.input.selectionEnd === value.length
+    if (value.length === 0 || atStart || atEnd) {
+      const recalled = event.key === 'ArrowUp' ? promptHistory.previous(value) : promptHistory.next()
+      if (recalled !== undefined) {
+        event.preventDefault()
+        els.input.value = recalled
+        const caret = event.key === 'ArrowUp' ? 0 : recalled.length
+        els.input.setSelectionRange?.(caret, caret)
+        return
+      }
     }
   }
   if (event.key === 'Enter' && !event.shiftKey) {

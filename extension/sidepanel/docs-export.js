@@ -36,7 +36,7 @@ export function docsTabId(value) {
 
 export function docsExportUrl(value, format = 'html') {
   const id = docsDocumentId(value)
-  if (!id || !['html', 'txt'].includes(format)) return undefined
+  if (!id || !['html', 'txt', 'md'].includes(format)) return undefined
   const tab = docsTabId(value)
   return `https://docs.google.com/document/d/${id}/export?format=${format}${tab ? `&tab=${encodeURIComponent(tab)}` : ''}`
 }

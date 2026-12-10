@@ -127,7 +127,7 @@ export const REPORTED_LABELS = Object.freeze(['done', 'partial', 'blocked'])
 /**
  * The two `turn.end.error` strings the companion writes when a turn ended
  * having executed nothing (companion/session-controller.mjs, dead-turn path).
- * Kept in sync by companion/test/analyze-failures.test.mjs.
+ * Kept in sync by companion/test/scripts/analyze-failures.test.mjs.
  */
 export const DEAD_TURN_ERRORS = Object.freeze({
   empty: 'Model returned an empty reply; nothing was executed',

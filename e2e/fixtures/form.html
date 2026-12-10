@@ -75,6 +75,42 @@
     </div>
   </div>
 
+  <div class="row" id="plain-input-fixtures">
+    <label class="field-label" for="keyup-url">Keyup URL</label>
+    <input id="keyup-url" type="text" aria-label="Keyup URL" />
+    <button id="keyup-submit" type="button" disabled>Keyup enabled submit</button>
+
+    <label class="field-label" for="unit-width">Unit width</label>
+    <input id="unit-width" type="text" value="378 px" aria-label="Unit width" />
+
+    <label class="field-label" for="native-date">Native date</label>
+    <input id="native-date" type="date" aria-label="Native date" />
+
+    <label class="field-label" for="native-time">Native time</label>
+    <input id="native-time" type="time" aria-label="Native time" />
+
+    <label class="field-label" for="native-month">Native month</label>
+    <input id="native-month" type="month" aria-label="Native month" />
+
+    <label class="field-label" for="native-datetime">Native datetime</label>
+    <input id="native-datetime" type="datetime-local" aria-label="Native datetime" />
+
+    <label class="field-label" for="native-select">Native select</label>
+    <select id="native-select" aria-label="Native select">
+      <option value="alpha">Alpha</option>
+      <option value="beta">Beta</option>
+    </select>
+
+    <label class="field-label" for="number-append">Number append</label>
+    <input id="number-append" type="number" value="12" aria-label="Number append" />
+
+    <label class="field-label" for="masked-combobox">Masked combobox</label>
+    <input id="masked-combobox" type="text" role="combobox" aria-label="Masked combobox" />
+
+    <label class="field-label" for="rejecting-input">Rejecting input</label>
+    <input id="rejecting-input" type="text" aria-label="Rejecting input" />
+  </div>
+
   <p><a id="second-link" href="second.html">Go to second page</a></p>
 
   <div id="result">result: (none)</div>
@@ -115,6 +151,30 @@
       const pass = String(data.get('pass') ?? '')
       document.getElementById('result').textContent = `result: name=${name} notes=${notes} pass=${pass.length}chars`
       record(`submit name=${name}`)
+    })
+
+    const keyupUrl = document.getElementById('keyup-url')
+    const keyupSubmit = document.getElementById('keyup-submit')
+    keyupUrl.addEventListener('keyup', () => {
+      keyupSubmit.disabled = !/^https:\/\/[^\s]+\.png$/.test(keyupUrl.value)
+    })
+    keyupSubmit.addEventListener('click', () => {
+      document.getElementById('result').textContent = 'keyup submit enabled and clicked'
+    })
+
+    const unitWidth = document.getElementById('unit-width')
+    unitWidth.addEventListener('focus', () => {
+      setTimeout(() => {
+        unitWidth.value = unitWidth.value.replace(/\s*px$/, '')
+        unitWidth.setSelectionRange(unitWidth.value.length, unitWidth.value.length)
+      }, 40)
+    })
+
+    document.getElementById('masked-combobox').addEventListener('keydown', event => {
+      if (event.key === '2') event.preventDefault()
+    })
+    document.getElementById('rejecting-input').addEventListener('input', event => {
+      event.currentTarget.value = ''
     })
 
     const delay = Number(new URLSearchParams(location.search).get('late')) || 900

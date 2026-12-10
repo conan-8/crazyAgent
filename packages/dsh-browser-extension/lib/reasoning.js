@@ -13,7 +13,7 @@
  * Prompt classification remains local, deterministic, and free.
  */
 
-const VIEW_BLOCK = /<current_view\b[^>]*\/>|<(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)(?:\s[^>]*)?>[\s\S]*?<\/(?:current_view|current_time|marathon_mode|confirm_mode|docs_mode|user_diary|session_rules)>/giu
+const VIEW_BLOCK = /<current_view\b[^>]*\/>|<(?:current_view|current_time|marathon_mode|marathon_off|confirm_mode|docs_mode|user_diary|session_rules)(?:\s[^>]*)?>[\s\S]*?<\/(?:current_view|current_time|marathon_mode|marathon_off|confirm_mode|docs_mode|user_diary|session_rules)>/giu
 const HAS_USER_CONFIRM_TAG = /<user_confirmation\b[^>]*\/?>/iu
 const USER_CONFIRM_TAG = /<user_confirmation\b[^>]*\/?>/giu
 
