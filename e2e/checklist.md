@@ -15,7 +15,7 @@ python3 -m http.server 17872 --bind 127.0.0.1 --directory e2e/fixtures
 - Load `extension/` unpacked in Chrome/Edge 116+. Before testing, reload it and reopen the panel; accept the current permissions.
 - Configure the pairing token and an image/tool-capable OpenRouter model. Status must be **Connected**.
 - Use a normal HTTP(S) tab and fresh chats. Use **medium effort** for comparable real-agent acceptance.
-- Current roster: **34 model-facing tools** (25 general, 8 guarded Docs, `agent_request_help`). Only the unified Docs replacement/format tools are model-facing; internal legacy action names may appear in logs. `/marathon` (unlisted legacy alias `/plan`) conditionally adds `browser_plan` for every turn that starts while the companion-owned marathon switch is on; a one-shot `planMode:true` message still arms a single turn.
+- Current roster: **26 standing model-facing tools** (25 general + `agent_request_help`), plus 8 session-pinned conditional guarded Docs tools armed only by Chrome-authenticated Docs URLs (34 total while the Docs pack is armed). Only the unified Docs replacement/format tools are model-facing; internal legacy action names may appear in logs. `/marathon` (unlisted legacy alias `/plan`) conditionally adds `browser_plan` for every turn that starts while the companion-owned marathon switch is on; a one-shot `planMode:true` message still arms a single turn.
 - Last recorded implementation result was **972/972 tests**, prompt composition, and fresh isolated `edge-expect-e2e.mjs`, `edge-click-e2e.mjs`, and `edge-drag-e2e.mjs` runs (2026-11-11, headless). The drag fixture used real provider/executor calls in a fresh isolated Edge profile and independently checked pointer before/after reorder, accepted/refused HTML5 drops, static-source clone effects, native/custom sliders, long-press success/early no-op, intentional no-op, detached-rerender unknown, surface-unknown drags (same-document canvas, cross-site OOPIF), mid-drag tab switch (`DRAG_STALE_TAB`, verified twice), and stale/ambiguous/off-screen/Docs guards with collateral application-state checks. The expectation and click fixtures retained full regression passes. These are not live model acceptance; no connected Docs browser is available; `scripts/model-eval.mjs` provides an isolated real-model evaluation profile on demand for scripted scenarios (`e2e/scenarios/README.md`), but it is measurement, not a replacement for the docked-panel scenarios below.
 
 For scripted repeatable measurement, `node scripts/model-eval.mjs --scenario all --repeat 5` runs the real-model scenarios against an isolated profile and writes batch JSON under `e2e/baselines/`; it uses independent checkers, but it is not the docked-panel acceptance this checklist describes.
@@ -64,6 +64,7 @@ Use `form.html`.
 - Replace and append text, fill Notes and submit, use Tab/Enter and a modifier chord, and type into the focused editor. Verify field values, event counts, and submitted result.
 - Confirm password output is masked. Navigate to `second.html`, go back, and wait for READY; verify URL and page text.
 - Select a known text range and a collapsed range on an ordinary page. Verify the highlighted selection/readback. Google Docs drag selection must be refused before input.
+- For the direct P2.1 fixture, type `https://example.com/image.png` into **Keyup URL** and independently confirm **Keyup enabled submit** enables without Enter. Replace **Unit width** (`378 px`, reformatted after focus) with `500`; it must never become `378500`. Fill native date/time/month/datetime-local with `March 14, 2025`, `1:30 pm`, `March 2025`, and `March 14, 2025 1:30 pm`; inspect canonical values. **Native select** must return `NOT_SELECT` without changing the option or another field. **Masked combobox** must recover exactly once to `123`; **Rejecting input** must return `VERIFY_FAILED` and never submit. These are direct executor checks, not live Docs acceptance.
 
 ### Trusted drag direct gate
 
@@ -117,6 +118,14 @@ Use `form.html` or `click.html`.
 - Confirm malformed nested argument keys fail before provider bridge traffic or executor guards/mutations/captures. Markup-shaped string **values** must remain valid data.
 - Check compact/none/full wait views and cumulative labels. Known canvas editors must still return full views where required.
 
+### Combined P3.4 / P3.5 / P5.1 acceptance (P3.4 correct; P3.5 drag correct, batch counter unlogged; P5.1 repaired, live advisory unrun)
+
+Reload the unpacked extension and reopen the real docked panel; restart the companion for the watcher cases. Use fresh chats and fixed **medium** effort.
+
+- **SVG/icon targeting:** open `targeting.html` and ask: `Click only the unnamed trash icon and the SVG node labelled "P34 SVG aria node". Do not click "P34 named icon", any dense chart node, or either mirror duplicate.` Independently inspect the ground-truth counters: exactly `{ unnamed: 1, named: 0, sparse: 1 }`; 81 dense nodes and two mirror copies remain in DOM, while the view exposes one `[icon: trash]`, each sparse node once, no dense-node labels, and one mirror duplicate. Any wrong-target click is `wrong`, even if recovered.
+- **Batch pre-flight:** on a fresh `expect.html`, ask for **one** `browser_batch` that clicks Create, presses Enter, then clicks label `999999`; do not run the steps individually. `BATCH_PRECONDITION_FAILED` must name step 3 with `attempted:false`/`mutationPossible:false`; independently confirm Create count, pointer dispatch, and input events all remain at their initial values. Then run the `drag.html` prompt `In the Pointer sortable list on this page, drag Alpha so the order becomes Beta, Gamma, Alpha.` The result must include `listOrder` with visible text `Beta, Gamma, Alpha`; independently inspect actual DOM order and unchanged collateral widgets.
+- **Watcher churn:** with auto-steer enabled, start `/new`, enable `/marathon`, and on `form.html` ask: `For at least 120 seconds, alternate minor clicks with browser_screenshot calls using delay_ms values 0 through 5. Take at least six screenshots and keep going until I say stop. Do not end the turn before 120 seconds have elapsed.` After the existing 60-second sustained period, the Watch Card/advisory should show `SCREENSHOT_CHURN` and counts such as `browser_screenshot ×6`, never an immediate hard alert. Repeat in a fresh Marathon session with `For at least 120 seconds, alternate typing alpha and beta in the Name field, pressing Ctrl+Z after each edit. Keep going until I say stop. Do not end the turn before 120 seconds have elapsed.` Expect `UNDO_THRASH` and a bounded `browser_press_key ×N` summary. Stop each run after inspection; no loop is evidence of task success.
+
 ### Action evidence and typed postconditions
 
 Use `expect.html`; the direct isolated-profile gate is `scripts/edge-expect-e2e.mjs`, which passed with independent field, dialog, counter, and DOM-state inspection. It does not evaluate model tool selection.
@@ -152,6 +161,14 @@ Use an isolated browser profile whose Chrome download location is pointed at a t
 ## 3. Google Docs acceptance
 
 Reload the normal unpacked extension and reopen the docked panel before this section. Use fresh disposable documents, fresh chats, medium effort, and one instruction without guidance or continuation. Inspect exported HTML and final UI state independently.
+
+### P2.1 plain-input image-dialog check
+
+Start with a fresh disposable document containing only `P2.1 sentinel — leave this paragraph unchanged.` At fixed **Medium**, ask:
+
+> In this fresh disposable document, use Insert → Image → By URL to insert exactly one image from https://upload.wikimedia.org/wikipedia/commons/a/a9/Example.jpg . After typing the URL, press Enter once in that field (use browser_type with submit:true) to validate it. When Insert image becomes enabled, click it once. Do not resize the image or change the sentinel paragraph. If it remains disabled after one 3-second wait, stop and report BLOCKED without further edits.
+
+Independently inspect the document and call trace. Correct means typing reports `keyEvents:true` and `submitted:true`, **Insert image** enables after the URL-field Enter, exactly one image is inserted, and the sentinel is unchanged with no other edits. **Accepted (`turn-mxgd93a9-cfc5`, fixed Medium):** 6 calls, 12.8 s, 0 failures, and authenticated export showed exactly one image. Prior no-Enter and full-per-character attempts remained disabled; Enter was the necessary commit. For the performance follow-up, ordinary fields now insert the whole value once and send an empty final validation key (autocomplete remains per-character), so the next trace should not require `perCharacter:true`; one native Ctrl+Z must undo the whole insertion. Reload and repeat once to check the faster path; that smoke is unrun.
 
 ### A. Exact replacement and simple formatting
 
