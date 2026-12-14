@@ -388,6 +388,45 @@ export function createOsClipboard(io = {}) {
     throw new Error(`Unsupported OS clipboard backend: ${backend}`)
   }
 
+  async function stageText(text) {
+    if (!backend) throw new Error('No supported OS clipboard tool is available')
+    if (typeof text !== 'string' || text.length === 0) {
+      throw new Error('OS clipboard text staging requires non-empty text')
+    }
+    const buf = Buffer.from(text, 'utf8')
+    if (buf.length > OS_CLIPBOARD_MAX_BYTES) {
+      throw new Error(`OS clipboard text exceeds the ${OS_CLIPBOARD_MAX_BYTES}-byte limit`)
+    }
+    if (backend === 'wayland') {
+      const holder = await stageForegroundHolder(spawnFn, 'wl-copy', ['--foreground', '--type', 'text/plain;charset=utf-8'], buf, env, settleMs)
+      return { backend, release: holder.release }
+    }
+    if (backend === 'xclip') {
+      await writeDetachedSpawn(spawnFn, 'xclip', ['-selection', 'clipboard', '-t', 'UTF8_STRING', '-i'], buf, env)
+      return { backend, release: () => {} }
+    }
+    if (backend === 'macos') {
+      await writeDetachedSpawn(spawnFn, 'pbcopy', [], buf, env)
+      return { backend, release: () => {} }
+    }
+    if (backend === 'windows') {
+      const dir = await mkdtempFn(join(tmpdir(), 'crazyagent-clip-'))
+      const file = join(dir, 'text.txt')
+      const ps = defaultHasCommand('powershell.exe', env, platform) ? 'powershell.exe' : 'powershell'
+      try {
+        await writeFileFn(file, buf, { mode: 0o600 })
+        await runExecFile(execFileFn, ps, [
+          '-NoProfile', '-NonInteractive', '-STA', '-Command',
+          'Set-Clipboard -Value ([System.IO.File]::ReadAllText($env:CRAZYAGENT_CLIP_TEXT, [System.Text.Encoding]::UTF8))',
+        ], { env: { ...env, CRAZYAGENT_CLIP_TEXT: file }, timeout: 5_000 })
+      } finally {
+        await rmFn(dir, { recursive: true, force: true }).catch(() => {})
+      }
+      return { backend, release: () => {} }
+    }
+    throw new Error(`Unsupported OS clipboard backend: ${backend}`)
+  }
+
   async function restore(snapshot, staged) {
     try { staged?.release?.() } catch {}
     if (!backend || !snapshot || snapshot.kind === 'unsupported') return false
@@ -437,6 +476,7 @@ export function createOsClipboard(io = {}) {
     preserve,
     stagePng,
     stageHtml,
+    stageText,
     restore,
   }
 }

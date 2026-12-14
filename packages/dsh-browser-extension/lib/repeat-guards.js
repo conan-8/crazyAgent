@@ -19,10 +19,10 @@ const EVIDENCE_STATES = new Set(['changed', 'unchanged', 'unknown'])
 const ACTION_STATUSES = new Set([
   'changed', 'unchanged', 'unknown', 'completed', 'already_applied', 'applied',
   'verified', 'unverified', 'unattempted', 'partial', 'failed', 'font_missing',
-  'replaced_text', 'removed_text', 'renamed', 'selected',
+  'replaced_text', 'removed_text', 'renamed', 'selected', 'not_found',
 ])
 const FAILED_STATUSES = new Set(['partial', 'failed', 'font_missing'])
-const OK_STATUSES = new Set(['completed', 'already_applied', 'applied', 'verified', 'replaced_text', 'removed_text', 'renamed', 'selected'])
+const OK_STATUSES = new Set(['completed', 'already_applied', 'applied', 'verified', 'replaced_text', 'removed_text', 'renamed', 'selected', 'not_found'])
 const FACT_KEYS = new Set(['attempted', 'ok', 'mutationPossible', 'observed', 'status', 'code', 'moved'])
 const EVIDENCE_MAX_STEPS = 200
 
@@ -73,9 +73,9 @@ export function browserResultEvidence(result) {
       if (Object.hasOwn(outcome, key)) out[key] = outcome[key]
       else if (Object.hasOwn(raw, key)) out[key] = raw[key]
     }
-    const status = raw.docs?.status ?? raw.table?.status ?? raw.drag?.status ?? raw.roleClick?.status ?? outcome.status ?? raw.status
+    const status = raw.docs?.status ?? raw.sheets?.status ?? raw.google?.status ?? raw.table?.status ?? raw.drag?.status ?? raw.roleClick?.status ?? outcome.status ?? raw.status
     if (status !== undefined) out.status = status
-    const code = raw.refused?.code ?? raw.error?.code ?? outcome.error?.code ?? raw.docs?.failure?.code ?? raw.table?.failure?.code ?? raw.roleClick?.failure?.code ?? raw.code
+    const code = raw.refused?.code ?? raw.error?.code ?? outcome.error?.code ?? raw.docs?.failure?.code ?? raw.sheets?.failure?.code ?? raw.google?.failure?.code ?? raw.table?.failure?.code ?? raw.roleClick?.failure?.code ?? raw.code
     if (code !== undefined) out.code = code
     if (raw.refused !== undefined) out.ok = false
     if (raw.batch?.ok !== undefined) out.ok = raw.batch.ok
@@ -90,7 +90,7 @@ export function browserResultEvidence(result) {
     return out
   }
   const evidence = { version: 1, action: facts(result) }
-  const steps = result?.actions ?? result?.docs?.results ?? result?.table?.results ?? result?.points
+  const steps = result?.actions ?? result?.docs?.results ?? result?.sheets?.results ?? result?.table?.results ?? result?.points
   if (steps !== undefined) {
     // Do not truncate: dropping a failed/unknown tail could manufacture progress.
     evidence.steps = Array.isArray(steps) && steps.length <= EVIDENCE_MAX_STEPS ? steps.map(facts) : null
@@ -144,7 +144,10 @@ function canonicalJson(value) {
  * `browser_screenshot {"detail":"fast"}` was refused at the third repeat while
  * the agent was verifying a Google Docs rename it had no other way to see.
  */
-const OBSERVATION_TOOLS = new Set(['browser_screenshot', 'browser_read_text', 'browser_docs_read', 'browser_tabs', 'browser_places', 'browser_wait_for', 'browser_downloads'])
+const OBSERVATION_TOOLS = new Set([
+  'browser_screenshot', 'browser_read_text', 'browser_docs_read', 'browser_sheets_read',
+  'browser_tabs', 'browser_places', 'browser_wait_for', 'browser_downloads',
+])
 
 /**
  * Unmodified keys that only move focus, dismiss a surface, or move a caret.

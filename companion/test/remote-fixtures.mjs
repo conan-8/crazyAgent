@@ -128,8 +128,21 @@ export function fakeBridge() {
       this.turnSeeds.push({ id, seed: options.planSeed ?? null })
     },
     docsModes: [],
+    sheetsModes: [],
+    slidesModes: [],
     setDocsMode(enabled) {
       this.docsModes.push(enabled === true)
+    },
+    setSheetsMode(enabled) {
+      this.sheetsModes.push(enabled === true)
+    },
+    setSlidesMode(enabled) {
+      this.slidesModes.push(enabled === true)
+    },
+    setWorkspaceModes({ docsMode, sheetsMode, slidesMode } = {}) {
+      if (docsMode !== undefined) this.setDocsMode(docsMode)
+      if (sheetsMode !== undefined) this.setSheetsMode(sheetsMode)
+      if (slidesMode !== undefined) this.setSlidesMode(slidesMode)
     },
     async requestUi(command) {
       this.requests.push(command)

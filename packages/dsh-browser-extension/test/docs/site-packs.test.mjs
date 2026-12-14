@@ -1,13 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-test('sitePacksForUrl recognizes only real Google Docs document URLs', async () => {
+test('sitePacksForUrl recognizes real Google Docs, Sheets, and Slides URLs', async () => {
   const { sitePacksForUrl } = await import('../../lib/site-packs.js')
-  assert.deepEqual(sitePacksForUrl('https://docs.google.com/document/d/abc123/edit?tab=t.0'), ['docs'])
-  assert.deepEqual(sitePacksForUrl('https://docs.google.com/document/u/0/d/abc123/edit'), ['docs'])
+  assert.deepEqual(sitePacksForUrl('https://docs.google.com/document/d/abc123/edit?tab=t.0'), ['google_workspace', 'docs'])
+  assert.deepEqual(sitePacksForUrl('https://docs.google.com/document/u/0/d/abc123/edit'), ['google_workspace', 'docs'])
+  assert.deepEqual(sitePacksForUrl('https://docs.google.com/spreadsheets/d/abc123/edit?gid=0#gid=0'), ['google_workspace', 'sheets'])
+  assert.deepEqual(sitePacksForUrl('https://docs.google.com/spreadsheets/u/1/d/abc123/edit'), ['google_workspace', 'sheets'])
+  assert.deepEqual(sitePacksForUrl('https://docs.google.com/presentation/d/abc123/edit'), ['google_workspace', 'slides'])
   for (const url of [
     'https://docs.google.com/document',
-    'https://docs.google.com/spreadsheets/d/abc123/edit',
+    'https://docs.google.com/spreadsheets/',
+    'https://docs.google.com/presentation/',
     'https://evil.test/document/d/abc123/edit',
     'http://docs.google.com/document/d/abc123/edit',
     'not a url https://docs.google.com/document/d/abc123/edit',

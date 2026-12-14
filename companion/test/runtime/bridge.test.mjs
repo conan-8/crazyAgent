@@ -949,4 +949,8 @@ test('turn context carries Docs tool arming independently of Docs guidance', asy
   bridge.setTurnId(undefined)
   const cleared = await tools.messages.next(message => message.type === 'turn.context')
   assert.deepEqual(cleared, { v: 1, type: 'turn.context', turnId: null, prompt: '' })
+
+  bridge.setTurnId('turn-sheets-tools', { userPrompt: 'edit B5', sheetsMode: true, slidesMode: true })
+  const sheetsCtx = await tools.messages.next(message => message.type === 'turn.context')
+  assert.deepEqual(sheetsCtx, { v: 1, type: 'turn.context', turnId: 'turn-sheets-tools', prompt: 'edit B5', sheetsMode: true, slidesMode: true })
 })

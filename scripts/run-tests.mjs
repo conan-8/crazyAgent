@@ -64,6 +64,14 @@ export const SUITES = Object.freeze({
       'packages/dsh-browser-extension/test/docs/**/*.test.mjs',
     ]),
   }),
+  sheets: Object.freeze({
+    kind: 'domain',
+    description: 'Google Sheets & shared Google Workspace executor, CSV/XLSX parser, site-pack, and provider tool tests',
+    patterns: Object.freeze([
+      'extension/test/sheets/**/*.test.mjs',
+      'packages/dsh-browser-extension/test/sheets/**/*.test.mjs',
+    ]),
+  }),
   targeting: Object.freeze({
     kind: 'domain',
     description: 'DOM/canvas targeting, labels, views, deltas, batch/expectation, and non-Docs actions',

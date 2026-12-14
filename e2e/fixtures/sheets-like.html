@@ -1,0 +1,1131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Untitled spreadsheet - Google Sheets</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #f8f9fa; color: #202124; }
+    #chrome { display: flex; flex-direction: column; height: 100%; }
+    #header { display: flex; align-items: center; gap: 12px; padding: 6px 14px; background: #fff; border-bottom: 1px solid #dadce0; }
+    input[aria-label="Rename"] { font-size: 15px; font-weight: 500; border: 1px solid transparent; padding: 4px 8px; border-radius: 4px; width: 220px; }
+    input[aria-label="Rename"]:focus { outline: none; border-color: #1a73e8; background: #fff; }
+    .docs-save-indicator-caption { font-size: 12px; color: #5f6368; min-width: 110px; }
+    #docs-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 4px 12px; background: #edf2fa; border-bottom: 1px solid #dadce0; }
+    #docs-toolbar button, #docs-toolbar [role="button"] { padding: 4px 7px; font-size: 12px; background: #fff; border: 1px solid #dadce0; border-radius: 4px; cursor: pointer; }
+    #docs-toolbar [aria-pressed="true"], #docs-toolbar .goog-toolbar-button-checked { background: #d3e3fd; border-color: #1a73e8; font-weight: 700; }
+    #docs-toolbar input[aria-label="Font size"] { width: 42px; padding: 3px 5px; font-size: 12px; border: 1px solid #dadce0; border-radius: 4px; }
+    #menus-search-wrap { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+    #menus-search-wrap input { width: 170px; padding: 3px 7px; border: 1px solid #1a73e8; border-radius: 4px; font-size: 12px; }
+    #formula-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; background: #fff; border-bottom: 1px solid #dadce0; }
+    #t-name-box { width: 96px; padding: 4px 8px; border: 1px solid #dadce0; border-radius: 3px; font-size: 13px; }
+    #t-formula-bar-input { flex: 1; border: 1px solid #dadce0; border-radius: 3px; background: #fff; min-height: 28px; display: flex; align-items: center; padding: 3px 8px; }
+    #t-formula-bar-input .cell-input { width: 100%; min-height: 20px; outline: none; font-size: 13px; white-space: pre-wrap; }
+    #grid-wrap { flex: 1; padding: 12px 14px; overflow: auto; outline: none; }
+    table { border-collapse: collapse; background: #fff; }
+    th, td { border: 1px solid #e0e0e0; min-width: 96px; height: 28px; padding: 3px 6px; font-size: 13px; vertical-align: top; white-space: pre-wrap; }
+    th { background: #f1f3f4; font-weight: 500; text-align: center; }
+    td.selected { outline: 2px solid #1a73e8; background: #e8f0fe; }
+    td.protected { background: #fce8e6; }
+    #footer { position: relative; display: flex; align-items: center; gap: 6px; padding: 6px 14px; background: #f1f3f4; border-top: 1px solid #dadce0; }
+    .docs-sheet-add-button { padding: 5px 9px; border: 1px solid #dadce0; border-radius: 4px; background: #fff; cursor: pointer; font-weight: 700; }
+    .docs-sheet-tab { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #dadce0; border-radius: 4px; background: #fff; cursor: pointer; font-size: 13px; user-select: none; }
+    .docs-sheet-active-tab { background: #e8f0fe; border-color: #1a73e8; color: #1967d2; font-weight: 600; }
+    .docs-sheet-tab-dropdown { border: 0; background: transparent; cursor: pointer; font-size: 11px; padding: 0 2px; color: #5f6368; }
+    button[aria-label="All Sheets"] { padding: 5px 10px; border: 1px solid #dadce0; border-radius: 4px; background: #fff; cursor: pointer; }
+    [role="menu"], .docs-material-colorpalette-body { position: fixed; left: 24px; top: 82px; background: #fff; border: 1px solid #dadce0; border-radius: 4px; box-shadow: 0 4px 12px rgba(0,0,0,.15); padding: 6px; min-width: 170px; z-index: 60; }
+    #all-sheets-menu { top: auto; bottom: 44px; left: 14px; }
+    [role="menuitem"], [role="menuitemcheckbox"] { padding: 6px 12px; cursor: pointer; font-size: 13px; display: block; }
+    [role="menuitem"]:hover, [role="menuitemcheckbox"]:hover { background: #f1f3f4; }
+    .color-grid { display: flex; gap: 4px; margin-bottom: 6px; }
+    .color-swatch { width: 20px; height: 20px; border: 1px solid #dadce0; cursor: pointer; padding: 0; }
+    [role="alertdialog"], [role="dialog"] { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #fff; border: 1px solid #dadce0; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.22); padding: 18px 22px; min-width: 340px; z-index: 50; }
+    [role="alertdialog"] h2, [role="dialog"] h2 { margin: 0 0 8px; font-size: 16px; }
+    [role="alertdialog"] p, [role="dialog"] p { margin: 0 0 12px; font-size: 13px; color: #3c4043; }
+    [role="alertdialog"] button, [role="dialog"] button { padding: 6px 14px; background: #1a73e8; color: #fff; border: 0; border-radius: 4px; cursor: pointer; margin-right: 6px; }
+    [role="alertdialog"] button.sec, [role="dialog"] button.sec { background: #e8eaed; color: #202124; }
+    .dlg-row { margin-bottom: 8px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .dlg-row input, .dlg-row select { flex: 1; padding: 4px 6px; border: 1px solid #dadce0; border-radius: 4px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<div id="chrome" tabindex="-1">
+  <div id="header">
+    <input id="rename-input" type="text" role="textbox" aria-label="Rename" value="Untitled spreadsheet">
+    <span id="save-caption" class="docs-save-indicator-caption">Saved to Drive</span>
+  </div>
+  <div id="docs-toolbar" role="toolbar" aria-label="Formatting toolbar">
+    <button id="tb-bold" type="button" aria-label="Bold" aria-pressed="false">B</button>
+    <button id="tb-italic" type="button" aria-label="Italic" aria-pressed="false">I</button>
+    <button id="tb-strike" type="button" aria-label="Strikethrough" aria-pressed="false">S</button>
+    <button id="tb-underline" type="button" aria-label="Underline" aria-pressed="false">U</button>
+    <button id="tb-font" type="button" aria-label="Font">Arial ▾</button>
+    <input id="tb-font-size" type="text" aria-label="Font size" value="10">
+    <button id="tb-color" type="button" aria-label="Text color">A</button>
+    <button id="tb-fill" type="button" aria-label="Fill color">Fill</button>
+    <button id="tb-borders" type="button" aria-label="Borders">Borders</button>
+    <button id="tb-merge" type="button" aria-label="Merge cells">Merge</button>
+    <button id="tb-align" type="button" aria-label="Horizontal align">Align ▾</button>
+    <button id="tb-valign" type="button" aria-label="Vertical align">Valign ▾</button>
+    <button id="tb-wrap" type="button" aria-label="Text wrapping">Wrap ▾</button>
+    <button id="tb-numfmt" type="button" aria-label="More formats">123 ▾</button>
+    <div id="menus-search-wrap" role="combobox" aria-label="Menus" hidden>
+      <input id="menus-search-input" type="text" aria-label="Menus search input" placeholder="Menus">
+    </div>
+  </div>
+  <div id="formula-row">
+    <input id="t-name-box" type="text" role="textbox" aria-label="Name box" value="A1">
+    <div id="t-formula-bar-input">
+      <div class="cell-input" role="textbox" contenteditable="true" aria-label="Formula bar"></div>
+    </div>
+  </div>
+  <div id="grid-wrap" tabindex="0" aria-label="Spreadsheet grid">
+    <table id="grid"></table>
+  </div>
+  <div id="footer">
+    <button id="add-sheet-btn" class="docs-sheet-add-button" type="button" aria-label="Add sheet">+</button>
+    <button id="all-sheets-btn" type="button" aria-label="All Sheets">All Sheets</button>
+    <div id="tab-strip" style="display:flex;gap:6px;"></div>
+  </div>
+</div>
+
+<div id="all-sheets-menu" class="goog-menu" role="menu" hidden></div>
+<div id="context-menu" class="goog-menu" role="menu" hidden></div>
+<div id="color-menu" class="docs-material-colorpalette-body" hidden>
+  <button id="color-reset" type="button" aria-label="Reset">Reset</button>
+  <div class="color-grid">
+    <button class="color-swatch" type="button" aria-label="#000000" data-color="#000000" style="background:#000000"></button>
+    <button class="color-swatch" type="button" aria-label="#ffffff" data-color="#ffffff" style="background:#ffffff"></button>
+    <button class="color-swatch" type="button" aria-label="#1f4e79" data-color="#1f4e79" style="background:#1f4e79"></button>
+    <button class="color-swatch" type="button" aria-label="#d9ead3" data-color="#d9ead3" style="background:#d9ead3"></button>
+    <button class="color-swatch" type="button" aria-label="#ea4335" data-color="#ea4335" style="background:#ea4335"></button>
+  </div>
+  <button id="color-custom-btn" type="button" aria-label="Add custom color">Add custom color</button>
+</div>
+
+<div id="color-dialog" role="dialog" aria-modal="true" hidden>
+  <h2>Custom color</h2>
+  <div class="dlg-row"><label>Hex <input id="gm3-hex" type="text" aria-label="Hex"></label></div>
+  <div class="dlg-row">
+    <input id="gm3-hue" type="text" aria-label="Hue" value="0" style="width:45px">
+    <input id="gm3-r" type="text" aria-label="R" value="0" style="width:45px">
+    <input id="gm3-g" type="text" aria-label="G" value="0" style="width:45px">
+    <input id="gm3-b" type="text" aria-label="B" value="0" style="width:45px">
+  </div>
+  <button id="gm3-save" type="button">Save</button>
+  <button id="gm3-cancel" class="sec" type="button">Cancel</button>
+</div>
+
+<div id="numfmt-dialog" role="dialog" aria-modal="true" hidden>
+  <h2>Custom number format</h2>
+  <div class="dlg-row"><input id="numfmt-input" type="text" aria-label="Number format pattern"></div>
+  <button id="numfmt-apply" type="button">Apply</button>
+  <button id="numfmt-cancel" class="sec" type="button">Cancel</button>
+</div>
+
+<div id="resize-dialog" role="dialog" aria-modal="true" hidden>
+  <h2 id="resize-title">Resize row</h2>
+  <div class="dlg-row"><label><input id="resize-specify" type="radio" name="rmode" checked> Specify height/width</label></div>
+  <div class="dlg-row"><input id="resize-input" type="text" aria-label="Pixels"></div>
+  <button id="resize-ok" type="button">OK</button>
+  <button id="resize-cancel" class="sec" type="button">Cancel</button>
+</div>
+
+<div id="fr-dialog" role="dialog" hidden>
+  <h2>Find and replace</h2>
+  <div class="dlg-row">Find <input id="fr-find" type="text" aria-label="Find"></div>
+  <div class="dlg-row">Replace with <input id="fr-replace" type="text" aria-label="Replace with"></div>
+  <div class="dlg-row">Search <button id="fr-scope" type="button" role="combobox" class="sec">This sheet</button></div>
+  <div id="fr-range-row" class="dlg-row" hidden>Specific range <input id="fr-range" type="text" aria-label="Specific range"></div>
+  <div class="dlg-row">
+    <label><input id="fr-case" type="checkbox"> Match case</label>
+    <label><input id="fr-entire" type="checkbox"> Match entire cell contents</label>
+    <label><input id="fr-formulas" type="checkbox"> Also search within formulas</label>
+  </div>
+  <div id="fr-count" class="waffle-find-replace-count" style="font-size:12px;margin-bottom:8px;">0 of 0</div>
+  <button id="fr-btn-find" type="button">Find</button>
+  <button id="fr-btn-replace" type="button">Replace</button>
+  <button id="fr-btn-replace-all" type="button">Replace all</button>
+  <button id="fr-btn-done" class="sec" type="button">Done</button>
+</div>
+
+<div id="modal" role="alertdialog" aria-modal="true" hidden>
+  <h2 id="modal-title"></h2>
+  <p id="modal-msg"></p>
+  <button id="modal-cancel" class="sec" type="button" hidden>Cancel</button>
+  <button id="modal-ok" type="button">OK</button>
+</div>
+
+<script>
+(() => {
+  const SHEETS = [
+    { name: 'Sheet1', gid: '0', stripVisible: true, cells: {}, styles: {}, merges: { 'C5': 'C5:D6', 'D5': 'C5:D6', 'C6': 'C5:D6', 'D6': 'C5:D6' }, mergeList: ['C5:D6'], frozen: { rows: 0, columns: 0 }, rowHeights: {}, colWidths: {}, protectedCells: new Set(['D1']) },
+    { name: 'Summary', gid: '12345', stripVisible: true, cells: {}, styles: {}, merges: {}, mergeList: [], frozen: { rows: 0, columns: 0 }, rowHeights: {}, colWidths: {}, protectedCells: new Set() },
+    { name: 'Archive', gid: '67890', stripVisible: false, cells: {}, styles: {}, merges: {}, mergeList: [], frozen: { rows: 0, columns: 0 }, rowHeights: {}, colWidths: {}, protectedCells: new Set() },
+  ]
+  let currentSheet = SHEETS[0]
+  let selection = { anchor: 'A1', range: 'A1', kind: 'cell', c1: 1, r1: 1, c2: 1, r2: 1 }
+  let activeColorAttr = 'fill'
+  let pendingBorderStyle = 'thin'
+  let pendingBorderColor = '#000000'
+  let pendingDeleteSheet = null
+  let resizeMode = null
+  let renamingTab = null
+  let frMatches = []
+  window.__ctrlAOutsideFormulaBar = 0
+
+  const renameEl = document.getElementById('rename-input')
+  const saveEl = document.getElementById('save-caption')
+  const nameBoxEl = document.getElementById('t-name-box')
+  const barEl = document.querySelector('#t-formula-bar-input .cell-input')
+  const gridWrapEl = document.getElementById('grid-wrap')
+  const gridEl = document.getElementById('grid')
+  const tabStripEl = document.getElementById('tab-strip')
+  const addSheetBtn = document.getElementById('add-sheet-btn')
+  const allSheetsBtn = document.getElementById('all-sheets-btn')
+  const allSheetsMenuEl = document.getElementById('all-sheets-menu')
+  const ctxMenuEl = document.getElementById('context-menu')
+  const colorMenuEl = document.getElementById('color-menu')
+  const colorDialogEl = document.getElementById('color-dialog')
+  const gm3Hex = document.getElementById('gm3-hex')
+  const gm3R = document.getElementById('gm3-r')
+  const gm3G = document.getElementById('gm3-g')
+  const gm3B = document.getElementById('gm3-b')
+  const numfmtDialogEl = document.getElementById('numfmt-dialog')
+  const numfmtInput = document.getElementById('numfmt-input')
+  const resizeDialogEl = document.getElementById('resize-dialog')
+  const resizeInput = document.getElementById('resize-input')
+  const frDialogEl = document.getElementById('fr-dialog')
+  const frFindEl = document.getElementById('fr-find')
+  const frReplaceEl = document.getElementById('fr-replace')
+  const frScopeEl = document.getElementById('fr-scope')
+  const frRangeRow = document.getElementById('fr-range-row')
+  const frRangeEl = document.getElementById('fr-range')
+  const frCaseEl = document.getElementById('fr-case')
+  const frEntireEl = document.getElementById('fr-entire')
+  const frFormulasEl = document.getElementById('fr-formulas')
+  const frCountEl = document.getElementById('fr-count')
+  const menusSearchWrap = document.getElementById('menus-search-wrap')
+  const menusSearchInput = document.getElementById('menus-search-input')
+  const modalEl = document.getElementById('modal')
+  const modalTitleEl = document.getElementById('modal-title')
+  const modalMsgEl = document.getElementById('modal-msg')
+  const modalOkEl = document.getElementById('modal-ok')
+  const modalCancelEl = document.getElementById('modal-cancel')
+
+  if (!location.hash) location.hash = '#gid=0'
+
+  const colIndex = letters => {
+    let n = 0
+    for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64)
+    return n
+  }
+  const indexToCol = idx => {
+    let n = idx
+    let s = ''
+    while (n > 0) {
+      s = String.fromCharCode(65 + ((n - 1) % 26)) + s
+      n = Math.floor((n - 1) / 26)
+    }
+    return s
+  }
+  const parseA1 = raw => {
+    const m = /^([A-Za-z]{1,3})([1-9][0-9]*)$/u.exec(String(raw ?? '').trim())
+    if (!m) return null
+    const col = m[1].toUpperCase()
+    const colNum = colIndex(col)
+    const row = Number(m[2])
+    if (colNum > 26 || row > 50) return null
+    return { cell: `${col}${row}`, col, colNum, row }
+  }
+  const parseTarget = raw => {
+    const s = String(raw ?? '').trim().toUpperCase()
+    const rr = /^(\d+):(\d+)$/u.exec(s)
+    if (rr) {
+      const r1 = Number(rr[1]), r2 = Number(rr[2])
+      if (r1 < 1 || r2 < 1 || r1 > 50 || r2 > 50) return null
+      return { anchor: `A${Math.min(r1, r2)}`, range: `${Math.min(r1, r2)}:${Math.max(r1, r2)}`, kind: 'row_range', c1: 1, c2: 5, r1: Math.min(r1, r2), r2: Math.max(r1, r2) }
+    }
+    const cr = /^([A-Z]+):([A-Z]+)$/u.exec(s)
+    if (cr) {
+      const c1 = colIndex(cr[1]), c2 = colIndex(cr[2])
+      if (c1 < 1 || c2 < 1 || c1 > 26 || c2 > 26) return null
+      return { anchor: `${cr[1]}1`, range: `${cr[1]}:${cr[2]}`, kind: 'col_range', c1: Math.min(c1, c2), c2: Math.max(c1, c2), r1: 1, r2: 12 }
+    }
+    const colon = s.indexOf(':')
+    if (colon < 0) {
+      const p = parseA1(s)
+      if (!p) return null
+      return { anchor: p.cell, range: p.cell, kind: 'cell', c1: p.colNum, c2: p.colNum, r1: p.row, r2: p.row }
+    }
+    const p1 = parseA1(s.slice(0, colon)), p2 = parseA1(s.slice(colon + 1))
+    if (!p1 || !p2) return null
+    return {
+      anchor: `${indexToCol(Math.min(p1.colNum, p2.colNum))}${Math.min(p1.row, p2.row)}`,
+      range: `${p1.cell}:${p2.cell}`,
+      kind: 'range',
+      c1: Math.min(p1.colNum, p2.colNum),
+      c2: Math.max(p1.colNum, p2.colNum),
+      r1: Math.min(p1.row, p2.row),
+      r2: Math.max(p1.row, p2.row),
+    }
+  }
+  const selectedRefs = () => {
+    const out = []
+    for (let r = selection.r1; r <= selection.r2; r += 1) {
+      for (let c = selection.c1; c <= selection.c2; c += 1) {
+        out.push(`${indexToCol(c)}${r}`)
+      }
+    }
+    return out
+  }
+  const styleCells = mutator => {
+    for (const ref of selectedRefs()) {
+      const prev = currentSheet.styles[ref] ?? {}
+      const next = typeof mutator === 'function' ? { ...prev, ...mutator(prev, ref) } : { ...prev, ...mutator }
+      currentSheet.styles[ref] = next
+    }
+    updateToolbarStates()
+    renderGrid()
+    void syncServer()
+  }
+
+  const evalCell = (sheet, cell, depth = 0) => {
+    if (depth > 8) return '#REF!'
+    const raw = sheet.cells[cell] ?? ''
+    if (raw.startsWith("'")) return raw.slice(1)
+    if (!raw.startsWith('=')) return raw
+    const sumMatch = /^=SUM\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)$/iu.exec(raw.trim())
+    if (sumMatch) {
+      const c1 = colIndex(sumMatch[1].toUpperCase()), r1 = Number(sumMatch[2])
+      const c2 = colIndex(sumMatch[3].toUpperCase()), r2 = Number(sumMatch[4])
+      let total = 0
+      for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r += 1) {
+        for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c += 1) {
+          const v = Number(evalCell(sheet, `${indexToCol(c)}${r}`, depth + 1) || 0)
+          if (Number.isFinite(v)) total += v
+        }
+      }
+      return String(total)
+    }
+    if (raw.trim() === '=1/0') return '#DIV/0!'
+    return raw
+  }
+
+  const readBarText = () => {
+    const walk = node => {
+      if (node.nodeType === 3) return node.nodeValue ?? ''
+      if (node.nodeType !== 1) return ''
+      if (node.tagName === 'BR') return '\n'
+      return [...node.childNodes].map(walk).join('')
+    }
+    return walk(barEl).replace(/\r\n?/gu, '\n')
+  }
+  const writeBarText = text => {
+    barEl.innerHTML = ''
+    const parts = String(text ?? '').split('\n')
+    parts.forEach((part, idx) => {
+      if (part.length > 0) barEl.appendChild(document.createTextNode(part))
+      if (idx < parts.length - 1) barEl.appendChild(document.createElement('br'))
+    })
+  }
+
+  const closeAllMenus = () => {
+    allSheetsMenuEl.hidden = true
+    ctxMenuEl.hidden = true
+    colorMenuEl.hidden = true
+  }
+
+  const openMenu = (items, left = 40, top = 84) => {
+    closeAllMenus()
+    ctxMenuEl.style.left = `${left}px`
+    ctxMenuEl.style.top = `${top}px`
+    ctxMenuEl.style.bottom = 'auto'
+    ctxMenuEl.innerHTML = ''
+    for (const item of items) {
+      const el = document.createElement('div')
+      el.setAttribute('role', item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem')
+      if (item.checked !== undefined) el.setAttribute('aria-checked', item.checked ? 'true' : 'false')
+      el.textContent = item.label
+      el.addEventListener('click', () => {
+        ctxMenuEl.hidden = true
+        item.onClick()
+      })
+      ctxMenuEl.appendChild(el)
+    }
+    ctxMenuEl.hidden = false
+  }
+
+  const updateToolbarStates = () => {
+    const s = currentSheet.styles[selection.anchor] ?? {}
+    document.getElementById('tb-bold').setAttribute('aria-pressed', s.bold ? 'true' : 'false')
+    document.getElementById('tb-italic').setAttribute('aria-pressed', s.italic ? 'true' : 'false')
+    document.getElementById('tb-strike').setAttribute('aria-pressed', s.strikethrough ? 'true' : 'false')
+    document.getElementById('tb-underline').setAttribute('aria-pressed', s.underline ? 'true' : 'false')
+    document.getElementById('tb-font-size').value = String(s.fontSize ?? 10)
+  }
+
+  const renderTabs = () => {
+    tabStripEl.innerHTML = ''
+    for (const sheet of SHEETS) {
+      if (!sheet.stripVisible && sheet !== currentSheet) continue
+      const tabEl = document.createElement('div')
+      tabEl.className = 'docs-sheet-tab' + (sheet === currentSheet ? ' docs-sheet-active-tab' : '')
+      tabEl.setAttribute('role', 'tab')
+      tabEl.setAttribute('aria-selected', sheet === currentSheet ? 'true' : 'false')
+      if (renamingTab === sheet) {
+        const inp = document.createElement('input')
+        inp.className = 'docs-sheet-rename-input'
+        inp.value = sheet.name
+        inp.addEventListener('keydown', e => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            sheet.name = inp.value.trim() || sheet.name
+            renamingTab = null
+            renderTabs()
+            void syncServer()
+          } else if (e.key === 'Escape') {
+            renamingTab = null
+            renderTabs()
+          }
+        })
+        tabEl.appendChild(inp)
+        tabStripEl.appendChild(tabEl)
+        setTimeout(() => inp.focus(), 0)
+        continue
+      }
+      const nameEl = document.createElement('span')
+      nameEl.className = 'docs-sheet-tab-name'
+      nameEl.textContent = sheet.name
+      tabEl.appendChild(nameEl)
+      const dropBtn = document.createElement('button')
+      dropBtn.type = 'button'
+      dropBtn.className = 'docs-sheet-tab-dropdown'
+      dropBtn.setAttribute('aria-label', `${sheet.name} menu`)
+      dropBtn.textContent = '▾'
+      dropBtn.addEventListener('click', e => {
+        e.stopPropagation()
+        openMenu([
+          { label: 'Rename', onClick: () => { renamingTab = sheet; renderTabs() } },
+          {
+            label: 'Duplicate',
+            onClick: () => {
+              const copy = {
+                ...JSON.parse(JSON.stringify({ ...sheet, protectedCells: [...sheet.protectedCells] })),
+                name: `Copy of ${sheet.name}`,
+                gid: String(Math.floor(20000 + Math.random() * 70000)),
+                stripVisible: true,
+                protectedCells: new Set(sheet.protectedCells),
+              }
+              SHEETS.push(copy)
+              selectSheet(copy)
+            },
+          },
+          {
+            label: 'Delete',
+            onClick: () => {
+              pendingDeleteSheet = sheet
+              modalCancelEl.hidden = false
+              openModal('Heads up!', 'Are you sure you want to delete this sheet?')
+            },
+          },
+        ], 120, 420)
+      })
+      tabEl.appendChild(dropBtn)
+      tabEl.addEventListener('click', () => selectSheet(sheet))
+      tabStripEl.appendChild(tabEl)
+    }
+    allSheetsMenuEl.innerHTML = ''
+    for (const sheet of SHEETS) {
+      const item = document.createElement('div')
+      item.setAttribute('role', 'menuitem')
+      item.textContent = sheet.name
+      item.addEventListener('click', () => {
+        allSheetsMenuEl.hidden = true
+        selectSheet(sheet)
+      })
+      allSheetsMenuEl.appendChild(item)
+    }
+  }
+
+  const renderGrid = () => {
+    const cols = ['A', 'B', 'C', 'D', 'E']
+    const rows = 10
+    const boxVal = selection.kind === 'cell' ? (currentSheet.merges[selection.anchor] ?? selection.anchor) : selection.range
+    nameBoxEl.value = boxVal
+    if (document.activeElement !== barEl) writeBarText(currentSheet.cells[selection.anchor] ?? '')
+    let html = '<thead><tr><th></th>' + cols.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>'
+    for (let r = 1; r <= rows; r += 1) {
+      html += `<tr><th>${r}</th>`
+      for (const c of cols) {
+        const ref = `${c}${r}`
+        const disp = evalCell(currentSheet, ref)
+        const cls = [ref === selection.anchor ? 'selected' : '', currentSheet.protectedCells.has(ref) ? 'protected' : ''].filter(Boolean).join(' ')
+        html += `<td data-cell="${ref}" class="${cls}">${disp.replace(/&/gu, '&amp;').replace(/</gu, '&lt;')}</td>`
+      }
+      html += '</tr>'
+    }
+    html += '</tbody>'
+    gridEl.innerHTML = html
+  }
+
+  const syncServer = async () => {
+    saveEl.textContent = 'Saving...'
+    const payload = {
+      title: renameEl.value,
+      activeGid: currentSheet.gid,
+      sheets: SHEETS.map(s => {
+        const display = {}
+        for (const ref of Object.keys(s.cells)) display[ref] = evalCell(s, ref)
+        return {
+          name: s.name,
+          gid: s.gid,
+          raw: s.cells,
+          display,
+          styles: s.styles,
+          merges: s.mergeList,
+          frozen: s.frozen,
+          rowHeights: s.rowHeights,
+          colWidths: s.colWidths,
+        }
+      }),
+    }
+    try {
+      await fetch('/_state', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    } finally {
+      saveEl.textContent = 'Saved to Drive'
+    }
+  }
+
+  const selectSheet = sheet => {
+    currentSheet = sheet
+    selection = { anchor: 'A1', range: 'A1', kind: 'cell', c1: 1, r1: 1, c2: 1, r2: 1 }
+    location.hash = `#gid=${sheet.gid}`
+    updateToolbarStates()
+    renderTabs()
+    renderGrid()
+    void syncServer()
+  }
+
+  const openModal = (title, msg) => {
+    modalTitleEl.textContent = title
+    modalMsgEl.textContent = msg
+    modalEl.hidden = false
+  }
+  modalCancelEl.addEventListener('click', () => {
+    pendingDeleteSheet = null
+    modalCancelEl.hidden = true
+    modalEl.hidden = true
+    gridWrapEl.focus()
+  })
+  modalOkEl.addEventListener('click', () => {
+    modalEl.hidden = true
+    modalCancelEl.hidden = true
+    if (pendingDeleteSheet) {
+      const idx = SHEETS.indexOf(pendingDeleteSheet)
+      pendingDeleteSheet = null
+      if (idx >= 0 && SHEETS.length > 1) {
+        SHEETS.splice(idx, 1)
+        selectSheet(SHEETS[0])
+      }
+    }
+    gridWrapEl.focus()
+  })
+
+  renameEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      document.title = `${renameEl.value.trim()} - Google Sheets`
+      renameEl.blur()
+      gridWrapEl.focus()
+    }
+  })
+
+  nameBoxEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      const parsed = parseTarget(nameBoxEl.value)
+      if (!parsed) {
+        nameBoxEl.blur()
+        openModal('Invalid range', 'The cell reference you entered is not valid or out of bounds.')
+        return
+      }
+      if (parsed.kind === 'cell' && currentSheet.merges[parsed.anchor]) {
+        const m = parseTarget(currentSheet.merges[parsed.anchor])
+        selection = { ...m, range: currentSheet.merges[parsed.anchor], kind: 'cell' }
+      } else {
+        selection = parsed
+      }
+      nameBoxEl.blur()
+      gridWrapEl.focus()
+      updateToolbarStates()
+      renderGrid()
+    }
+  })
+
+  barEl.addEventListener('focus', () => { barEl.setAttribute('role', 'combobox') })
+  barEl.addEventListener('input', () => { barEl.setAttribute('role', readBarText().startsWith('=') ? 'combobox' : 'textbox') })
+  barEl.addEventListener('blur', () => { barEl.setAttribute('role', 'textbox') })
+
+  barEl.addEventListener('keydown', e => {
+    if (e.altKey && e.key === 'Enter') {
+      e.preventDefault()
+      document.execCommand('insertLineBreak')
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      barEl.blur()
+      gridWrapEl.focus()
+      renderGrid()
+      return
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault()
+      if (currentSheet.protectedCells.has(selection.anchor)) {
+        barEl.blur()
+        renderGrid()
+        openModal('Heads up!', "You're trying to edit part of this sheet that shouldn't be changed accidentally.")
+        return
+      }
+      const nextValue = readBarText()
+      if (nextValue === '') delete currentSheet.cells[selection.anchor]
+      else currentSheet.cells[selection.anchor] = nextValue
+      const p = parseA1(selection.anchor)
+      if (p) {
+        const nextAnchor = `${p.col}${p.row + 1}`
+        selection = parseTarget(nextAnchor) ?? selection
+      }
+      barEl.blur()
+      gridWrapEl.focus()
+      updateToolbarStates()
+      renderGrid()
+      void syncServer()
+    }
+  })
+
+  const parseTsv = text => {
+    const rows = []
+    let row = []
+    let field = ''
+    let inQ = false
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i]
+      if (inQ) {
+        if (ch === '"' && text[i + 1] === '"') { field += '"'; i += 1 }
+        else if (ch === '"') inQ = false
+        else field += ch
+      } else if (ch === '"' && field === '') inQ = true
+      else if (ch === '\t') { row.push(field); field = '' }
+      else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && text[i + 1] === '\n') i += 1
+        row.push(field); rows.push(row); row = []; field = ''
+      } else field += ch
+    }
+    if (field !== '' || row.length > 0) { row.push(field); rows.push(row) }
+    return rows
+  }
+
+  const applyTsvPaste = tsv => {
+    if (!tsv) return
+    const matrix = parseTsv(tsv)
+    const origin = parseA1(selection.anchor)
+    for (let r = 0; r < matrix.length; r += 1) {
+      for (let c = 0; c < matrix[r].length; c += 1) {
+        const ref = `${indexToCol(origin.colNum + c)}${origin.row + r}`
+        if (currentSheet.protectedCells.has(ref)) {
+          openModal('Heads up!', "You're trying to edit part of this sheet that shouldn't be changed accidentally.")
+          return
+        }
+        const v = matrix[r][c]
+        if (v === '') delete currentSheet.cells[ref]
+        else currentSheet.cells[ref] = v
+      }
+    }
+    renderGrid()
+    void syncServer()
+  }
+
+  document.addEventListener('paste', e => {
+    const active = document.activeElement
+    if (active === renameEl || active === nameBoxEl || active === barEl || barEl.contains(active)) return
+    const text = e.clipboardData?.getData('text/plain')
+    if (text) {
+      e.preventDefault()
+      window.__pastedViaNativeEvent = true
+      applyTsvPaste(text)
+    }
+  })
+
+  // Formatting toolbar controls.
+  document.getElementById('tb-bold').addEventListener('click', () => styleCells(s => ({ bold: !s.bold })))
+  document.getElementById('tb-italic').addEventListener('click', () => styleCells(s => ({ italic: !s.italic })))
+  document.getElementById('tb-strike').addEventListener('click', () => styleCells(s => ({ strikethrough: !s.strikethrough })))
+  document.getElementById('tb-underline').addEventListener('click', () => styleCells(s => ({ underline: !s.underline })))
+  document.getElementById('tb-font').addEventListener('click', () => {
+    openMenu(['Arial', 'Roboto', 'Georgia'].map(f => ({
+      label: f,
+      checked: (currentSheet.styles[selection.anchor]?.font ?? 'Arial') === f,
+      onClick: () => styleCells(() => ({ font: f })),
+    })), 160, 82)
+  })
+  const fontSizeInput = document.getElementById('tb-font-size')
+  fontSizeInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      const sz = Number(fontSizeInput.value)
+      if (Number.isFinite(sz) && sz >= 1) styleCells(() => ({ fontSize: sz }))
+      fontSizeInput.blur()
+      gridWrapEl.focus()
+    }
+  })
+
+  const openColorPalette = attr => {
+    closeAllMenus()
+    activeColorAttr = attr
+    colorMenuEl.style.left = attr === 'color' ? '260px' : '310px'
+    colorMenuEl.hidden = false
+  }
+  document.getElementById('tb-color').addEventListener('click', () => openColorPalette('color'))
+  document.getElementById('tb-fill').addEventListener('click', () => openColorPalette('fill'))
+  document.getElementById('color-reset').addEventListener('click', () => {
+    colorMenuEl.hidden = true
+    styleCells(() => ({ [activeColorAttr]: activeColorAttr === 'fill' ? 'none' : '#000000' }))
+  })
+  for (const sw of document.querySelectorAll('.color-swatch')) {
+    sw.addEventListener('click', () => {
+      const hex = sw.getAttribute('data-color')
+      colorMenuEl.hidden = true
+      if (activeColorAttr === 'border') pendingBorderColor = hex
+      else styleCells(() => ({ [activeColorAttr]: hex }))
+    })
+  }
+  document.getElementById('color-custom-btn').addEventListener('click', () => {
+    colorMenuEl.hidden = true
+    gm3Hex.value = '#000000'
+    gm3R.value = '0'; gm3G.value = '0'; gm3B.value = '0'
+    colorDialogEl.hidden = false
+  })
+  gm3Hex.addEventListener('input', () => {
+    const m = /^#?([0-9a-f]{6})$/iu.exec(gm3Hex.value.trim())
+    if (m) {
+      gm3R.value = String(parseInt(m[1].slice(0, 2), 16))
+      gm3G.value = String(parseInt(m[1].slice(2, 4), 16))
+      gm3B.value = String(parseInt(m[1].slice(4, 6), 16))
+    }
+  })
+  document.getElementById('gm3-save').addEventListener('click', () => {
+    const raw = gm3Hex.value.trim()
+    const hex = raw.startsWith('#') ? raw.toLowerCase() : `#${raw.toLowerCase()}`
+    colorDialogEl.hidden = true
+    styleCells(() => ({ [activeColorAttr]: hex }))
+  })
+  document.getElementById('gm3-cancel').addEventListener('click', () => { colorDialogEl.hidden = true })
+
+  document.getElementById('tb-align').addEventListener('click', () => {
+    openMenu(['Left', 'Center', 'Right'].map(a => ({ label: a, onClick: () => styleCells(() => ({ align: a.toLowerCase() })) })), 380, 82)
+  })
+  document.getElementById('tb-valign').addEventListener('click', () => {
+    openMenu(['Top', 'Middle', 'Bottom'].map(v => ({ label: v, onClick: () => styleCells(() => ({ valign: v === 'Middle' ? 'center' : v.toLowerCase() })) })), 420, 82)
+  })
+  document.getElementById('tb-wrap').addEventListener('click', () => {
+    openMenu(['Overflow', 'Wrap', 'Clip'].map(w => ({ label: w, onClick: () => styleCells(() => ({ wrap: w === 'Wrap' })) })), 460, 82)
+  })
+  document.getElementById('tb-numfmt').addEventListener('click', () => {
+    openMenu([
+      { label: 'Automatic', onClick: () => styleCells(() => ({ numFmt: undefined, numFmtId: 0 })) },
+      { label: 'Plain text', onClick: () => styleCells(() => ({ numFmt: '@', numFmtId: 49 })) },
+      { label: 'Number', onClick: () => styleCells(() => ({ numFmt: '#,##0.00', numFmtId: 2 })) },
+      { label: 'Percent', onClick: () => styleCells(() => ({ numFmt: '0.00%', numFmtId: 10 })) },
+      { label: 'Currency', onClick: () => styleCells(() => ({ numFmt: '$#,##0.00', numFmtId: 44 })) },
+      { label: 'Date', onClick: () => styleCells(() => ({ numFmt: 'yyyy-mm-dd', numFmtId: 14 })) },
+      { label: 'Custom number format', onClick: () => { numfmtInput.value = ''; numfmtDialogEl.hidden = false } },
+    ], 500, 82)
+  })
+  document.getElementById('numfmt-apply').addEventListener('click', () => {
+    const fmt = numfmtInput.value
+    numfmtDialogEl.hidden = true
+    styleCells(() => ({ numFmt: fmt, numFmtId: undefined }))
+  })
+  document.getElementById('numfmt-cancel').addEventListener('click', () => { numfmtDialogEl.hidden = true })
+
+  document.getElementById('tb-borders').addEventListener('click', () => {
+    const setBorders = sides => {
+      const styleObj = { style: pendingBorderStyle, color: pendingBorderColor }
+      styleCells((prev, ref) => {
+        const p = parseA1(ref)
+        const b = { ...(prev.borders ?? {}) }
+        if (sides === 'clear') return { ...prev, borders: {} }
+        if (sides === 'all' || (sides === 'outer' && p.row === selection.r1) || sides === 'top') b.top = styleObj
+        if (sides === 'all' || (sides === 'outer' && p.row === selection.r2) || sides === 'bottom') b.bottom = styleObj
+        if (sides === 'all' || (sides === 'outer' && p.colNum === selection.c1) || sides === 'left') b.left = styleObj
+        if (sides === 'all' || (sides === 'outer' && p.colNum === selection.c2) || sides === 'right') b.right = styleObj
+        return { ...prev, borders: b }
+      })
+    }
+    openMenu([
+      { label: 'All borders', onClick: () => setBorders('all') },
+      { label: 'Outer borders', onClick: () => setBorders('outer') },
+      { label: 'Top border', onClick: () => setBorders('top') },
+      { label: 'Bottom border', onClick: () => setBorders('bottom') },
+      { label: 'Left border', onClick: () => setBorders('left') },
+      { label: 'Right border', onClick: () => setBorders('right') },
+      { label: 'Clear borders', onClick: () => setBorders('clear') },
+    ], 340, 82)
+  })
+
+  document.getElementById('tb-merge').addEventListener('click', () => {
+    const commitMerges = ranges => {
+      for (const mRef of ranges) {
+        const mt = parseTarget(mRef)
+        if (!currentSheet.mergeList.includes(mRef)) currentSheet.mergeList.push(mRef)
+        for (let r = mt.r1; r <= mt.r2; r += 1) {
+          for (let c = mt.c1; c <= mt.c2; c += 1) {
+            const cell = `${indexToCol(c)}${r}`
+            currentSheet.merges[cell] = mRef
+            if (cell !== mt.anchor) delete currentSheet.cells[cell]
+          }
+        }
+      }
+      renderGrid()
+      void syncServer()
+    }
+    openMenu([
+      { label: 'Merge all', onClick: () => commitMerges([`${indexToCol(selection.c1)}${selection.r1}:${indexToCol(selection.c2)}${selection.r2}`]) },
+      {
+        label: 'Merge horizontally',
+        onClick: () => {
+          const out = []
+          for (let r = selection.r1; r <= selection.r2; r += 1) out.push(`${indexToCol(selection.c1)}${r}:${indexToCol(selection.c2)}${r}`)
+          commitMerges(out)
+        },
+      },
+      {
+        label: 'Merge vertically',
+        onClick: () => {
+          const out = []
+          for (let c = selection.c1; c <= selection.c2; c += 1) out.push(`${indexToCol(c)}${selection.r1}:${indexToCol(c)}${selection.r2}`)
+          commitMerges(out)
+        },
+      },
+      {
+        label: 'Unmerge',
+        onClick: () => {
+          currentSheet.mergeList = currentSheet.mergeList.filter(mRef => {
+            const mt = parseTarget(mRef)
+            const overlaps = !(mt.c2 < selection.c1 || selection.c2 < mt.c1 || mt.r2 < selection.r1 || selection.r2 < mt.r1)
+            if (overlaps) {
+              for (const k of Object.keys(currentSheet.merges)) {
+                if (currentSheet.merges[k] === mRef) delete currentSheet.merges[k]
+              }
+            }
+            return !overlaps
+          })
+          renderGrid()
+          void syncServer()
+        },
+      },
+    ], 360, 82)
+  })
+
+  // Alt+/ Menu search commands.
+  const runMenuQuery = query => {
+    const q = query.trim().toLowerCase()
+    const actions = []
+    if (q.includes('row') && q.includes('insert')) {
+      const cnt = selection.r2 - selection.r1 + 1
+      const plural = cnt === 1 ? 'row' : 'rows'
+      const dir = q.includes('below') ? 'below' : 'above'
+      const label = `Insert ${cnt} ${plural} ${dir}`
+      actions.push({
+        label,
+        onClick: () => {
+          const boundary = dir === 'below' ? selection.r1 + 1 : selection.r1
+          const next = {}
+          for (const [ref, v] of Object.entries(currentSheet.cells)) {
+            const p = parseA1(ref)
+            next[`${p.col}${p.row >= boundary ? p.row + cnt : p.row}`] = v
+          }
+          currentSheet.cells = next
+          renderGrid()
+          void syncServer()
+        },
+      })
+    }
+    if (q.includes('delete row')) {
+      const cnt = selection.r2 - selection.r1 + 1
+      actions.push({
+        label: 'Delete row',
+        onClick: () => {
+          const next = {}
+          for (const [ref, v] of Object.entries(currentSheet.cells)) {
+            const p = parseA1(ref)
+            if (p.row >= selection.r1 && p.row <= selection.r2) continue
+            next[`${p.col}${p.row > selection.r2 ? p.row - cnt : p.row}`] = v
+          }
+          currentSheet.cells = next
+          renderGrid()
+          void syncServer()
+        },
+      })
+    }
+    if (q.includes('resize row')) {
+      actions.push({
+        label: 'Resize row',
+        onClick: () => {
+          resizeMode = 'row'
+          document.getElementById('resize-title').textContent = 'Resize row'
+          resizeInput.value = '21'
+          resizeDialogEl.hidden = false
+        },
+      })
+    }
+    if (q.includes('column') && q.includes('insert')) {
+      const cnt = selection.c2 - selection.c1 + 1
+      const plural = cnt === 1 ? 'column' : 'columns'
+      const dir = q.includes('right') ? 'right' : 'left'
+      const label = `Insert ${cnt} ${plural} ${dir}`
+      actions.push({
+        label,
+        onClick: () => {
+          const boundary = dir === 'right' ? selection.c1 + 1 : selection.c1
+          const next = {}
+          for (const [ref, v] of Object.entries(currentSheet.cells)) {
+            const p = parseA1(ref)
+            next[`${indexToCol(p.colNum >= boundary ? p.colNum + cnt : p.colNum)}${p.row}`] = v
+          }
+          currentSheet.cells = next
+          renderGrid()
+          void syncServer()
+        },
+      })
+    }
+    if (q.includes('delete column')) {
+      const cnt = selection.c2 - selection.c1 + 1
+      actions.push({
+        label: 'Delete column',
+        onClick: () => {
+          const next = {}
+          for (const [ref, v] of Object.entries(currentSheet.cells)) {
+            const p = parseA1(ref)
+            if (p.colNum >= selection.c1 && p.colNum <= selection.c2) continue
+            next[`${indexToCol(p.colNum > selection.c2 ? p.colNum - cnt : p.colNum)}${p.row}`] = v
+          }
+          currentSheet.cells = next
+          renderGrid()
+          void syncServer()
+        },
+      })
+    }
+    if (q.includes('resize column')) {
+      actions.push({
+        label: 'Resize column',
+        onClick: () => {
+          resizeMode = 'column'
+          document.getElementById('resize-title').textContent = 'Resize column'
+          resizeInput.value = '100'
+          resizeDialogEl.hidden = false
+        },
+      })
+    }
+    if (q.includes('freeze')) {
+      if (q.includes('no rows')) actions.push({ label: 'No rows', onClick: () => { currentSheet.frozen.rows = 0; void syncServer() } })
+      else if (q.includes('1 row')) actions.push({ label: '1 row', onClick: () => { currentSheet.frozen.rows = 1; void syncServer() } })
+      else if (q.includes('2 rows')) actions.push({ label: '2 rows', onClick: () => { currentSheet.frozen.rows = 2; void syncServer() } })
+      else if (q.includes('up to row')) actions.push({ label: `Up to row ${selection.r1}`, onClick: () => { currentSheet.frozen.rows = selection.r1; void syncServer() } })
+      if (q.includes('no columns')) actions.push({ label: 'No columns', onClick: () => { currentSheet.frozen.columns = 0; void syncServer() } })
+      else if (q.includes('1 column')) actions.push({ label: '1 column', onClick: () => { currentSheet.frozen.columns = 1; void syncServer() } })
+      else if (q.includes('2 columns')) actions.push({ label: '2 columns', onClick: () => { currentSheet.frozen.columns = 2; void syncServer() } })
+      else if (q.includes('up to column')) actions.push({ label: `Up to column ${indexToCol(selection.c1)}`, onClick: () => { currentSheet.frozen.columns = selection.c1; void syncServer() } })
+    }
+    if (q.includes('find and replace')) {
+      actions.push({ label: 'Find and replace', onClick: () => openFindReplace() })
+    }
+    if (actions.length > 0) {
+      openMenu(actions.map(a => ({
+        label: a.label,
+        onClick: () => { menusSearchWrap.hidden = true; a.onClick() },
+      })), 650, 54)
+    }
+  }
+  menusSearchInput.addEventListener('input', () => runMenuQuery(menusSearchInput.value))
+  menusSearchInput.addEventListener('change', () => runMenuQuery(menusSearchInput.value))
+
+  document.getElementById('resize-ok').addEventListener('click', () => {
+    const px = Number(resizeInput.value)
+    resizeDialogEl.hidden = true
+    if (Number.isFinite(px) && px >= 2) {
+      if (resizeMode === 'row') {
+        for (let r = selection.r1; r <= selection.r2; r += 1) currentSheet.rowHeights[r] = px * 0.75
+      } else if (resizeMode === 'column') {
+        for (let c = selection.c1; c <= selection.c2; c += 1) currentSheet.colWidths[c] = px
+      }
+      void syncServer()
+    }
+  })
+  document.getElementById('resize-cancel').addEventListener('click', () => { resizeDialogEl.hidden = true })
+
+  // Add sheet
+  addSheetBtn.addEventListener('click', () => {
+    const nextGid = String(Math.floor(20000 + Math.random() * 70000))
+    const newSheet = {
+      name: `Sheet${SHEETS.length + 1}`,
+      gid: nextGid,
+      stripVisible: true,
+      cells: {},
+      styles: {},
+      merges: {},
+      mergeList: [],
+      frozen: { rows: 0, columns: 0 },
+      rowHeights: {},
+      colWidths: {},
+      protectedCells: new Set(),
+    }
+    SHEETS.push(newSheet)
+    selectSheet(newSheet)
+  })
+
+  // Find & Replace
+  const openFindReplace = () => {
+    frMatches = []
+    frCountEl.textContent = '0 of 0'
+    frRangeRow.hidden = frScopeEl.textContent.trim() !== 'Specific range'
+    frDialogEl.hidden = false
+  }
+  frScopeEl.addEventListener('click', () => {
+    openMenu(['This sheet', 'All sheets', 'Specific range'].map(opt => ({
+      label: opt,
+      onClick: () => {
+        frScopeEl.textContent = opt
+        frRangeRow.hidden = opt !== 'Specific range'
+      },
+    })), 580, 320)
+  })
+  const runFrFind = () => {
+    const findVal = frFindEl.value
+    const matchCase = frCaseEl.checked
+    const entire = frEntireEl.checked
+    const inFormulas = frFormulasEl.checked
+    const scope = frScopeEl.textContent.trim()
+    const targets = scope === 'All sheets' ? SHEETS : [currentSheet]
+    const needle = matchCase ? findVal : findVal.toLowerCase()
+    const sr = scope === 'Specific range' ? parseTarget(frRangeEl.value.split('!').at(-1)) : null
+    frMatches = []
+    for (const s of targets) {
+      for (const [ref, raw] of Object.entries(s.cells)) {
+        if (sr) {
+          const p = parseA1(ref)
+          if (!p || p.colNum < sr.c1 || p.colNum > sr.c2 || p.row < sr.r1 || p.row > sr.r2) continue
+        }
+        const hay = inFormulas || !raw.startsWith('=') ? raw : evalCell(s, ref)
+        const cmp = matchCase ? hay : hay.toLowerCase()
+        const hit = entire ? cmp === needle : cmp.includes(needle)
+        if (hit) frMatches.push({ sheet: s, ref })
+      }
+    }
+    frCountEl.textContent = frMatches.length > 0 ? `1 of ${frMatches.length}` : '0 of 0'
+  }
+  const applyFrMatches = all => {
+    const findVal = frFindEl.value
+    const replaceVal = frReplaceEl.value
+    const matchCase = frCaseEl.checked
+    const entire = frEntireEl.checked
+    const re = new RegExp(findVal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), matchCase ? 'gu' : 'giu')
+    const list = all ? frMatches : (frMatches[0] ? [frMatches[0]] : [])
+    for (const m of list) {
+      if (m.sheet.protectedCells.has(m.ref)) {
+        openModal('Heads up!', "You're trying to edit part of this sheet that shouldn't be changed accidentally.")
+        return
+      }
+      const cur = m.sheet.cells[m.ref] ?? ''
+      m.sheet.cells[m.ref] = entire ? replaceVal : cur.replace(re, () => replaceVal)
+    }
+    runFrFind()
+    renderGrid()
+    void syncServer()
+  }
+  document.getElementById('fr-btn-find').addEventListener('click', runFrFind)
+  document.getElementById('fr-btn-replace').addEventListener('click', () => applyFrMatches(false))
+  document.getElementById('fr-btn-replace-all').addEventListener('click', () => applyFrMatches(true))
+  document.getElementById('fr-btn-done').addEventListener('click', () => { frDialogEl.hidden = true })
+
+  document.addEventListener('keydown', async e => {
+    const active = document.activeElement
+    const inInput = active && (active.tagName === 'INPUT' || active === barEl || barEl.contains(active))
+    if (!inInput && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      window.__ctrlAOutsideFormulaBar += 1
+    }
+    if (e.altKey && e.key === '/') {
+      e.preventDefault()
+      menusSearchWrap.hidden = false
+      menusSearchInput.value = ''
+      menusSearchInput.focus()
+      return
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+      e.preventDefault()
+      openFindReplace()
+      return
+    }
+    if (e.key === 'Escape') {
+      closeAllMenus()
+      menusSearchWrap.hidden = true
+      colorDialogEl.hidden = true
+      numfmtDialogEl.hidden = true
+      resizeDialogEl.hidden = true
+      return
+    }
+    if (!inInput && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      // Fall back to test server clipboard only if native paste event does not deliver clipboardData.
+      setTimeout(async () => {
+        if (window.__pastedViaNativeEvent) {
+          window.__pastedViaNativeEvent = false
+          return
+        }
+        try {
+          const r = await fetch('/_test_clipboard')
+          const data = await r.json()
+          if (data.text) applyTsvPaste(data.text)
+        } catch {}
+      }, 30)
+      return
+    }
+    if (!inInput && e.key === 'Delete' && modalEl.hidden) {
+      e.preventDefault()
+      if (currentSheet.protectedCells.has(selection.anchor)) {
+        openModal('Heads up!', "You're trying to edit part of this sheet that shouldn't be changed accidentally.")
+        return
+      }
+      delete currentSheet.cells[selection.anchor]
+      renderGrid()
+      void syncServer()
+    }
+  })
+
+  allSheetsBtn.addEventListener('click', () => {
+    allSheetsMenuEl.hidden = !allSheetsMenuEl.hidden
+  })
+
+  window.__sheetState = () => ({
+    title: document.title,
+    selectedCell: selection.anchor,
+    activeSheet: currentSheet.name,
+    gid: currentSheet.gid,
+    ctrlAOutsideFormulaBar: window.__ctrlAOutsideFormulaBar,
+    raw: { ...currentSheet.cells },
+    sheets: SHEETS.map(s => ({ name: s.name, gid: s.gid, raw: { ...s.cells }, merges: s.mergeList, frozen: s.frozen })),
+  })
+
+  updateToolbarStates()
+  renderTabs()
+  renderGrid()
+  void syncServer()
+})()
+</script>
+</body>
+</html>

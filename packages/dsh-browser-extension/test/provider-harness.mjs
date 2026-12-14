@@ -740,6 +740,8 @@ export const BATCH_SELECT = {
 export async function startFakeBridge(options = {}) {
   const delays = options.delays ?? {}
   const docsMode = options.docsMode ?? true
+  const sheetsMode = options.sheetsMode ?? false
+  const slidesMode = options.slidesMode ?? false
   const respond = options.respond
   const failures = options.failures ?? {}
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -756,7 +758,17 @@ export async function startFakeBridge(options = {}) {
       const message = JSON.parse(data.toString())
       if (message.type === 'hello') {
         ws.send(JSON.stringify({ v: 1, type: 'hello.ok', version: 1 }))
-        if (docsMode) ws.send(JSON.stringify({ v: 1, type: 'turn.context', turnId: null, prompt: '', docsMode: true }))
+        if (docsMode || sheetsMode || slidesMode) {
+          ws.send(JSON.stringify({
+            v: 1,
+            type: 'turn.context',
+            turnId: null,
+            prompt: '',
+            ...(docsMode ? { docsMode: true } : {}),
+            ...(sheetsMode ? { sheetsMode: true } : {}),
+            ...(slidesMode ? { slidesMode: true } : {}),
+          }))
+        }
         return
       }
       if (message.type === 'activity') {

@@ -31,7 +31,7 @@ import { createWatchSteerRuntime } from './watch-steer.js'
 import { createDiaryRuntime } from './diary.js'
 import { createSitePackRuntime, sitePacksForUrl } from './site-packs.js'
 import { createTaskAnchor } from './task-anchor.js'
-import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from './guidance.js'
+import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE, GOOGLE_WORKSPACE_GUIDANCE, SHEETS_MODE_GUIDANCE } from './guidance.js'
 import {
   ACTION_EXPECT_BATCH_CHECKS,
   ACTION_EXPECT_DIRECT_CHECKS,
@@ -62,8 +62,15 @@ import {
   normalizeDocsAnchorArgs,
   normalizeDocsFormatAttributes,
   normalizeDocsTableArgs,
+  normalizeGoogleRenameArgs,
   normalizeKeyChord,
   normalizeReadTextQuery,
+  normalizeSheetsEditCellArgs,
+  normalizeSheetsFindReplaceArgs,
+  normalizeSheetsFormatArgs,
+  normalizeSheetsReadArgs,
+  normalizeSheetsStructureArgs,
+  normalizeSheetsWriteRangeArgs,
   normalizeWaitConditions,
   rejectUnknownArguments,
   selectPoint,
@@ -562,7 +569,14 @@ class BridgeClient {
         ? { effort: message.effortCarry.effort, reason: message.effortCarry.reason }
         : undefined
       this.turnContext = typeof message.turnId === 'string' && typeof message.prompt === 'string'
-        ? { turnId: message.turnId, prompt: message.prompt, ...(carry ? { effortCarry: carry } : {}), ...(message.docsMode === true ? { docsMode: true } : {}) }
+        ? {
+            turnId: message.turnId,
+            prompt: message.prompt,
+            ...(carry ? { effortCarry: carry } : {}),
+            ...(message.docsMode === true ? { docsMode: true } : {}),
+            ...(message.sheetsMode === true ? { sheetsMode: true } : {}),
+            ...(message.slidesMode === true ? { slidesMode: true } : {}),
+          }
         : undefined
       try {
         this.onTurnContext?.(message)
@@ -806,6 +820,10 @@ function isGoogleDocsDocumentUrl(value) {
   return sitePacksForUrl(value).includes('docs')
 }
 
+function isGoogleSheetsSpreadsheetUrl(value) {
+  return sitePacksForUrl(value).includes('sheets')
+}
+
 function hasGenericChange(result) {
   if (!isRecord(result)) return false
   if (result.changed === true || Number(result.changedCount) > 0 || Number(result.pixelsChanged) > 0) return true
@@ -831,14 +849,14 @@ function hasGenericEditingKey(args, result) {
     && (result.changed !== false || hasGenericChange(result))
 }
 
-function hasGenericOperationMutation(op, args, result) {
+function hasGenericOperationMutation(op, args, result, urlCheck = isGoogleDocsDocumentUrl) {
   if (!isRecord(result) || result.ok === false) return false
   if (op === 'type') return result.changed !== false && typeof args.text === 'string'
   if (op === 'press_key') return hasGenericEditingKey(args, result)
   if (op === 'click') {
-    // Clicking a Docs left-sidebar document tab (`role="treeitem"`) only switches
-    // document tabs and does not edit document contents.
-    if (isGoogleDocsDocumentUrl(result.tab?.url ?? result.url) && result.clicked?.role === 'treeitem') return false
+    const url = result.tab?.url ?? result.url
+    if (isGoogleDocsDocumentUrl(url) && result.clicked?.role === 'treeitem') return false
+    if (isGoogleSheetsSpreadsheetUrl(url) && result.clicked?.role === 'tab') return false
     return hasGenericChange(result)
   }
   if (op === 'click_at' || op === 'click_role' || op === 'drag') return hasGenericChange(result)
@@ -846,19 +864,16 @@ function hasGenericOperationMutation(op, args, result) {
     return args.action === 'paste' && (hasGenericChange(result) || (result.changed !== false
       && (isRecord(result.pasted) || isRecord(result.pressed) || isRecord(result.typed))))
   }
-  // Attaching a file to a Docs hidden input can insert an image into the
-  // document. The upload result proves only File-input retention, so on a Docs
-  // URL it must demand the same one final export read as any other mutation.
-  if (op === 'upload') return isRecord(result.upload) && result.upload.status === 'attached'
+  if (urlCheck === isGoogleDocsDocumentUrl && op === 'upload') return isRecord(result.upload) && result.upload.status === 'attached'
   return false
 }
 
 // Canvas pixels and DOM mutations cannot distinguish document edits from
-// toolbar/caret changes. On a Docs URL, successful type dispatches and editing
-// keys are conservative mutations unless explicitly unchanged; clicks require
-// positive change evidence. URL-less results cannot be attributed to a document.
-function genericDocsMutation(command, result) {
-  if (!isRecord(result) || !isGoogleDocsDocumentUrl(result.tab?.url ?? result.url)) return undefined
+// toolbar/caret changes. On a Docs/Sheets URL, successful type dispatches and
+// editing keys are conservative mutations unless explicitly unchanged; clicks
+// require positive change evidence. URL-less results cannot be attributed.
+function genericAppMutation(command, result, { isUrl, genericReason }) {
+  if (!isRecord(result) || !isUrl(result.tab?.url ?? result.url)) return undefined
   const args = isRecord(command.args) ? command.args : {}
   const op = command.op
   if (op === 'batch') {
@@ -868,16 +883,24 @@ function genericDocsMutation(command, result) {
       if (!isRecord(entry) || entry.ok === false) return false
       const request = isRecord(requests[index]) ? requests[index] : {}
       const requestArgs = isRecord(request.args) ? request.args : {}
-      return hasGenericOperationMutation(typeof entry.op === 'string' ? entry.op : request.op, requestArgs, entry)
+      return hasGenericOperationMutation(typeof entry.op === 'string' ? entry.op : request.op, requestArgs, entry, isUrl)
     })
-    return changed ? { action: 'generic:batch', reason: 'generic-docs-unverified' } : undefined
+    return changed ? { action: 'generic:batch', reason: genericReason } : undefined
   }
-  if (!hasGenericOperationMutation(op, args, result)) return undefined
+  if (!hasGenericOperationMutation(op, args, result, isUrl)) return undefined
   const action = op === 'clipboard' ? 'generic:clipboard_paste' : `generic:${op}`
-  return { action, reason: 'generic-docs-unverified' }
+  return { action, reason: genericReason }
 }
 
-function createDocsFinalCheck() {
+function createAppFinalCheck({
+  appName,
+  isUrl,
+  genericReason,
+  verificationField,
+  reasonField,
+  noTabReason,
+  classifyOp,
+}) {
   const pendingByCall = new Map()
   const stateByTurn = new Map()
   const turnKey = (sessionId, turn) => `${String(sessionId)}\0${turn}`
@@ -888,63 +911,36 @@ function createDocsFinalCheck() {
     if (oldest !== undefined) map.delete(oldest)
   }
 
-  /**
-   * Whether the most recent `tabs.list` still showed a Google Docs document
-   * tab. `null` means no tab list was observed, which keeps the nudge.
-   */
-  let lastTabListHasDocsDocument = null
+  let lastTabListHasApp = null
 
   const observeBridge = (command, callId, error, result, sessionId) => {
     if (typeof callId !== 'string' || callId.length === 0) return
     if (command?.op === 'tabs.list' && !error && isRecord(result) && Array.isArray(result.tabs)) {
-      lastTabListHasDocsDocument = result.tabs.some(tab => isRecord(tab) && isGoogleDocsDocumentUrl(tab.url))
+      lastTabListHasApp = result.tabs.some(tab => isRecord(tab) && isUrl(tab.url))
     }
-    if (command?.op !== 'docs') {
-      if (error) return
-      const generic = genericDocsMutation(command, result)
-      if (generic === undefined) return
-      pendingByCall.set(callKey(sessionId, callId), { kind: 'mutation', fresh: false, ...generic })
+    if (command?.op === 'google' && isRecord(command.args) && command.args.action === 'rename') {
+      if (error?.mutationPossible === false) return
+      const google = isRecord(result?.google) ? result.google : {}
+      const onApp = isUrl(result?.tab?.url ?? result?.url) || google.app === appName
+      if (!onApp) return
+      const titleVerified = !error && google.status === 'renamed' && google.verifiedBy === 'document-title'
+      const reason = error ? 'mutation-error' : titleVerified ? 'document-title' : 'mutation-not-completed'
+      pendingByCall.set(callKey(sessionId, callId), { kind: 'mutation', action: 'rename', fresh: titleVerified, reason })
       bound(pendingByCall, 200)
       return
     }
-    const args = isRecord(command.args) ? command.args : {}
-    const action = typeof args.action === 'string' ? args.action : ''
-    const docs = isRecord(result?.docs) ? result.docs : {}
-    if (action === 'table' && args.tableAction === 'read') {
-      pendingByCall.set(callKey(sessionId, callId), { kind: 'read', full: false, reason: error ? 'table-read-error' : 'table-read' })
-    } else if (action === 'read') {
-      const offset = docs.offset ?? args.offset ?? 0
-      const full = !error && docs.status === 'completed' && offset === 0 && docs.truncated !== true
-      const reason = error ? 'read-error'
-        : docs.status === 'partial' ? 'read-partial'
-          : docs.status === 'failed' ? 'read-failed'
-            : docs.status !== 'completed' ? 'read-not-completed'
-              : offset !== 0 ? 'read-offset'
-                : docs.truncated === true ? 'read-truncated' : 'full-read'
-      pendingByCall.set(callKey(sessionId, callId), { kind: 'read', full, reason })
-    } else if (DOCS_MUTATION_ACTIONS.has(action)) {
-      if (error?.mutationPossible === false) {
-        // The executor reports that this call could not have changed the
-        // document (a refusal before Find opened or anything was selected), so
-        // the turn's evidence stays exactly what the last read or mutation made
-        // it. Any error without that statement still demands the final read.
-        return
+    const classified = classifyOp(command, error, result)
+    if (classified !== undefined) {
+      if (classified !== null) {
+        pendingByCall.set(callKey(sessionId, callId), classified)
+        bound(pendingByCall, 200)
       }
-      const exportVerified = !error && docs.status === 'completed' && docs.verifiedBy === 'export'
-      const titleVerified = !error && action === 'rename' && docs.status === 'renamed' && docs.verifiedBy === 'document-title'
-      const setupVerified = !error && action === 'page_setup' && docs.status === 'completed' && docs.verifiedBy === 'page-setup-dialog'
-      const fresh = exportVerified || titleVerified || setupVerified
-      const reason = error ? 'mutation-error'
-        : exportVerified ? 'export-verified'
-          : titleVerified ? 'document-title'
-            : setupVerified ? 'page-setup-dialog'
-              : docs.status === 'partial' ? 'mutation-partial'
-                : docs.status === 'failed' ? 'mutation-failed'
-                  : docs.status === 'completed' ? 'mutation-unverified' : 'mutation-not-completed'
-      pendingByCall.set(callKey(sessionId, callId), { kind: 'mutation', action, fresh, reason })
-    } else {
       return
     }
+    if (error) return
+    const generic = genericAppMutation(command, result, { isUrl, genericReason })
+    if (generic === undefined) return
+    pendingByCall.set(callKey(sessionId, callId), { kind: 'mutation', fresh: false, ...generic })
     bound(pendingByCall, 200)
   }
 
@@ -969,7 +965,7 @@ function createDocsFinalCheck() {
     if (outcome.kind === 'mutation') {
       state.needsRead = !outcome.fresh
       state.evidence = outcome.fresh
-        ? (outcome.reason === 'document-title' || outcome.reason === 'page-setup-dialog' ? outcome.reason : 'mutation-export')
+        ? (outcome.reason === 'document-title' || outcome.reason === 'page-setup-dialog' || outcome.reason === 'sheet-tab' ? outcome.reason : 'mutation-export')
         : 'none'
       state.lastMutation = outcome.action
       state.lastReason = outcome.reason
@@ -987,14 +983,15 @@ function createDocsFinalCheck() {
     observeBridge,
     observeToolResult,
     forTurn: (sessionId, turn) => stateByTurn.get(turnKey(sessionId, turn)),
-    docsDocumentTabOpen: () => lastTabListHasDocsDocument,
+    hasTabOpen: () => lastTabListHasApp,
+    noTabReason,
     endTurn: (sessionId, turn, data) => {
       const key = turnKey(sessionId, turn)
       const state = stateByTurn.get(key)
       if (state !== undefined && isRecord(data)) {
-        data.docsVerification = state.needsRead ? 'unverified' : 'verified'
-        data.docsVerificationReason = state.needsRead
-          ? (state.lastReason === 'no-docs-tab' || state.lastReason === 'awaiting-user'
+        data[verificationField] = state.needsRead ? 'unverified' : 'verified'
+        data[reasonField] = state.needsRead
+          ? (state.lastReason === noTabReason || state.lastReason === 'awaiting-user'
             ? state.lastReason
             : state.lastRead ?? state.lastReason ?? 'one-nudge-only')
           : state.evidence
@@ -1002,6 +999,98 @@ function createDocsFinalCheck() {
       return stateByTurn.delete(key)
     },
   }
+}
+
+function createDocsFinalCheck() {
+  const check = createAppFinalCheck({
+    appName: 'docs',
+    isUrl: isGoogleDocsDocumentUrl,
+    genericReason: 'generic-docs-unverified',
+    verificationField: 'docsVerification',
+    reasonField: 'docsVerificationReason',
+    noTabReason: 'no-docs-tab',
+    classifyOp: (command, error, result) => {
+      if (command?.op !== 'docs') return undefined
+      const args = isRecord(command.args) ? command.args : {}
+      const action = typeof args.action === 'string' ? args.action : ''
+      const docs = isRecord(result?.docs) ? result.docs : {}
+      if (action === 'table' && args.tableAction === 'read') {
+        return { kind: 'read', full: false, reason: error ? 'table-read-error' : 'table-read' }
+      }
+      if (action === 'read') {
+        const offset = docs.offset ?? args.offset ?? 0
+        const full = !error && docs.status === 'completed' && offset === 0 && docs.truncated !== true
+        const reason = error ? 'read-error'
+          : docs.status === 'partial' ? 'read-partial'
+            : docs.status === 'failed' ? 'read-failed'
+              : docs.status !== 'completed' ? 'read-not-completed'
+                : offset !== 0 ? 'read-offset'
+                  : docs.truncated === true ? 'read-truncated' : 'full-read'
+        return { kind: 'read', full, reason }
+      }
+      if (!DOCS_MUTATION_ACTIONS.has(action)) return null
+      if (error?.mutationPossible === false) return null
+      const exportVerified = !error && docs.status === 'completed' && docs.verifiedBy === 'export'
+      const titleVerified = !error && action === 'rename' && docs.status === 'renamed' && docs.verifiedBy === 'document-title'
+      const setupVerified = !error && action === 'page_setup' && docs.status === 'completed' && docs.verifiedBy === 'page-setup-dialog'
+      const fresh = exportVerified || titleVerified || setupVerified
+      const reason = error ? 'mutation-error'
+        : exportVerified ? 'export-verified'
+          : titleVerified ? 'document-title'
+            : setupVerified ? 'page-setup-dialog'
+              : docs.status === 'partial' ? 'mutation-partial'
+                : docs.status === 'failed' ? 'mutation-failed'
+                  : docs.status === 'completed' ? 'mutation-unverified' : 'mutation-not-completed'
+      return { kind: 'mutation', action, fresh, reason }
+    },
+  })
+  return { ...check, docsDocumentTabOpen: check.hasTabOpen }
+}
+
+const SHEETS_MUTATION_ACTIONS = new Set(['edit_cell', 'write_range', 'format', 'structure', 'find_replace'])
+
+function createSheetsFinalCheck() {
+  const check = createAppFinalCheck({
+    appName: 'sheets',
+    isUrl: isGoogleSheetsSpreadsheetUrl,
+    genericReason: 'generic-sheets-unverified',
+    verificationField: 'sheetsVerification',
+    reasonField: 'sheetsVerificationReason',
+    noTabReason: 'no-sheets-tab',
+    classifyOp: (command, error, result) => {
+      if (command?.op !== 'sheets') return undefined
+      const args = isRecord(command.args) ? command.args : {}
+      const action = typeof args.action === 'string' ? args.action : ''
+      const sheets = isRecord(result?.sheets) ? result.sheets : {}
+      if (action === 'read') {
+        const rowOffset = sheets.rowOffset ?? args.row_offset ?? 0
+        const colOffset = sheets.colOffset ?? args.col_offset ?? 0
+        const full = !error && sheets.status === 'completed' && rowOffset === 0 && colOffset === 0 && sheets.truncated !== true
+        const reason = error ? 'read-error'
+          : sheets.status === 'partial' ? 'read-partial'
+            : sheets.status === 'failed' ? 'read-failed'
+              : sheets.status !== 'completed' ? 'read-not-completed'
+                : rowOffset !== 0 || colOffset !== 0 ? 'read-offset'
+                  : sheets.truncated === true ? 'read-truncated' : 'full-read'
+        return { kind: 'read', full, reason }
+      }
+      if (!SHEETS_MUTATION_ACTIONS.has(action)) return null
+      if (error?.mutationPossible === false) return null
+      const exportVerified = !error
+        && (sheets.status === 'completed' || sheets.status === 'already_applied' || sheets.status === 'not_found')
+        && sheets.verifiedBy === 'export'
+      const tabVerified = !error && action === 'structure' && sheets.status === 'completed' && sheets.verifiedBy === 'sheet-tab'
+      const fresh = exportVerified || tabVerified
+      const reason = error ? 'mutation-error'
+        : exportVerified ? 'export-verified'
+          : tabVerified ? 'sheet-tab'
+            : sheets.status === 'partial' ? 'mutation-partial'
+              : sheets.status === 'failed' ? 'mutation-failed'
+                : sheets.status === 'completed' ? 'mutation-unverified' : 'mutation-not-completed'
+      return { kind: 'mutation', action, fresh, reason }
+    },
+  })
+  return { ...check, sheetsSpreadsheetTabOpen: check.hasTabOpen }
 }
 
 /**
@@ -2090,6 +2179,159 @@ function docsContent(result) {
   return viewContent(result, lines.join('\n'))
 }
 
+function googleContent(result) {
+  const google = isRecord(result?.google) ? result.google : {}
+  const lines = [
+    `google.status=${google.status ?? '?'} google.app=${google.app ?? '?'} google.title=${JSON.stringify(google.title)} google.verifiedBy=${google.verifiedBy ?? '?'}`,
+  ]
+  if (google.status === 'renamed') {
+    lines.push('result: title-field focus was verified before Enter; the committed document title was verified afterward.')
+  } else if (google.status === 'partial' || google.status === 'failed') {
+    lines.push('result: rename incomplete; inspect the current title before retrying.')
+  }
+  if (isRecord(google.failure)) lines.push(`google.failure=${JSON.stringify(google.failure)}`)
+  if (resultView(result) === 'none' && google.status === 'renamed' && google.verifiedBy === 'document-title') {
+    lines.push('view: skipped — no screenshot returned; completed result verified by the document title.')
+    return { content: [{ type: 'text', text: lines.join('\n') }] }
+  }
+  return viewContent(result, lines.join('\n'))
+}
+
+function sheetsReadContent(result) {
+  const sheets = isRecord(result?.sheets) ? result.sheets : {}
+  recordVisualContext(result, { reliableText: sheets.status === 'completed' })
+  const header = `sheets.action=read sheets.sheet=${JSON.stringify(sheets.sheet ?? '?')} sheets.status=${sheets.status ?? '?'} sheets.verifiedBy=${sheets.verifiedBy ?? 'export'} sheets.range=${sheets.range ?? 'empty'} sheets.usedRange=${sheets.usedRange ?? 'empty'} sheets.truncated=${sheets.truncated === true} sheets.next_row_offset=${sheets.nextRowOffset ?? 'null'} sheets.next_col_offset=${sheets.nextColOffset ?? 'null'}`
+  const lines = [header]
+  if (Array.isArray(sheets.sheets) && sheets.sheets.length > 0) {
+    lines.push(`tabs: ${sheets.sheets.map(t => JSON.stringify(t)).join(', ')}${sheets.activeSheet ? ` · active=${JSON.stringify(sheets.activeSheet)}` : ''}${sheets.selectedCell ? ` · selected=${sheets.selectedCell}` : ''}${sheets.readOnly ? ' · READ_ONLY' : ''}`)
+  }
+  if (isRecord(sheets.frozen) && (sheets.frozen.rows > 0 || sheets.frozen.columns > 0)) {
+    lines.push(`frozen: rows=${sheets.frozen.rows} columns=${sheets.frozen.columns}`)
+  }
+  if (Array.isArray(sheets.merges) && sheets.merges.length > 0) {
+    lines.push(`merges: ${sheets.merges.slice(0, 20).join(', ')}${sheets.merges.length > 20 ? ` (+${sheets.merges.length - 20} more)` : ''}`)
+  }
+  if (Array.isArray(sheets.colHeaders) && sheets.colHeaders.length > 0 && Array.isArray(sheets.rows) && sheets.rows.length > 0) {
+    lines.push(`cols: ${sheets.colHeaders.join(' | ')}`)
+    for (const row of sheets.rows) {
+      const cells = Array.isArray(row?.cells) ? row.cells.map(v => JSON.stringify(v ?? '')) : []
+      lines.push(`r${row.row}: ${cells.join(' | ')}`)
+    }
+  } else {
+    lines.push('(no cells in requested range)')
+  }
+  if (isRecord(sheets.formulas) && Object.keys(sheets.formulas).length > 0) {
+    const entries = Object.entries(sheets.formulas).slice(0, 50).map(([k, v]) => `${k}=${v}`)
+    lines.push(`formulas: ${entries.join(' · ')}${Object.keys(sheets.formulas).length > 50 ? ' (+more)' : ''}`)
+  }
+  if (isRecord(sheets.failure)) lines.push(`sheets.failure=${JSON.stringify(sheets.failure)}`)
+  return { content: [{ type: 'text', text: lines.join('\n') }] }
+}
+
+function serializeTsvMatrix(values) {
+  return values.map(row => row.map(cell => {
+    const raw = String(cell ?? '').replace(/\r\n?/gu, '\n')
+    if (raw.includes('\t') || raw.includes('\n') || raw.includes('"')) {
+      return `"${raw.replace(/"/gu, '""')}"`
+    }
+    return raw
+  }).join('\t')).join('\n')
+}
+
+function sheetsContent(result) {
+  const sheets = isRecord(result?.sheets) ? result.sheets : {}
+  const action = sheets.action ?? 'edit_cell'
+  const targetRef = sheets.range ?? sheets.cell ?? sheets.target ?? (sheets.sheet ?? '?')
+  const location = sheets.sheet && targetRef !== sheets.sheet ? `${sheets.sheet}!${targetRef}` : targetRef
+  const headTarget = action === 'edit_cell' ? `sheets.cell=${location}` : `sheets.target=${location}`
+  const lines = [
+    `sheets.action=${action} ${headTarget} sheets.status=${sheets.status ?? '?'} sheets.verifiedBy=${sheets.verifiedBy ?? '?'}`,
+  ]
+  if (sheets.before !== undefined || sheets.after !== undefined) {
+    const displayNote = sheets.displayed !== undefined && sheets.displayed !== sheets.after
+      ? ` · displayed=${JSON.stringify(sheets.displayed)}`
+      : ''
+    lines.push(`value: before=${JSON.stringify(sheets.before)} -> after=${JSON.stringify(sheets.after)}${displayNote}`)
+  }
+  if (sheets.writtenCount !== undefined || sheets.totalCells !== undefined || sheets.method !== undefined) {
+    const parts = [
+      sheets.method ? `method=${sheets.method}` : null,
+      sheets.writtenCount !== undefined ? `written=${sheets.writtenCount}` : null,
+      sheets.skippedCount ? `skipped=${sheets.skippedCount}` : null,
+      sheets.totalCells !== undefined ? `total=${sheets.totalCells}` : null,
+      sheets.failedCell ? `failedCell=${sheets.failedCell}` : null,
+    ].filter(Boolean)
+    if (parts.length > 0) lines.push(parts.join(' · '))
+  }
+  if (sheets.formattedCount !== undefined || sheets.totalEdits !== undefined) {
+    const parts = [
+      sheets.formattedCount !== undefined ? `formatted=${sheets.formattedCount}` : null,
+      sheets.totalEdits !== undefined ? `totalEdits=${sheets.totalEdits}` : null,
+      sheets.failedRange ? `failedRange=${sheets.failedRange}` : null,
+    ].filter(Boolean)
+    if (parts.length > 0) lines.push(parts.join(' · '))
+  }
+  if (sheets.operation !== undefined) {
+    const opParts = [
+      `operation=${sheets.operation}`,
+      sheets.deletedSheet ? `deletedSheet=${sheets.deletedSheet}` : null,
+      sheets.previousSheet ? `previousSheet=${sheets.previousSheet}` : null,
+      isRecord(sheets.frozen) ? `frozen=${JSON.stringify(sheets.frozen)}` : null,
+      Array.isArray(sheets.sheets) ? `sheets=${JSON.stringify(sheets.sheets)}` : null,
+    ].filter(Boolean)
+    if (opParts.length > 0) lines.push(opParts.join(' · '))
+  }
+  if (sheets.replacedCount !== undefined || sheets.find !== undefined) {
+    const frParts = [
+      sheets.find !== undefined ? `find=${JSON.stringify(sheets.find)}` : null,
+      sheets.replace !== undefined ? `replace=${JSON.stringify(sheets.replace)}` : null,
+      sheets.scope ? `scope=${sheets.scope}` : null,
+      sheets.replacedCount !== undefined ? `replacedCount=${sheets.replacedCount}` : null,
+    ].filter(Boolean)
+    if (frParts.length > 0) lines.push(frParts.join(' · '))
+    if (Array.isArray(sheets.replacedCells) && sheets.replacedCells.length > 0) {
+      const sample = sheets.replacedCells.slice(0, 8).map(item => `${item.sheet ? `${item.sheet}!` : ''}${item.cell}`).join(', ')
+      lines.push(`replaced_cells: ${sample}${sheets.replacedCells.length > 8 ? ` (+${sheets.replacedCells.length - 8} more)` : ''}`)
+    }
+  }
+  if (typeof sheets.formulaError === 'string' && sheets.formulaError.length > 0) {
+    lines.push(`formula_error: cell evaluated to ${sheets.formulaError}; the formula itself was written and verified.`)
+  }
+  if (Array.isArray(sheets.formulaErrors) && sheets.formulaErrors.length > 0) {
+    const listed = sheets.formulaErrors.slice(0, 8).map(e => `${e.cell}=${e.error}`).join(', ')
+    lines.push(`formula_errors: ${listed}`)
+  }
+  if (typeof sheets.mergedRange === 'string' && sheets.mergedRange.length > 0) {
+    lines.push(`note: edited top-left anchor of merged range ${sheets.mergedRange}.`)
+  }
+  if (Array.isArray(sheets.recalculated) && sheets.recalculated.length > 0) {
+    const listed = sheets.recalculated.slice(0, 10).map(item => `${item.cell} (${JSON.stringify(item.before)} -> ${JSON.stringify(item.after)})`)
+    const extra = sheets.recalculated.length > 10 ? ` (+${sheets.recalculated.length - 10} more)` : ''
+    lines.push(`recalculated: ${listed.join(', ')}${extra}`)
+  }
+  if (sheets.status === 'already_applied') {
+    lines.push('result: requested state was already applied; no mutation was sent and verification passed.')
+  } else if (sheets.status === 'not_found') {
+    lines.push('result: no matching occurrences were found; spreadsheet unchanged.')
+  } else if (sheets.status === 'completed') {
+    lines.push('result: operation completed and passed verification.')
+  } else if (sheets.status === 'partial' || sheets.status === 'failed') {
+    lines.push('result: Sheets operation did not complete cleanly; inspect the returned view and failure details instead of repeating blindly.')
+  }
+  if (isRecord(sheets.failure)) lines.push(`sheets.failure=${JSON.stringify(sheets.failure)}`)
+  if (
+    resultView(result) === 'none'
+    && (sheets.status === 'completed' || sheets.status === 'already_applied' || sheets.status === 'not_found')
+    && (sheets.verifiedBy === 'export' || (action === 'structure' && sheets.verifiedBy === 'sheet-tab'))
+  ) {
+    lines.push(sheets.verifiedBy === 'sheet-tab'
+      ? 'view: skipped — no screenshot returned; completed result verified by active sheet tab.'
+      : 'view: skipped — no screenshot returned; completed result verified by spreadsheet export.')
+    return { content: [{ type: 'text', text: lines.join('\n') }] }
+  }
+  return viewContent(result, lines.join('\n'))
+}
+
 function docsSelectTextContent(result) {
   const docs = isRecord(result?.docs) ? result.docs : {}
   const selection = isRecord(docs.selection) ? docs.selection
@@ -2846,10 +3088,19 @@ const NO_OP_VIEW_TOOLS = new Set(['browser_switch_tab', 'browser_screenshot', 'b
  * @param {ImageDedupe} [imageDedupe]
  * @param {ReturnType<typeof createDownloadsFolder>} downloadsFolder
  */
-function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, docsBlockBySession = new Map(), osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker(), confirmRuntime = undefined, imageTransitions = createImageTransitionTracker(), sitePacks = { register: (_pack, definition) => ctx.tools.register(definition) }, taskAnchor = undefined) {
+const PACK_GUIDANCE_BLOCKS = Object.freeze({
+  google_workspace: GOOGLE_WORKSPACE_GUIDANCE,
+  docs: DOCS_MODE_GUIDANCE,
+  sheets: SHEETS_MODE_GUIDANCE,
+})
+
+function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), downloadsFolder, helpRuntime, packBlocksBySession = { google_workspace: new Map(), docs: new Map(), sheets: new Map() }, osClipboard = createOsClipboard(), diaryRuntime = undefined, singleTableEditBySession = new Map(), viewDelta = new ViewDeltaTracker(), confirmRuntime = undefined, imageTransitions = createImageTransitionTracker(), sitePacks = { register: (_pack, definition) => ctx.tools.register(definition) }, taskAnchor = undefined) {
   const names = []
   const availableNames = []
   let virtualClipboardIsImage = false
+  const packMapFor = pack => packBlocksBySession instanceof Map
+    ? (pack === 'docs' ? packBlocksBySession : undefined)
+    : packBlocksBySession?.[pack]
   /**
    * Wrap one tool definition: the guard runs before the tool body and throws a
    * normal tool error (no bridge traffic) when an identical mutating call keeps
@@ -2858,20 +3109,23 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
    */
   const define = definition => {
     availableNames.push(definition.name)
-    if (definition.docsGuidance !== true) names.push(definition.name)
+    const packName = definition.sitePack ?? (definition.docsGuidance === true ? 'docs' : undefined)
+    if (packName === undefined) names.push(definition.name)
     const call = definition.call
-    // D2 fail-safe: a turn that started without the <docs_mode> block (no Docs
-    // tab at turn start, or the user switched to Docs mid-turn) gets the full
-    // Docs rules with its FIRST Docs tool result or error, once per turn. The
-    // flag is set from the claimed prompt when the companion did send the block.
-    const deliverDocsRules = exec => {
-      if (definition.docsGuidance !== true) return undefined
+    // D2 fail-safe: a turn that started without a site-pack guidance block
+    // gets the pack rules with its FIRST tool result or error, once per session.
+    const deliverPackRules = exec => {
+      if (packName === undefined) return undefined
+      const guidanceBlock = PACK_GUIDANCE_BLOCKS[packName]
+      if (guidanceBlock === undefined) return undefined
       const sessionId = exec?.agent?.session?.id
       if (sessionId === undefined || sessionId === null) return undefined
+      const map = packMapFor(packName)
+      if (!map) return undefined
       const key = String(sessionId)
-      if (docsBlockBySession.get(key) === true) return undefined
-      docsBlockBySession.set(key, true)
-      return DOCS_MODE_GUIDANCE
+      if (map.get(key) === true) return undefined
+      map.set(key, true)
+      return guidanceBlock
     }
     // Every tool schema is closed (additionalProperties:false); name the stray
     // key and the accepted ones here so no tool needs its own vaguer message.
@@ -2940,7 +3194,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
             }
           }
           guard.endCall(definition.name, toolArgs, undefined, deduped)
-          const rules = deliverDocsRules(exec)
+          const rules = deliverPackRules(exec)
           if (rules !== undefined && Array.isArray(deduped?.content)) {
             const content = [...deduped.content]
             const textIndex = content.findIndex(block => block?.type === 'text' && typeof block.text === 'string')
@@ -2983,10 +3237,10 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
           } else {
             bridge.lastRejection = undefined
           }
-          // The rules ride the error too, so a malformed first Docs call still
+          // The rules ride the error too, so a malformed first pack call still
           // teaches the schema; appended after the repeat-note comparison so
           // that comparison keeps seeing the base message.
-          const rules = deliverDocsRules(exec)
+          const rules = deliverPackRules(exec)
           if (rules !== undefined && error instanceof Error) error.message = `${error.message}\n\n${rules}`
           throw error
         }
@@ -4278,25 +4532,23 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     },
   }))
 
-  sitePacks.register('docs', define({
-    name: 'browser_docs_rename',
-    rawName: 'browser_docs_rename',
-    docsGuidance: true,
-    description: 'Rename a Google Docs document in one guarded call. Requires title. Focuses the Rename textbox, verifies its exact value and focus before pressing Enter, then verifies the committed document title and returns a text-only verified result. Use this instead of manually clicking the title and pressing Enter.',
+  sitePacks.register('google_workspace', define({
+    name: 'browser_google_rename',
+    rawName: 'browser_google_rename',
+    sitePack: 'google_workspace',
+    description: 'Rename a Google Docs document, Google Sheets spreadsheet, or Google Slides presentation in one guarded call. Requires title. Focuses the Rename textbox, verifies its exact value and focus before pressing Enter, then verifies the committed title and returns a text-only verified result. Use this instead of manually clicking the title and pressing Enter.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['title'],
       properties: {
-        title: { type: 'string', minLength: 1, maxLength: 200, description: 'New document title.' },
+        title: { type: 'string', minLength: 1, maxLength: 200, description: 'New file title.' },
       },
     },
     async call(args, exec) {
-      if (typeof args.title !== 'string' || args.title.trim().length === 0 || args.title.length > 200) {
-        throw new Error('browser_docs_rename title must be a non-empty string of at most 200 characters')
-      }
-      const result = await bridge.request({ op: 'docs', args: { action: 'rename', title: args.title.trim() } }, exec.callId, exec.signal, 60_000, exec.agent?.session?.id)
-      return docsContent(result)
+      const { title } = normalizeGoogleRenameArgs(args)
+      const result = await bridge.request({ op: 'google', args: { action: 'rename', title } }, exec.callId, exec.signal, 60_000, exec.agent?.session?.id)
+      return googleContent(result)
     },
   }))
 
@@ -4666,7 +4918,7 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
     name: 'browser_docs_format',
     rawName: 'browser_docs_format',
     docsGuidance: true,
-    description: 'Format 1-50 exact Google Docs text ranges in order in one guarded call. For known exact targets, make this your FIRST tool call without screenshots or manual Find/menu actions. Each edit requires text and at least one of paragraph_style, align, font_size, bold, italic, underline, strikethrough, superscript, subscript, font, color, highlight, or link. occurrence is optional: first, last, or a positive one-based integer; omitting it requires a unique current match and never defaults to first. Simple unique single edits use per-attribute toolbar verification; multi-edit, ordinal, color, highlight, strikethrough, superscript, subscript, align, and link requests use final per-edit export verification. Booleans are desired states (superscript and subscript cannot both be true), paragraph_style and align affect the containing paragraph, colors use #RRGGBB (highlight also accepts none), and link accepts http(s)://, mailto:, or #heading=/#bookmark= URLs. A single font-only edit may set remove_if_missing to delete only the matched text when the font is unavailable. Partial or failed results do not confirm failed or unverified edits.',
+    description: 'Format 1-50 exact Google Docs text ranges in order in one guarded call. For known exact targets, make this your FIRST tool call without screenshots or manual Find/menu actions. Each edit requires text and at least one of paragraph_style, align, font_size, bold, italic, underline, strikethrough, superscript, subscript, font, color, highlight, or link. occurrence is optional: first, last, or a positive one-based integer; omitting it requires a unique current match and never defaults to first. Every edit is verified per edit against a final export. Booleans are desired states (superscript and subscript cannot both be true), paragraph_style and align affect the containing paragraph, colors use #RRGGBB (highlight also accepts none), and link accepts http(s)://, mailto:, or #heading=/#bookmark= URLs. A single font-only edit may set remove_if_missing to delete only the matched text when the font is unavailable. Partial or failed results do not confirm failed or unverified edits.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -4738,17 +4990,290 @@ function registerTools(ctx, bridge, guard, imageDedupe = new ImageDedupe(), down
       })
       const edit = edits[0]
       const legacyFontRemoval = edits.length === 1 && edit.remove_if_missing !== undefined
-      const simpleSingle = edits.length === 1 && edit.occurrence === undefined
-        && edit.color === undefined && edit.highlight === undefined
-        && edit.strikethrough === undefined && edit.superscript === undefined
-        && edit.subscript === undefined && edit.align === undefined && edit.link === undefined
+      // Single edits take the export-verified format_many route too. The old
+      // toolbar-only route left the pre-answer final check without document
+      // evidence, so every simple bold/italic call cost a forced full read and
+      // a second answer after the model had already said DONE.
       const forward = legacyFontRemoval
         ? { action: 'set_font', ...edit }
-        : simpleSingle ? { action: 'format', ...edit }
-          : { action: 'format_many', edits }
-      const timeoutMs = legacyFontRemoval ? 60_000 : simpleSingle ? 120_000 : 660_000
+        : { action: 'format_many', edits }
+      const timeoutMs = legacyFontRemoval ? 60_000 : 660_000
       const result = await bridge.request({ op: 'docs', args: forward }, exec.callId, exec.signal, timeoutMs, exec.agent?.session?.id)
       return docsContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_read',
+    rawName: 'browser_sheets_read',
+    sitePack: 'sheets',
+    parallelSafe: true,
+    description: 'Read Google Sheets workbook tabs, active sheet/selection, and bounded cell values or formulas via authenticated Drive export without debugger attach or focus changes. Pass optional sheet (defaults to active), range ("A1:F30"), include ("values" | "formulas" | "both"), and pagination bounds (max_rows, max_cols, row_offset, col_offset).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional exact sheet tab name; defaults to the active sheet tab.' },
+        range: { type: 'string', minLength: 2, maxLength: 32, description: 'Optional A1 cell or range on that sheet (e.g. "A1:F30"). No sheet prefix.' },
+        include: { type: 'string', enum: ['values', 'formulas', 'both'], description: 'What to read: displayed values (default), formulas, or both.' },
+        max_rows: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum rows per slice (default 200).' },
+        max_cols: { type: 'integer', minimum: 1, maximum: 52, description: 'Maximum columns per slice (default 26).' },
+        row_offset: { type: 'integer', minimum: 0, description: 'Zero-based row offset within the target range.' },
+        col_offset: { type: 'integer', minimum: 0, description: 'Zero-based column offset within the target range.' },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsReadArgs(args)
+      const result = await bridge.request({ op: 'sheets', args: { action: 'read', ...forward } }, exec.callId, exec.signal, 60_000, exec.agent?.session?.id)
+      return sheetsReadContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_edit_cell',
+    rawName: 'browser_sheets_edit_cell',
+    sitePack: 'sheets',
+    description: 'Edit, enter a formula in, or clear one Google Sheets cell by A1 address in one guarded call. Navigates via the Name Box, edits via the Formula Bar (or Delete to clear), checks for protected-cell/validation dialogs and merged-cell interiors, waits for Drive save, and verifies the committed cell and untouched neighbors via Formula Bar readback plus authenticated Drive export. Completed export-verified calls return text-only verified evidence; failed or unverified calls attach a fresh view.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['cell', 'value'],
+      properties: {
+        cell: { type: 'string', minLength: 2, maxLength: 16, description: 'Single A1 cell address (e.g. "B5", "AA12"). Not a range and no sheet prefix.' },
+        value: { type: 'string', maxLength: 10000, description: 'New cell input as a string: plain text/number, formula starting with "=", literal forced-text starting with "\'", or "" to clear.' },
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional exact sheet tab name; defaults to the currently active sheet tab.' },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsEditCellArgs(args)
+      const result = await bridge.request({ op: 'sheets', args: { action: 'edit_cell', ...forward } }, exec.callId, exec.signal, 60_000, exec.agent?.session?.id)
+      return sheetsContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_write_range',
+    rawName: 'browser_sheets_write_range',
+    sitePack: 'sheets',
+    description: 'Write multiple Google Sheets cells in one export-verified call: either a rectangular 2D matrix ({start_cell, values}) or sparse independent cell edits ({edits:[{cell,value}]}), up to 200 rows, 50 columns, 2000 matrix cells, or 200 sparse edits. Refuses merged-cell interiors before mutating, short-circuits already-applied cells, preserves/restores the OS clipboard when fast-pasting matrices, verifies every value and formula via Drive export with collateral checks, and reports partial progress cleanly on interruption.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional exact sheet tab name; defaults to active tab.' },
+        start_cell: { type: 'string', minLength: 2, maxLength: 16, description: 'Top-left A1 cell for a rectangular matrix write (paired with values).' },
+        values: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 200,
+          description: 'Rectangular 2D array of string cell values/formulas/"" to write starting at start_cell.',
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 50,
+            items: { type: 'string', maxLength: 10000 },
+          },
+        },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 200,
+          description: 'Sparse list of {cell, value} updates (mutually exclusive with {start_cell, values}).',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['cell', 'value'],
+            properties: {
+              cell: { type: 'string', minLength: 2, maxLength: 16 },
+              value: { type: 'string', maxLength: 10000 },
+            },
+          },
+        },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsWriteRangeArgs(args)
+      const totalCells = Array.isArray(forward.values)
+        ? forward.values.length * forward.values[0].length
+        : forward.edits.length
+      const hasForcedText = Array.isArray(forward.values) && forward.values.some(row => row.some(v => v.startsWith("'")))
+      const canOsStage = Array.isArray(forward.values)
+        && totalCells >= 2
+        && !hasForcedText
+        && osClipboard?.isAvailable?.() === true
+        && typeof osClipboard.stageText === 'function'
+
+      if (canOsStage) {
+        let preserved = null
+        let staged = null
+        let restoreError = null
+        try {
+          preserved = await osClipboard.preserve()
+        } catch (error) {
+          restoreError = error instanceof Error ? error : new Error(String(error))
+        }
+        try {
+          staged = await osClipboard.stageText(serializeTsvMatrix(forward.values))
+        } catch (error) {
+          staged = null
+          restoreError = restoreError ?? (error instanceof Error ? error : new Error(String(error)))
+        }
+        if (staged !== null) {
+          let requestErr = null
+          let result
+          try {
+            result = await bridge.request({ op: 'sheets', args: { action: 'write_range', ...forward, osStaged: true } }, exec.callId, exec.signal, 180_000, exec.agent?.session?.id)
+          } catch (error) {
+            requestErr = error
+          }
+          let restored = false
+          try {
+            restored = await osClipboard.restore(preserved, staged)
+          } catch (error) {
+            restoreError = restoreError ?? (error instanceof Error ? error : new Error(String(error)))
+          }
+          if (requestErr) throw requestErr
+          if (isRecord(result?.sheets)) {
+            return sheetsContent({
+              ...result,
+              sheets: {
+                ...result.sheets,
+                clipboardRestored: preserved !== null && restored === true && restoreError === null,
+                ...(restoreError ? { clipboardRestoreError: restoreError.message } : {}),
+              },
+            })
+          }
+          return sheetsContent(result)
+        }
+        if (preserved !== null) {
+          await osClipboard.restore(preserved, null).catch(() => {})
+        }
+      }
+
+      const result = await bridge.request({ op: 'sheets', args: { action: 'write_range', ...forward } }, exec.callId, exec.signal, 180_000, exec.agent?.session?.id)
+      return sheetsContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_format',
+    rawName: 'browser_sheets_format',
+    sitePack: 'sheets',
+    description: 'Format 1-50 Google Sheets cell/range/row/column targets in one call: bold, italic, strikethrough, underline, font, font_size, color (#RRGGBB), fill (#RRGGBB or "none"), align, valign, wrap, number_format (automatic/plain_text/number/percent/currency/date or custom pattern), borders, and merge (merge_all/merge_horizontal/merge_vertical/unmerge). Verifies styles and merges against XLSX xl/styles.xml and <mergeCells> and checks data integrity.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['edits'],
+      properties: {
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional exact sheet tab name; defaults to active tab.' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['range'],
+            properties: {
+              range: { type: 'string', minLength: 2, maxLength: 32, description: 'A1 cell ("B2"), range ("A1:D1"), row range ("1:1"), or column range ("B:D"). No sheet prefix.' },
+              bold: { type: 'boolean' },
+              italic: { type: 'boolean' },
+              strikethrough: { type: 'boolean' },
+              underline: { type: 'boolean' },
+              font: { type: 'string', minLength: 1, maxLength: 100 },
+              font_size: { type: 'integer', minimum: 1, maximum: 400 },
+              color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+              fill: { type: 'string', description: 'Six-digit hex color or "none".' },
+              align: { type: 'string', enum: ['left', 'center', 'right'] },
+              valign: { type: 'string', enum: ['top', 'middle', 'bottom'] },
+              wrap: { type: 'string', enum: ['overflow', 'wrap', 'clip'] },
+              number_format: { type: 'string', minLength: 1, maxLength: 100, description: 'Preset (automatic, plain_text, number, percent, currency, date) or custom pattern (e.g. "$#,##0").' },
+              borders: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  style: { type: 'string', enum: ['solid', 'solid_medium', 'solid_thick', 'dashed', 'dotted', 'double', 'none'] },
+                  color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+                  sides: { type: 'array', minItems: 1, items: { type: 'string', enum: ['all', 'outer', 'inner', 'top', 'bottom', 'left', 'right'] } },
+                },
+              },
+              merge: { type: 'string', enum: ['merge_all', 'merge_horizontal', 'merge_vertical', 'unmerge'] },
+            },
+          },
+        },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsFormatArgs(args)
+      const result = await bridge.request({ op: 'sheets', args: { action: 'format', ...forward } }, exec.callId, exec.signal, 180_000, exec.agent?.session?.id)
+      return sheetsContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_structure',
+    rawName: 'browser_sheets_structure',
+    sitePack: 'sheets',
+    description: 'Modify Google Sheets grid layout and worksheet tabs: insert_rows/delete_rows/resize_rows, insert_columns/delete_columns/resize_columns, switch_sheet, add_sheet, rename_sheet, duplicate_sheet, delete_sheet, and freeze (rows 0-50, columns 0-20). Refuses duplicate tab names (SHEETS_TAB_NAME_CONFLICT) and deleting the last remaining sheet (SHEETS_LAST_SHEET) before mutating, and verifies via XLSX export or active sheet tab.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['operation'],
+      properties: {
+        operation: {
+          type: 'string',
+          enum: [
+            'insert_rows', 'delete_rows', 'resize_rows',
+            'insert_columns', 'delete_columns', 'resize_columns',
+            'switch_sheet', 'add_sheet', 'rename_sheet', 'duplicate_sheet', 'delete_sheet',
+            'freeze',
+          ],
+        },
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional target worksheet tab name for row/column/freeze operations.' },
+        index: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1, maxLength: 8 }], description: '1-based row index or column letter/index for insert_rows / insert_columns.' },
+        count: { type: 'integer', minimum: 1, maximum: 50, description: 'Number of rows or columns to insert (default 1).' },
+        position: { type: 'string', enum: ['above', 'below', 'left', 'right'], description: 'Insert direction (above/below for rows; left/right for columns).' },
+        start: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1, maxLength: 8 }], description: 'Start row number or column letter/index for delete/resize.' },
+        end: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1, maxLength: 8 }], description: 'Inclusive end row number or column letter/index for delete/resize.' },
+        pixels: { type: 'integer', minimum: 2, maximum: 1000, description: 'Target height/width in pixels for resize_rows / resize_columns.' },
+        target_sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Tab name for switch_sheet, rename_sheet, duplicate_sheet, or delete_sheet.' },
+        new_name: { type: 'string', minLength: 1, maxLength: 100, description: 'New sheet tab name for add_sheet, rename_sheet, or duplicate_sheet.' },
+        rows: { type: 'integer', minimum: 0, maximum: 50, description: 'Number of top rows to freeze (0-50, 0 unfreezes).' },
+        columns: { type: 'integer', minimum: 0, maximum: 20, description: 'Number of left columns to freeze (0-20, 0 unfreezes).' },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsStructureArgs(args)
+      const result = await bridge.request({ op: 'sheets', args: { action: 'structure', ...forward } }, exec.callId, exec.signal, 120_000, exec.agent?.session?.id)
+      return sheetsContent(result)
+    },
+  }))
+
+  sitePacks.register('sheets', define({
+    name: 'browser_sheets_find_replace',
+    rawName: 'browser_sheets_find_replace',
+    sitePack: 'sheets',
+    description: 'Find and replace text or formula expressions across the active sheet, all sheets, or a specific A1 range via Google Sheets Find & Replace. Reports status:not_found when zero matches exist, fails closed with SHEETS_FIND_AMBIGUOUS when replace_all is false and >1 match exists, and verifies replaced cells via Drive export.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['find', 'replace'],
+      properties: {
+        find: { type: 'string', minLength: 1, maxLength: 10000, description: 'Non-empty search text.' },
+        replace: { type: 'string', maxLength: 10000, description: 'Replacement text ("" removes matched text).' },
+        replace_all: { type: 'boolean', description: 'Replace every match when true (default false; single match required when false).' },
+        sheet: { type: 'string', minLength: 1, maxLength: 100, description: 'Optional target worksheet tab name.' },
+        scope: { type: 'string', enum: ['active_sheet', 'all_sheets', 'specific_range'], description: 'Search scope (default active_sheet).' },
+        range: { type: 'string', minLength: 2, maxLength: 32, description: 'Required A1 target range when scope is "specific_range".' },
+        match_case: { type: 'boolean', description: 'Case-sensitive search (default false).' },
+        entire_cell: { type: 'boolean', description: 'Match entire cell contents only (default false).' },
+        search_formulas: { type: 'boolean', description: 'Search within formula expressions too (default false).' },
+      },
+    },
+    async call(args, exec) {
+      const forward = normalizeSheetsFindReplaceArgs(args)
+      const result = await bridge.request({ op: 'sheets', args: { action: 'find_replace', ...forward } }, exec.callId, exec.signal, 120_000, exec.agent?.session?.id)
+      return sheetsContent(result)
     },
   }))
 
@@ -4986,10 +5511,20 @@ export function apply(ctx, config = {}) {
   // reply can be a deliberate stop (for example after asking for confirmation).
   /** @type {Set<string>} */
   const sessionsWithToolCalls = new Set()
-  // D2: whether the current turn's claimed prompt carried the <docs_mode>
-  // block. A Docs tool call in a session without it delivers the rules once.
-  /** @type {Map<string, boolean>} */
-  const docsBlockBySession = new Map()
+  // D2: whether the current turn's claimed prompt carried each pack's guidance
+  // block. A site-pack call in a session without it delivers the rules once.
+  const packBlocksBySession = {
+    google_workspace: new Map(),
+    docs: new Map(),
+    sheets: new Map(),
+  }
+  const markPackBlockSent = (pack, sessionId) => {
+    const map = packBlocksBySession[pack]
+    if (!map) return
+    map.delete(sessionId)
+    map.set(sessionId, true)
+    if (map.size > 50) map.delete(map.keys().next().value)
+  }
   /** @type {{turn: number, text: string} | undefined} */
   let claimedPrompt
   const log = (message) => {
@@ -5004,6 +5539,7 @@ export function apply(ctx, config = {}) {
     yield ctx.browserUse.register(BrowserUseProviderName('extension-current-window'))
 
     const docsFinalCheck = createDocsFinalCheck()
+    const sheetsFinalCheck = createSheetsFinalCheck()
     let planRuntime
     let confirmRuntime
     let sitePackRuntime
@@ -5014,7 +5550,10 @@ export function apply(ctx, config = {}) {
       token: bridgeToken ?? '',
       timeoutMs,
       log,
-      onDocsOutcome: docsFinalCheck.observeBridge,
+      onDocsOutcome: (...outcomeArgs) => {
+        docsFinalCheck.observeBridge(...outcomeArgs)
+        sheetsFinalCheck.observeBridge(...outcomeArgs)
+      },
       onBridgeResult: (command, callId, error, value, sessionId) => {
         diaryRuntime?.observeBridgeResult(command, callId, error, value)
         sitePackRuntime?.observeBridgeResult(sessionId, command, error, value)
@@ -5068,8 +5607,14 @@ export function apply(ctx, config = {}) {
     const helpRuntime = createHelpRuntime({ bridge })
     const osClipboard = config.osClipboard ?? createOsClipboard()
     const singleTableEditBySession = new Map()
-    const { names: toolNames, availableNames } = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, docsBlockBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta, confirmRuntime, imageTransitions, sitePackRuntime, taskAnchor)
-    if (config.docsMode === true) sitePackRuntime.setTurnContext({ docsMode: true })
+    const { names: toolNames, availableNames } = registerTools(ctx, bridge, guard, imageDedupe, downloadsFolder, helpRuntime, packBlocksBySession, osClipboard, diaryRuntime, singleTableEditBySession, viewDelta, confirmRuntime, imageTransitions, sitePackRuntime, taskAnchor)
+    if (config.docsMode === true || config.sheetsMode === true || config.slidesMode === true) {
+      sitePackRuntime.setTurnContext({
+        ...(config.docsMode === true ? { docsMode: true } : {}),
+        ...(config.sheetsMode === true ? { sheetsMode: true } : {}),
+        ...(config.slidesMode === true ? { slidesMode: true } : {}),
+      })
+    }
     /** @type {Map<string, { effort: string, reason: 'aborted'|'interrupted'|'partial'|'blocked' }>} effort of an immediately preceding aborted or PARTIAL/BLOCKED turn per session */
     const interruptedEffortBySession = new Map()
     /** @type {Map<string, { turn: number, label: 'DONE'|'PARTIAL'|'BLOCKED'|undefined }>} latest final assistant completion label per session */
@@ -5128,10 +5673,14 @@ export function apply(ctx, config = {}) {
         // and it is not the turn's user prompt.
         if (isInternalNotice(message.source)) return
         try {
-          const anchorText = (Array.isArray(message.content) ? message.content : [])
+          const claimedText = (Array.isArray(message.content) ? message.content : [])
             .filter(block => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
             .map(block => block.text)
             .join('\n')
+          // Prefer the companion's raw prompt when it is verifiably part of this
+          // claimed message; otherwise strip the injected blocks from the claim.
+          const contextPrompt = typeof bridge.turnContext?.prompt === 'string' ? bridge.turnContext.prompt.trim() : ''
+          const anchorText = contextPrompt.length > 0 && claimedText.includes(contextPrompt) ? contextPrompt : claimedText
           if (anchorText.trim().length > 0) taskAnchor.claim(anchorText)
         } catch {
           // Anchor tracking must never break a turn.
@@ -5152,11 +5701,9 @@ export function apply(ctx, config = {}) {
         if (text.trim().length === 0) return
         claimedPrompt = { turn, text }
         if (sessionId !== undefined) {
-          if (text.includes('<docs_mode>')) {
-            docsBlockBySession.delete(sessionId)
-            docsBlockBySession.set(sessionId, true)
-            if (docsBlockBySession.size > 50) docsBlockBySession.delete(docsBlockBySession.keys().next().value)
-          }
+          if (text.includes('<google_workspace_mode>')) markPackBlockSent('google_workspace', sessionId)
+          if (text.includes('<docs_mode>')) markPackBlockSent('docs', sessionId)
+          if (text.includes('<sheets_mode>')) markPackBlockSent('sheets', sessionId)
           viewDelta.seedFromPrompt(sessionId, text, typeof message.id === 'string' ? message.id : undefined)
         }
         const effort = resolveTurnEffort(agent, turn)
@@ -5284,7 +5831,7 @@ export function apply(ctx, config = {}) {
           sitePackRuntime.resetSession(session?.id)
           if (session?.id !== undefined && session?.id !== null) {
             const sid = String(session.id)
-            docsBlockBySession.delete(sid)
+            for (const map of Object.values(packBlocksBySession)) map.delete(sid)
             interruptedEffortBySession.delete(sid)
             lastAssistantLabelBySession.delete(sid)
           }
@@ -5367,6 +5914,7 @@ export function apply(ctx, config = {}) {
         if (type === 'tool/result') {
           const data = isRecord(event.data) ? event.data : {}
           docsFinalCheck.observeToolResult(session?.id, data)
+          sheetsFinalCheck.observeToolResult(session?.id, data)
           planRuntime.observeToolResult(session, data)
           const transition = imageTransitions.observe(session, event)
           scheduleImagePrune(session, 'mid', transition)
@@ -5434,6 +5982,11 @@ export function apply(ctx, config = {}) {
               docsFinalCheck.endTurn(session?.id, turn, outcome)
             } catch (error) {
               bridge.logEvent('turn.outcome.error', { part: 'docs', turn, message: error instanceof Error ? error.message : String(error) }, 'warn')
+            }
+            try {
+              sheetsFinalCheck.endTurn(session?.id, turn, outcome)
+            } catch (error) {
+              bridge.logEvent('turn.outcome.error', { part: 'sheets', turn, message: error instanceof Error ? error.message : String(error) }, 'warn')
             }
             bridge.activity({ kind: 'turn-outcome', sessionId: session?.id === undefined ? undefined : String(session.id), turn, ...outcome })
           }
@@ -5511,70 +6064,82 @@ export function apply(ctx, config = {}) {
         }
         const awaitingUser = helpRuntime.requestedForSession(sessionId) !== undefined || confirmRuntime.requestedForSession(sessionId) !== undefined
         if (planRuntime.stopping({ agent, turn, signal, awaitingUser })) return
-        const state = docsFinalCheck.forTurn(sessionId, turn)
-        if (state === undefined) return
-        const details = {
-          sessionId: String(sessionId), turn, lastMutation: state.lastMutation, lastRead: state.lastRead,
-        }
-        if (signal?.aborted) {
-          bridge.logEvent('docs.final.check', {
-            ...details, outcome: 'aborted', reason: state.needsRead ? state.lastReason : state.evidence,
-          }, 'info')
-          return
-        }
-        if (state.needsRead && !state.nudged) {
-          if (helpRuntime.requestedForSession(sessionId) !== undefined || confirmRuntime.requestedForSession(sessionId) !== undefined) {
-            // The turn is already stopping to ask the user (and browser tools
-            // are locked until the user replies), so do not nudge a final read.
-            state.nudged = true
-            state.lastReason = 'awaiting-user'
-            bridge.logEvent('docs.final.check', {
-              ...details, outcome: 'skipped-awaiting-user', reason: 'awaiting-user',
-            }, 'info')
-            return
-          }
-          if (docsFinalCheck.docsDocumentTabOpen() === false) {
-            // The document is gone (trashed or deleted, or its tab navigated to
-            // Drive): a forced browser_docs_read can only fail the tab check
-            // (2026-12-02). Keep the turn honestly unverified instead.
-            state.nudged = true
-            state.lastReason = 'no-docs-tab'
-            bridge.logEvent('docs.final.check', {
-              ...details, outcome: 'skipped-no-docs-tab', reason: 'no-docs-tab',
-            }, 'info')
-            return
-          }
-          state.nudged = true
-          const text = 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards; if you make further generic UI/key/menu edits after this read, call browser_docs_read once more after your final edit so the final state is verified. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.'
-          const message = Object.freeze({
-            id: randomUUID(),
-            role: 'user',
-            source: Object.freeze({ kind: 'agent-notice', form: 'notice', summary: 'Docs final evidence check' }),
-            content: Object.freeze([Object.freeze({ type: 'text', text })]),
-          })
+        const runFinalCheckStopping = (finalCheck, { eventName, summary, text }) => {
           try {
-            agent.steer(message)
+            const state = finalCheck.forTurn(sessionId, turn)
+            if (state === undefined) return false
+            const details = {
+              sessionId: String(sessionId), turn, lastMutation: state.lastMutation, lastRead: state.lastRead,
+            }
+            if (signal?.aborted) {
+              bridge.logEvent(eventName, {
+                ...details, outcome: 'aborted', reason: state.needsRead ? state.lastReason : state.evidence,
+              }, 'info')
+              return false
+            }
+            if (state.needsRead && !state.nudged) {
+              if (awaitingUser) {
+                state.nudged = true
+                state.lastReason = 'awaiting-user'
+                bridge.logEvent(eventName, {
+                  ...details, outcome: 'skipped-awaiting-user', reason: 'awaiting-user',
+                }, 'info')
+                return false
+              }
+              if (finalCheck.hasTabOpen() === false) {
+                state.nudged = true
+                state.lastReason = finalCheck.noTabReason
+                bridge.logEvent(eventName, {
+                  ...details, outcome: `skipped-${finalCheck.noTabReason}`, reason: finalCheck.noTabReason,
+                }, 'info')
+                return false
+              }
+              state.nudged = true
+              const message = Object.freeze({
+                id: randomUUID(),
+                role: 'user',
+                source: Object.freeze({ kind: 'agent-notice', form: 'notice', summary }),
+                content: Object.freeze([Object.freeze({ type: 'text', text })]),
+              })
+              try {
+                agent.steer(message)
+              } catch (error) {
+                bridge.logEvent(eventName, {
+                  ...details, outcome: 'error', reason: error instanceof Error ? error.message : String(error),
+                }, 'warn')
+                return false
+              }
+              bridge.logEvent(eventName, {
+                ...details, outcome: 'nudged', reason: state.lastReason ?? 'final-evidence-missing',
+              }, 'info')
+              return true
+            }
+            bridge.logEvent(eventName, {
+              ...details,
+              outcome: state.needsRead ? 'allowed-unverified' : 'satisfied',
+              reason: state.needsRead ? state.lastRead ?? 'one-nudge-only' : state.evidence,
+            }, state.needsRead ? 'warn' : 'info')
+            return false
           } catch (error) {
-            bridge.logEvent('docs.final.check', {
-              ...details, outcome: 'error', reason: error instanceof Error ? error.message : String(error),
+            bridge.logEvent(eventName, {
+              sessionId: sessionId === undefined ? undefined : String(sessionId), turn,
+              outcome: 'error', reason: error instanceof Error ? error.message : String(error),
             }, 'warn')
-            return
+            return false
           }
-          bridge.logEvent('docs.final.check', {
-            ...details, outcome: 'nudged', reason: state.lastReason ?? 'final-evidence-missing',
-          }, 'info')
-          return
         }
-        bridge.logEvent('docs.final.check', {
-          ...details,
-          outcome: state.needsRead ? 'allowed-unverified' : 'satisfied',
-          reason: state.needsRead ? state.lastRead ?? 'one-nudge-only' : state.evidence,
-        }, state.needsRead ? 'warn' : 'info')
-      } catch (error) {
-        bridge.logEvent('docs.final.check', {
-          sessionId: sessionId === undefined ? undefined : String(sessionId), turn,
-          outcome: 'error', reason: error instanceof Error ? error.message : String(error),
-        }, 'warn')
+        if (runFinalCheckStopping(docsFinalCheck, {
+          eventName: 'docs.final.check',
+          summary: 'Docs final evidence check',
+          text: 'Your original user request still governs the task. For evidence about the document changes so far, call browser_docs_read exactly once with format:"html", offset:0, and max_chars:100000. Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards; if you make further generic UI/key/menu edits after this read, call browser_docs_read once more after your final edit so the final state is verified. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.',
+        })) return
+        runFinalCheckStopping(sheetsFinalCheck, {
+          eventName: 'sheets.final.check',
+          summary: 'Sheets final evidence check',
+          text: 'Your original user request still governs the task. For evidence about the spreadsheet changes so far, call browser_sheets_read once with include:"both". Use what the export shows; if it fails or is incomplete, leave the affected changes unverified rather than retrying the check or repeating edits. Continue any unfinished requested work under the usual safeguards; if you make further generic UI/key/menu edits after this read, call browser_sheets_read once more after your final edit so the final state is verified. In your response, include the requested deliverables and distinguish confirmed changes from uncertainty.',
+        })
+      } catch {
+        // Final-check steering must never crash turn-stopping.
       }
     })
 
@@ -5715,7 +6280,11 @@ export function apply(ctx, config = {}) {
       bridgeUrl,
       tools: [...toolNames, BROWSER_PLAN_TOOL.name],
       availableTools: [...availableNames, BROWSER_PLAN_TOOL.name],
-      conditionalTools: { docs: availableNames.filter(name => name.startsWith('browser_docs_')) },
+      conditionalTools: {
+        google_workspace: availableNames.filter(name => name.startsWith('browser_google_')),
+        docs: availableNames.filter(name => name.startsWith('browser_docs_')),
+        sheets: availableNames.filter(name => name.startsWith('browser_sheets_')),
+      },
       guard: { maxRepeatedCalls, maxObservationRepeats, maxNavigationRepeats },
       imageBudget: { imageHistoryKeep, midTurnGap: midTurnImageGap },
     }, 'info')

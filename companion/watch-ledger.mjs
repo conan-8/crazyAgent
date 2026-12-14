@@ -18,7 +18,7 @@ import { expandIdRanges } from '../packages/dsh-browser-extension/lib/view-delta
 /** Observation tools that mutate nothing (the OBSERVE_ONLY list, §3.3.2). */
 export const READ_ONLY_TOOLS = Object.freeze(new Set([
   'browser_screenshot', 'browser_read_text', 'browser_find', 'browser_tabs',
-  'browser_places', 'browser_docs_read', 'browser_downloads', 'browser_wait_for',
+  'browser_places', 'browser_docs_read', 'browser_sheets_read', 'browser_downloads', 'browser_wait_for',
 ]))
 
 /**

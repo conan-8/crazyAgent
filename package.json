@@ -1,6 +1,6 @@
 {
   "name": "crazyagent",
-  "version": "2.7.3",
+  "version": "2.8.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek-optimised Chrome/Edge browser agent with guarded actions and Google Docs editing",
@@ -17,6 +17,7 @@
     "test:changed": "node scripts/run-tests.mjs --changed",
     "test:list": "node scripts/run-tests.mjs --list",
     "test:docs": "node scripts/run-tests.mjs --suite docs",
+    "test:sheets": "node scripts/run-tests.mjs --suite sheets",
     "test:targeting": "node scripts/run-tests.mjs --suite targeting",
     "test:executor": "node scripts/run-tests.mjs --suite executor",
     "test:ui": "node scripts/run-tests.mjs --suite ui",

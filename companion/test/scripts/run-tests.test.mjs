@@ -145,6 +145,8 @@ test('selectAffectedTests enforces non-import contracts, shared harnesses, and c
     'packages/dsh-browser-extension/test/runtime/task-anchor-provider.test.mjs',
     'packages/dsh-browser-extension/test/runtime/tools-core.test.mjs',
     'packages/dsh-browser-extension/test/runtime/tools-guards-and-retries.test.mjs',
+    'packages/dsh-browser-extension/test/sheets/sheets-final-check.test.mjs',
+    'packages/dsh-browser-extension/test/sheets/tools-sheets.test.mjs',
     'packages/dsh-browser-extension/test/views/tools-actions.test.mjs',
     'packages/dsh-browser-extension/test/views/tools-batch-and-expect.test.mjs',
     'packages/dsh-browser-extension/test/views/tools-views.test.mjs',

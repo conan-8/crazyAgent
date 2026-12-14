@@ -506,3 +506,19 @@ test('findScrollScanProbe honors an explicit container point and reports canvas 
   assert.equal(miss.restored, true)
   assert.equal(feed.scrollTop, beforeMiss, 'a miss must restore the position the scan started from')
 })
+
+test('findScrollScanProbe reports the steps and nodes it scanned on every failure', async t => {
+  const { feed } = setupVirtualizedFeedDom(t, 25)
+  feed.scrollTop = 100
+
+  const miss = await findScrollScanProbe({ query: 'NON_EXISTENT', reveal: true })
+  assert.equal(miss.ok, false)
+  assert.equal(miss.code, 'FIND_NOT_FOUND')
+  assert.ok(miss.scrollSteps >= 5, `a full scan must report its steps (got ${miss.scrollSteps})`)
+  assert.ok(miss.scannedNodes > 0, 'a full scan must report the nodes it read')
+
+  const ordinalMiss = await findScrollScanProbe({ query: 'NON_EXISTENT', occurrence: 'first', reveal: true, maxMatches: 1 })
+  assert.equal(ordinalMiss.ok, false)
+  assert.equal(ordinalMiss.code, 'FIND_OCCURRENCE_NOT_FOUND')
+  assert.ok(ordinalMiss.scrollSteps >= 5)
+})

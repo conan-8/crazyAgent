@@ -23,12 +23,53 @@ jobs:
       - name: Run npm test
         run: npm test
 
+  changes:
+    name: Detect Android-relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.detect.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          out() { echo "android=$1" >> "$GITHUB_OUTPUT"; }
+          if [[ "$EVENT_NAME" == "push" && ( "$GITHUB_REF" == "refs/heads/main" || "$GITHUB_REF" == refs/tags/* ) ]]; then
+            out true
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE="$PR_BASE_SHA"
+          else
+            BASE="$PUSH_BEFORE_SHA"
+          fi
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            out true
+            exit 0
+          fi
+          if git diff --name-only "$BASE...$HEAD_SHA" | grep -Eq '^(android/|companion/remote-|companion/marathon\.mjs$|companion/protocol\.mjs$|scripts/remote-protocol-fixtures\.mjs$|\.github/workflows/test\.yml$)'; then
+            out true
+          else
+            out false
+          fi
+
   android:
     # Optional and independent: this job can never block the Node job.
     # Toolchain pinned from android/README.md and android/gradle/libs.versions.toml:
     # Temurin JDK 21, Android SDK platforms;android-37.0 + build-tools;36.1.0,
     # Gradle wrapper 9.9.0 (compileSdk 37 / targetSdk 36 / minSdk 26, Java 17 bytecode).
     name: Android unit tests and lint
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

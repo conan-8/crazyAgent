@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { AUTO_CAPTURE_NOTE, CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, MARATHON_OFF_NOTE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../../prompt.mjs'
-import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../../../packages/dsh-browser-extension/lib/guidance.js'
+import { AUTO_CAPTURE_NOTE, CONFIRM_MODE_GUIDANCE, MARATHON_MODE_GUIDANCE, MARATHON_OFF_NOTE, buildPromptBlocks, formatViewText, isDocsDocumentUrl, isSheetsSpreadsheetUrl, isSlidesPresentationUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from '../../prompt.mjs'
+import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE, GOOGLE_WORKSPACE_GUIDANCE, SHEETS_MODE_GUIDANCE } from '../../../packages/dsh-browser-extension/lib/guidance.js'
 
 function view(overrides = {}) {
   return {
@@ -202,6 +202,20 @@ test('docs mode appends the conditional Docs block only when armed, alongside pl
   // standing core is materially smaller than the pre-D2 guidance.
   assert.ok(CORE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length <= 17_100)
   assert.ok(CORE_GUIDANCE.length < 12_000, `core guidance should leave headroom, got ${CORE_GUIDANCE.length}`)
+})
+
+test('Google Sheets and Slides URL helpers and conditional guidance blocks work cleanly', () => {
+  assert.equal(isSheetsSpreadsheetUrl('https://docs.google.com/spreadsheets/d/abc123/edit?gid=0#gid=0'), true)
+  assert.equal(isSheetsSpreadsheetUrl('https://docs.google.com/spreadsheets/u/1/d/abc123/edit'), true)
+  assert.equal(isSheetsSpreadsheetUrl('https://docs.google.com/document/d/abc123/edit'), false)
+  assert.equal(isSlidesPresentationUrl('https://docs.google.com/presentation/d/abc123/edit'), true)
+  assert.equal(isSlidesPresentationUrl('https://docs.google.com/spreadsheets/d/abc123/edit'), false)
+  const now = new Date('2026-12-10T12:00:00.000Z')
+  const sheetsText = buildPromptBlocks(view(), 'Set B5', now, [], { googleWorkspaceMode: true, sheetsMode: true })[0].text
+  assert.ok(sheetsText.includes(GOOGLE_WORKSPACE_GUIDANCE))
+  assert.ok(sheetsText.includes(SHEETS_MODE_GUIDANCE))
+  assert.ok(sheetsText.indexOf('<google_workspace_mode>') < sheetsText.indexOf('<sheets_mode>'))
+  assert.ok(sheetsText.endsWith('Set B5'))
 })
 
 test('buildPromptBlocks falls back to text when no image is available', () => {

@@ -8,7 +8,7 @@
  * DSH admits it to durable attachment storage before the prompt is accepted.
  */
 
-import { DOCS_MODE_GUIDANCE } from '../packages/dsh-browser-extension/lib/guidance.js'
+import { DOCS_MODE_GUIDANCE, GOOGLE_WORKSPACE_GUIDANCE, SHEETS_MODE_GUIDANCE } from '../packages/dsh-browser-extension/lib/guidance.js'
 import { PLAN_LIMITS } from '../packages/dsh-browser-extension/lib/plan.js'
 import { formatViewLabels } from '../packages/dsh-browser-extension/lib/view-labels.js'
 
@@ -131,6 +131,32 @@ export function isDocsDocumentUrl(url) {
   }
 }
 
+export function isSheetsSpreadsheetUrl(url) {
+  if (typeof url !== 'string') return false
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' && parsed.hostname === 'docs.google.com'
+      && /^\/spreadsheets\/(?:u\/\d+\/)?d\//u.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+export function isSlidesPresentationUrl(url) {
+  if (typeof url !== 'string') return false
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' && parsed.hostname === 'docs.google.com'
+      && /^\/presentation\/(?:u\/\d+\/)?d\//u.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+export function isGoogleWorkspaceUrl(url) {
+  return isDocsDocumentUrl(url) || isSheetsSpreadsheetUrl(url) || isSlidesPresentationUrl(url)
+}
+
 export function normalizeImageAttachments(value) {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw new Error('images must be an array')
@@ -217,7 +243,7 @@ export const AUTO_CAPTURE_NOTE = '[Automatic screenshot of the current tab, take
  * @param {string} text
  * @param {Date} now
  * @param {Array<{mimeType: string, data: string}>} images
- * @param {{planMode?: boolean, marathonOff?: boolean, confirmMode?: boolean, docsMode?: boolean, diaryBlock?: string, sessionRulesBlock?: string, marathon?: {seed?: unknown}}} [options]
+ * @param {{planMode?: boolean, marathonOff?: boolean, confirmMode?: boolean, googleWorkspaceMode?: boolean, docsMode?: boolean, sheetsMode?: boolean, diaryBlock?: string, sessionRulesBlock?: string, marathon?: {seed?: unknown}}} [options]
  * @returns {Array<Record<string, unknown>>}
  */
 export function buildPromptBlocks(view, text, now = new Date(), images = [], options = {}) {
@@ -227,11 +253,13 @@ export function buildPromptBlocks(view, text, now = new Date(), images = [], opt
   const planGuidance = options.planMode === true ? `\n\n${marathonModeBlock(options.marathon?.seed)}` : ''
   const marathonOffGuidance = options.planMode !== true && options.marathonOff === true ? `\n\n${MARATHON_OFF_NOTE}` : ''
   const confirmGuidance = options.confirmMode === true ? `\n\n${CONFIRM_MODE_GUIDANCE}` : ''
+  const googleWorkspaceGuidance = options.googleWorkspaceMode === true ? `\n\n${GOOGLE_WORKSPACE_GUIDANCE}` : ''
   const docsGuidance = options.docsMode === true ? `\n\n${DOCS_MODE_GUIDANCE}` : ''
+  const sheetsGuidance = options.sheetsMode === true ? `\n\n${SHEETS_MODE_GUIDANCE}` : ''
   const diaryGuidance = typeof options.diaryBlock === 'string' && options.diaryBlock.length > 0 ? `\n\n${options.diaryBlock}` : ''
   const sessionRulesGuidance = typeof options.sessionRulesBlock === 'string' && options.sessionRulesBlock.length > 0 ? `\n\n${options.sessionRulesBlock}` : ''
   /** @type {Array<Record<string, unknown>>} */
-  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${marathonOffGuidance}${confirmGuidance}${docsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
+  const blocks = [{ type: 'text', text: `${header}\n\n${formatTimeContext(now)}${planGuidance}${marathonOffGuidance}${confirmGuidance}${googleWorkspaceGuidance}${docsGuidance}${sheetsGuidance}${diaryGuidance}${sessionRulesGuidance}\n\n${text}` }]
   for (const image of images) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
   if (typeof view?.image?.data === 'string' && view.image.data.length > 0 && typeof view.image.mimeType === 'string') {
     blocks.push({ type: 'text', text: AUTO_CAPTURE_NOTE })

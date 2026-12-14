@@ -26,6 +26,8 @@ const OPERATION_TOOLS = Object.freeze({
   hover: 'browser_hover',
   read_text: 'browser_read_text',
   clipboard: 'browser_clipboard',
+  google: 'browser_google_rename',
+  sheets: 'browser_sheets_edit_cell',
 })
 
 function clean(value, max = 64) {
@@ -122,6 +124,30 @@ function docsResult(action, status) {
   return ['partial', 'failed', 'unverified'].includes(status) ? `${summary} · Needs review` : summary
 }
 
+function googleResult(action, app, status) {
+  const noun = app === 'docs' ? 'document' : app === 'sheets' ? 'spreadsheet' : app === 'slides' ? 'presentation' : 'file'
+  const summary = action === 'rename' ? `Renamed the ${noun}` : `Updated the ${noun}`
+  return ['partial', 'failed', 'unverified'].includes(status) ? `${summary} · Needs review` : summary
+}
+
+function sheetsCellLabel(cell) {
+  const value = typeof cell === 'string' ? cell.trim().toUpperCase() : ''
+  return /^[A-Z]{1,3}\d{1,8}$/u.test(value) ? value : ''
+}
+
+function sheetsResult(action, status, cell, cleared = false) {
+  const ref = sheetsCellLabel(cell)
+  const summary = action === 'read' ? 'Read the spreadsheet'
+    : action === 'edit_cell'
+      ? (cleared ? (ref ? `Cleared cell ${ref}` : 'Cleared the cell') : (ref ? `Updated cell ${ref}` : 'Updated the cell'))
+      : action === 'write_range' ? 'Wrote cells to the spreadsheet'
+        : action === 'format' ? 'Formatted the spreadsheet'
+          : action === 'structure' ? 'Updated the spreadsheet layout'
+            : action === 'find_replace' ? 'Updated matching cells in the spreadsheet'
+              : 'Updated the spreadsheet'
+  return ['partial', 'failed', 'unverified'].includes(status) ? `${summary} · Needs review` : summary
+}
+
 export function reasoningActivityText(value) {
   return String(value ?? '')
     .replace(/clicked\s+label\s+\d+\s*:\s*\S+\s+("(?:\\.|[^"\\])*")/giu, match => {
@@ -178,7 +204,7 @@ export function toolRunningText(name, rawArgs = {}) {
     case 'browser_upload': return 'Attaching the file…'
     case 'browser_dialog': return args.action === 'dismiss' ? 'Dismissing the dialog…' : 'Accepting the dialog…'
     case 'browser_table': return args.action === 'read' ? 'Reading the table…' : 'Updating the table…'
-    case 'browser_docs_rename': return 'Renaming the document…'
+    case 'browser_google_rename': return 'Renaming the file…'
     case 'browser_docs_replace': return 'Updating the document text…'
     case 'browser_docs_page_setup': return 'Updating page setup…'
     case 'browser_docs_write': return 'Writing to the document…'
@@ -186,6 +212,16 @@ export function toolRunningText(name, rawArgs = {}) {
     case 'browser_docs_read': return 'Reading the document…'
     case 'browser_docs_select_text': return 'Selecting text in the document…'
     case 'browser_docs_format': return 'Formatting the document text…'
+    case 'browser_sheets_read': return 'Reading the spreadsheet…'
+    case 'browser_sheets_edit_cell': {
+      const ref = sheetsCellLabel(args.cell)
+      if (args.value === '') return ref ? `Clearing cell ${ref}…` : 'Clearing the cell…'
+      return ref ? `Updating cell ${ref}…` : 'Updating the cell…'
+    }
+    case 'browser_sheets_write_range': return 'Writing cells to the spreadsheet…'
+    case 'browser_sheets_format': return 'Formatting the spreadsheet…'
+    case 'browser_sheets_structure': return 'Updating the spreadsheet layout…'
+    case 'browser_sheets_find_replace': return args.find ? `Replacing ${quoted(args.find)} in the spreadsheet…` : 'Finding and replacing in the spreadsheet…'
     case 'browser_plan': return 'Updating the plan…'
     case 'agent_request_help': return 'Asking for your help…'
     case 'agent_request_confirmation': return 'Asking for your approval…'
@@ -194,6 +230,18 @@ export function toolRunningText(name, rawArgs = {}) {
 }
 
 export function browserRunningText(op, args = {}) {
+  const parsed = parseArgs(args)
+  if (op === 'sheets') {
+    const sheetsTool = {
+      read: 'browser_sheets_read',
+      edit_cell: 'browser_sheets_edit_cell',
+      write_range: 'browser_sheets_write_range',
+      format: 'browser_sheets_format',
+      structure: 'browser_sheets_structure',
+      find_replace: 'browser_sheets_find_replace',
+    }[parsed.action] ?? OPERATION_TOOLS[op]
+    return toolRunningText(sheetsTool, parsed)
+  }
   return toolRunningText(OPERATION_TOOLS[op], args)
 }
 
@@ -276,6 +324,12 @@ export function browserResultSummary(op, result, rawArgs = {}) {
     }
     case 'dialog': return (result.dialog?.action ?? args.action) === 'dismiss' ? 'Dismissed the dialog' : 'Accepted the dialog'
     case 'table': return (result.summary?.action ?? args.action) === 'read' ? 'Read the table' : 'Updated the table'
+    case 'google': return googleResult(result.google?.action ?? args.action, result.google?.app, result.google?.status)
+    case 'sheets': {
+      const sheets = result.sheets ?? {}
+      const cleared = args.value === '' || sheets.after === ''
+      return sheetsResult(sheets.action ?? args.action, sheets.status, sheets.cell ?? args.cell, cleared)
+    }
     case 'docs': return docsResult(result.docs?.action ?? args.action, result.docs?.status)
     case 'batch': {
       const batch = result.batch ?? {}
@@ -359,7 +413,7 @@ function successText(name, args, text) {
     case 'browser_dialog': return args.action === 'dismiss' ? 'Dismissed the dialog' : 'Accepted the dialog'
     case 'browser_wait_for': return 'Finished waiting'
     case 'browser_batch': return 'Finished the actions'
-    case 'browser_docs_rename': return docsResult('rename')
+    case 'browser_google_rename': return googleResult('rename')
     case 'browser_docs_replace': return docsResult('replace_text')
     case 'browser_docs_page_setup': return docsResult('page_setup')
     case 'browser_docs_write': return docsResult('write')
@@ -367,6 +421,12 @@ function successText(name, args, text) {
     case 'browser_docs_read': return docsResult('read')
     case 'browser_docs_select_text': return docsResult('select_text')
     case 'browser_docs_format': return docsResult('format')
+    case 'browser_sheets_read': return sheetsResult('read')
+    case 'browser_sheets_edit_cell': return sheetsResult('edit_cell', undefined, args.cell, args.value === '')
+    case 'browser_sheets_write_range': return sheetsResult('write_range')
+    case 'browser_sheets_format': return sheetsResult('format')
+    case 'browser_sheets_structure': return sheetsResult('structure')
+    case 'browser_sheets_find_replace': return sheetsResult('find_replace')
     case 'browser_plan': return 'Updated the plan'
     case 'agent_request_help': return 'Asked for your help'
     case 'agent_request_confirmation': return 'Asked for your approval'
@@ -394,6 +454,8 @@ export function toolErrorSummary(name, detail = '', explicitCode = '') {
   if (has('PAUSED')) return 'Browser access is paused.'
   if (has('MALFORMED_RESPONSE')) return 'The model’s response couldn’t be used. Please try again.'
   if (name?.startsWith('browser_docs_')) return 'The document action couldn’t be completed safely. Details are in the debug log.'
+  if (name?.startsWith('browser_sheets_')) return 'The spreadsheet action couldn’t be completed safely. Details are in the debug log.'
+  if (name?.startsWith('browser_google_')) return 'The Google Workspace action couldn’t be completed safely. Details are in the debug log.'
   const action = name === 'browser_click' || name === 'browser_click_at' || name === 'browser_click_role' ? 'click'
     : name === 'browser_switch_tab' ? 'switch tabs'
       : name === 'browser_type' ? 'enter text'

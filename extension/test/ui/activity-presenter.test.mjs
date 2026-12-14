@@ -105,12 +105,37 @@ test('every standing browser tool has a safe fallback instead of echoing raw out
     'browser_read_text', 'browser_find', 'browser_tabs', 'browser_places', 'browser_switch_tab',
     'browser_type', 'browser_press_key', 'browser_clipboard', 'browser_downloads', 'browser_download',
     'browser_upload', 'browser_navigate', 'browser_dialog', 'browser_wait_for', 'browser_batch', 'browser_plan',
-    'browser_docs_rename', 'browser_docs_replace', 'browser_docs_page_setup', 'browser_docs_write',
+    'browser_google_rename', 'browser_docs_replace', 'browser_docs_page_setup', 'browser_docs_write',
     'browser_docs_table', 'browser_docs_read', 'browser_docs_select_text', 'browser_docs_format',
+    'browser_sheets_read', 'browser_sheets_edit_cell', 'browser_sheets_write_range',
+    'browser_sheets_format', 'browser_sheets_structure', 'browser_sheets_find_replace',
   ]
   for (const name of names) {
     const summary = toolResultSummary({ name, text: '{"label":495,"tab_id":239247924,"html":"<main>raw</main>"}' })
     assert.ok(summary.length > 0, name)
     assert.doesNotMatch(summary, /browser_|[{}]|<main>|239247924|495/u, `${name}: ${summary}`)
   }
+})
+
+test('google workspace and sheets activity summaries stay clean and app-aware', () => {
+  assert.equal(browserRunningText('google', { action: 'rename' }), 'Renaming the file…')
+  assert.equal(browserRunningText('sheets', { action: 'read' }), 'Reading the spreadsheet…')
+  assert.equal(browserRunningText('sheets', { action: 'edit_cell', cell: 'b5', value: '100' }), 'Updating cell B5…')
+  assert.equal(browserRunningText('sheets', { action: 'edit_cell', cell: 'C3', value: '' }), 'Clearing cell C3…')
+  assert.equal(browserRunningText('sheets', { action: 'write_range' }), 'Writing cells to the spreadsheet…')
+  assert.equal(browserRunningText('sheets', { action: 'format' }), 'Formatting the spreadsheet…')
+  assert.equal(browserRunningText('sheets', { action: 'structure' }), 'Updating the spreadsheet layout…')
+  assert.equal(browserRunningText('sheets', { action: 'find_replace', find: 'TBD' }), 'Replacing “TBD” in the spreadsheet…')
+  assert.equal(browserResultSummary('google', { google: { action: 'rename', app: 'sheets', status: 'renamed' } }), 'Renamed the spreadsheet')
+  assert.equal(browserResultSummary('google', { google: { action: 'rename', app: 'slides', status: 'renamed' } }), 'Renamed the presentation')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'read', status: 'completed' } }), 'Read the spreadsheet')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'edit_cell', cell: 'B5', status: 'completed', after: '100' } }), 'Updated cell B5')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'edit_cell', cell: 'C3', status: 'completed', after: '' } }), 'Cleared cell C3')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'write_range', status: 'completed' } }), 'Wrote cells to the spreadsheet')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'format', status: 'completed' } }), 'Formatted the spreadsheet')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'structure', status: 'completed' } }), 'Updated the spreadsheet layout')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'find_replace', status: 'completed' } }), 'Updated matching cells in the spreadsheet')
+  assert.equal(browserResultSummary('sheets', { sheets: { action: 'edit_cell', cell: 'B5', status: 'failed' } }), 'Updated cell B5 · Needs review')
+  assert.equal(browserErrorSummary('sheets', 'SHEETS_READ_ONLY: view only'), 'The spreadsheet action couldn’t be completed safely. Details are in the debug log.')
+  assert.equal(browserErrorSummary('google', 'GOOGLE_WAIT_TIMEOUT: timed out'), 'The Google Workspace action couldn’t be completed safely. Details are in the debug log.')
 })

@@ -17,6 +17,34 @@ export const TASK_ANCHOR_MAX_CHARS = 800
 /** Turn-ending control tools never carry the reminder. */
 const CONTROL_TOOLS = new Set(['browser_plan', 'agent_request_help', 'agent_request_confirmation'])
 
+/** Blocks the companion or provider inject into a claimed user message. */
+const INJECTED_BLOCKS = [
+  'current_view', 'current_time', 'docs_mode', 'marathon_mode', 'marathon_off',
+  'confined_mode', 'consult_mode', 'watcher_advisory', 'user_diary', 'user_diary_site',
+  'user_diary_suggestion', 'session_rules', 'confirm_mode', 'user_confirmation',
+]
+/** Bare sentences the companion appends outside any block. */
+const INJECTED_SENTENCES = [
+  /\(No screenshot is attached for this turn\.[^)]*\)/giu,
+]
+
+/**
+ * Remove injected view/mode/diary blocks so an anchor quotes the user's own
+ * words. A claimed message carries `<current_view>` and friends ahead of the
+ * prompt, which would otherwise fill the whole clipped reminder.
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function stripInjectedBlocks(text) {
+  let out = String(text ?? '')
+  for (const tag of INJECTED_BLOCKS) {
+    out = out.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, 'giu'), ' ')
+    out = out.replace(new RegExp(`<${tag}\\b[^>]*/>`, 'giu'), ' ')
+  }
+  for (const sentence of INJECTED_SENTENCES) out = out.replace(sentence, ' ')
+  return out
+}
+
 function sanitize(text) {
   return String(text ?? '')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/gu, ' ')
@@ -32,7 +60,7 @@ function sanitize(text) {
  */
 export function clipAnchorPrompt(text, maxChars = TASK_ANCHOR_MAX_CHARS) {
   const limit = Math.max(1, Math.floor(Number(maxChars) || TASK_ANCHOR_MAX_CHARS))
-  const clean = sanitize(text)
+  const clean = sanitize(stripInjectedBlocks(text))
   return clean.length <= limit ? clean : `${clean.slice(0, limit - 1)}…`
 }
 

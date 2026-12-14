@@ -1,3 +1,42 @@
+# crazyAgent v2.8.0
+
+Changes since **v2.7.3**. This minor release adds layered Google Workspace & Google Sheets semantic editing (`browser_google_rename` + 6 `browser_sheets_*` tools), promotes `browser_plan` to a standing tool for complex normal turns, and ships the Tuff roadmap batch (lazy site packs, transition image offload, atomic typing/undo, composed & filtered text reads, virtualized text scroll, disappearance waits, SVG/icon labels, XHR settle, sustained Marathon steering, task anchor, and composer prompt recall).
+
+The extension, workspace package, and companion use version `2.8.0`. Android source is unchanged and remains `0.8.0 (7)`; the release carries the same signed APK as v2.7.1–v2.7.3, SHA-256 `3c6b02bb216328cdb65fcb8a793c13099fb1a44842d3061b3fd0f665b7998828`.
+
+## Google Workspace & Google Sheets (M1–M6)
+
+- **Layered site packs:** ordinary turns stay at **27 standing tools** (25 general + `agent_request_help` + `browser_plan`). Opening or navigating to a Chrome-authenticated Google Workspace URL lazily arms `'google_workspace'` (`browser_google_rename`, shared across Docs, Sheets, and Slides), `'docs'` (7 Docs tools, 35 total), and `'sheets'` (6 Sheets tools, 34 total; 28 on Slides; 41 on Docs+Sheets). Packs reset on `/new`, session switch, compaction, or companion restart.
+- **Six semantic Google Sheets tools:** parallel-safe `browser_sheets_read` (bounded ranges/offsets/formulas/metadata with zero debugger attach or focus changes) plus `sheetsFinalCheck` after generic UI edits; `browser_sheets_edit_cell` (Delete-only clear, Formula Bar re-check, `Alt+Enter`, protected/validation classification); `browser_sheets_write_range` (clipboard-preserving TSV paste fast path with sparse cell-stepping fallback and merged-cell interior pre-refusal); `browser_sheets_format` (1–50 edits, GM3 custom hex colors, fonts, number formats, borders, merges, `xl/styles.xml` verification); `browser_sheets_structure` (row/col insert/delete/resize, freeze, sheet tab switch/add/rename/duplicate/delete); and `browser_sheets_find_replace`.
+- **Shared Drive export & faster Docs verify:** Docs and Sheets share `extension/sidepanel/google-export.js`. Docs semantic verification tries one early export at 600 ms while Docs still shows "Saving…" and short-circuits only on an exact pass.
+
+## Standing `browser_plan` for normal turns
+
+- **`browser_plan` is now a standing tool** (27 standing tools total). Long or complex normal turns can create and update a live checklist in `#plan-dock` (with revision validation, stale reminders, completion nudges, reconnect restoration, and `remote.plan` forwarding), while short/trivial turns that omit `browser_plan` stay silent. `/marathon` (legacy alias `/plan`) keeps mandatory planning, cross-turn carry-over, `ended-incomplete`, and 60-second sustained deterministic steering.
+
+## Tuff roadmap batch (P1–P5)
+
+- **Context & schema savings (P1.1, P1.2):** Docs/Sheets/Workspace schemas load only when their site packs arm, and cross-page navigation, tab switches, or reliable reads offload older non-canvas tool screenshots immediately while preserving current-page, canvas, user, and refusal views.
+- **Input, undo & Docs reads (P2.1, P2.3, P2.4):** plain single-line inputs insert atomically with a final validation key (preserving one native undo transaction; short autocomplete fields keep per-character typing), native date/time/month/datetime-local inputs validate human formats without timezone drift, `<select>` typing fails closed with `NOT_SELECT`, `browser_docs_read` adds Markdown-backed checklist state and bounded image/geometry/table-width/anchor notes, and the Docs link-bubble selector targets the URL field without typing into Anchor Text.
+- **Reading, scrolling, waiting & targeting (P3.1–P3.5, P4.1):** `browser_read_text` adds literal `query` filtering (`any:true`, context merging, pagination) and composed open-shadow/same-origin-iframe reading; `browser_scroll {text}` scans virtualized containers and restores on miss; `browser_wait_for` and batch guards support `gone:true` with visible control attribute matching; labels expose bounded interactive SVG/`[icon: …]` names; dynamic batch steps pre-flight and relabel safely; DOM reorders report `listOrder` and preserve `attempted:false`; and post-input XHR/fetch waits settle up to 2.5 s while self-pruning long-poll URLs.
+- **Watcher, anchor & UI polish (P5.1–P5.3):** watcher adds `UNDO_THRASH` (including nested batch undos) and `SCREENSHOT_CHURN` soft signals plus 60-second sustained deterministic Marathon steering; non-plan turns append a clipped 20-call task anchor (stripping injected blocks); the composer adds prompt recall (last 50), plain-language error recovery actions, and detected intermediate `Medium` effort when a model advertises Low and High; and the yellow agent cursor coalesces queued glides during rapid click bursts.
+
+## Tooling, CI & planning docs
+
+- **Suite-based test runner:** `npm run test:changed`, `npm run test:<suite>` (including `test:sheets`), and `npm run test:list`. Android CI in `.github/workflows/test.yml` skips on non-Android PRs while still running on `main` and release tags.
+- **Service default:** `config/crazyagent.service` sets `CRAZYAGENT_MAX_TOKENS=32000`.
+- **Planning docs:** `V3-MASTERPLAN.md` records the crazyAgent v3 desktop architecture specification (planning document, not shipped behavior).
+
+## Verification
+
+- `npm test` passes **2175/2175** Node tests (135/135 files) at the release head; prompt budgets stay within ceiling (`CORE_GUIDANCE` 11,295 chars, Docs combined 17,082 ≤ 17,100, Sheets mode 2,141 ≤ 2,500, Sheets combined 13,592 ≤ 17,100).
+- Headless real-extension gate runner (`scripts/run-e2e-gates.mjs`): all **17/17** runnable suites pass (7 excluded), including `sheets` (56.5 s) and `work` (38/38 on isolated rerun after a transient CDP unsettled-await in the aggregate run).
+- **Live-accepted in real sidebar before packaging:** P1.1 lazy Docs pack, P1.2 transition image offload, P2.1 Docs By-URL Enter-commit path, P2.3 Docs Markdown checklist/meta read, P3.1 query + composed text read, P3.2 document-path text scroll, P3.3 `gone:true` waits, P3.4 SVG/icon labels, P3.5 `listOrder` drag, and P5.1 atomic undo + `UNDO_THRASH` + 60s deterministic Marathon steer.
+- **Unit / headless-fixture verified only (reload + companion restart + live soak still pending):** Google Sheets M1–M6 & `browser_google_rename` (zero live signed-in Sheets/Docs/Slides runs yet), Docs 600 ms early verification export, standing `browser_plan` on normal turns, task-anchor round-2 repair, cursor glide coalescing, P3.2 virtualized/inner-container scroll, P4.1 XHR settle, and P5.3 UI recall.
+- Android source is unchanged; the release carries the previously signature-verified APK noted above. Activation remains: reload the unpacked extension and reopen its panel, then restart the companion.
+
+---
+
 # crazyAgent v2.7.3
 
 Changes since **v2.7.2**. This patch is a provider and model-selection release: you bring your own OpenAI-compatible gateway, pick the model and Thinking effort right in the composer, and get latency-sorted OpenRouter routing by default. It also shortens the wait budgets, prunes mid-turn images, and adds a bounded single-control click repeat.

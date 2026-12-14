@@ -241,12 +241,14 @@ export class Bridge {
     })
   }
 
-  /** @param {string | undefined} turnId @param {{planMode?: boolean, confirmMode?: boolean, confirmGuard?: boolean, docsMode?: boolean, userPrompt?: string, planSeed?: {revision: number, items: Array<{content: string, status: string, reason?: string}>} | null, diaryContext?: {entries?: unknown[], deliveredIds?: unknown[]}}} [options] */
+  /** @param {string | undefined} turnId @param {{planMode?: boolean, confirmMode?: boolean, confirmGuard?: boolean, docsMode?: boolean, sheetsMode?: boolean, slidesMode?: boolean, userPrompt?: string, planSeed?: {revision: number, items: Array<{content: string, status: string, reason?: string}>} | null, diaryContext?: {entries?: unknown[], deliveredIds?: unknown[]}}} [options] */
   setTurnId(turnId, options = {}) {
     this.currentTurnId = turnId
     this.currentPlanMode = turnId !== undefined && options.planMode === true
     this.currentConfirmMode = turnId !== undefined && options.confirmMode === true
     this.currentDocsMode = turnId !== undefined && options.docsMode === true
+    this.currentSheetsMode = turnId !== undefined && options.sheetsMode === true
+    this.currentSlidesMode = turnId !== undefined && options.slidesMode === true
     this.currentTurnPrompt = turnId !== undefined && typeof options.userPrompt === 'string' ? options.userPrompt : ''
     this.currentEffortCarry = turnId !== undefined && isRecord(options.effortCarry) ? options.effortCarry : null
     // Backstop for the confirmation setting: on for a turn that has the
@@ -274,6 +276,23 @@ export class Bridge {
 
   setDocsMode(enabled) {
     this.currentDocsMode = enabled === true
+    this.#syncTurnContext()
+  }
+
+  setSheetsMode(enabled) {
+    this.currentSheetsMode = enabled === true
+    this.#syncTurnContext()
+  }
+
+  setSlidesMode(enabled) {
+    this.currentSlidesMode = enabled === true
+    this.#syncTurnContext()
+  }
+
+  setWorkspaceModes({ docsMode, sheetsMode, slidesMode } = {}) {
+    if (docsMode !== undefined) this.currentDocsMode = docsMode === true
+    if (sheetsMode !== undefined) this.currentSheetsMode = sheetsMode === true
+    if (slidesMode !== undefined) this.currentSlidesMode = slidesMode === true
     this.#syncTurnContext()
   }
 
@@ -312,6 +331,8 @@ export class Bridge {
       turnId: this.currentTurnId ?? null,
       prompt: this.currentTurnPrompt,
       ...(this.currentDocsMode ? { docsMode: true } : {}),
+      ...(this.currentSheetsMode ? { sheetsMode: true } : {}),
+      ...(this.currentSlidesMode ? { slidesMode: true } : {}),
       ...(this.currentEffortCarry === null ? {} : { effortCarry: this.currentEffortCarry }),
     })
   }

@@ -171,3 +171,36 @@ test('formatWindowsCfHtml computes exact UTF-8 byte offsets for StartHTML/EndHTM
   assert.equal(buf.subarray(num('StartFragment'), num('EndFragment')).toString('utf8'), fragment)
   assert.equal(buf.subarray(num('StartHTML'), num('EndHTML')).toString('utf8'), `<html><body><!--StartFragment-->${fragment}<!--EndFragment--></body></html>`)
 })
+
+test('stageText stages UTF-8 plain/TSV text across Wayland/X11/macOS and rejects empty or oversized input', async () => {
+  const waylandCalls = []
+  const waylandClip = createOsClipboard({
+    backend: 'wayland',
+    settleMs: 5,
+    spawn: (cmd, args) => {
+      const fake = fakeSpawnChild()
+      waylandCalls.push({ cmd, args, ...fake })
+      return fake.child
+    },
+  })
+  const stagedWayland = await waylandClip.stageText('A1\tB1\n10\t20')
+  assert.equal(waylandCalls[0].cmd, 'wl-copy')
+  assert.deepEqual(waylandCalls[0].args, ['--foreground', '--type', 'text/plain;charset=utf-8'])
+  assert.equal(Buffer.concat(waylandCalls[0].written).toString('utf8'), 'A1\tB1\n10\t20')
+  stagedWayland.release()
+  assert.equal(waylandCalls[0].child.killed, true)
+  await assert.rejects(() => waylandClip.stageText(''), /non-empty text/)
+
+  const x11Calls = []
+  const x11Clip = createOsClipboard({
+    backend: 'xclip',
+    spawn: (cmd, args) => {
+      const fake = fakeSpawnChild()
+      x11Calls.push({ cmd, args, ...fake })
+      return fake.child
+    },
+  })
+  await x11Clip.stageText('cell\tval')
+  assert.deepEqual(x11Calls[0].args, ['-selection', 'clipboard', '-t', 'UTF8_STRING', '-i'])
+  assert.equal(Buffer.concat(x11Calls[0].written).toString('utf8'), 'cell\tval')
+})

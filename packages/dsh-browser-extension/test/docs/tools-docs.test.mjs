@@ -72,15 +72,15 @@ test('browser_docs_format preserves the narrow legacy set_font route and statuse
   assert.match(removedBoolean.content[0].text, /docs.removedText=true/)
 })
 
-test('browser_docs_rename forwards a guarded rename and validates the title', async t => {
+test('browser_google_rename forwards a guarded rename and validates the title', async t => {
   const { server, url, commands } = await startFakeBridge({
-    respond: (op, args) => op === 'docs' && args.action === 'rename' ? {
-      op: 'docs',
+    respond: (op, args) => op === 'google' && args.action === 'rename' ? {
+      op: 'google',
       view: 'none',
       screenshotSkipped: true,
-      capture: { status: 'skipped', reason: 'DOCS_RENAME_VERIFIED' },
+      capture: { status: 'skipped', reason: 'GOOGLE_RENAME_VERIFIED' },
       tab: DOCS_SET_FONT.tab,
-      docs: { action: 'rename', status: 'renamed', verifiedBy: 'document-title', title: args.title },
+      google: { action: 'rename', app: 'docs', status: 'renamed', verifiedBy: 'document-title', title: args.title },
     } : undefined,
   })
   t.after(() => {
@@ -90,13 +90,13 @@ test('browser_docs_rename forwards a guarded rename and validates the title', as
   const fake = makeContext()
   apply(fake.ctx, { bridgeUrl: url, bridgeToken: 'test', requestTimeoutMs: 2_000 })
   t.after(() => fake.dispose())
-  const tool = fake.tools.get('browser_docs_rename')
+  const tool = fake.tools.get('browser_google_rename')
   assert.deepEqual(tool.parameters.required, ['title'])
   assert.equal(tool.parameters.additionalProperties, false)
-  const exec = { callId: 'c-docs-rename', signal: new AbortController().signal }
+  const exec = { callId: 'c-google-rename', signal: new AbortController().signal }
   const result = await tool.execute({ title: ' Release notes ' }, exec)
-  assert.deepEqual(commands.at(-1), { op: 'docs', args: { action: 'rename', title: 'Release notes' } })
-  assert.match(result.content[0].text, /docs.status=renamed docs.title="Release notes" docs.verifiedBy=document-title/)
+  assert.deepEqual(commands.at(-1), { op: 'google', args: { action: 'rename', title: 'Release notes' } })
+  assert.match(result.content[0].text, /google.status=renamed google.app=docs google.title="Release notes" google.verifiedBy=document-title/)
   assert.match(result.content[0].text, /title-field focus was verified before Enter/)
   assert.match(result.content[0].text, /view: skipped — no screenshot returned; completed result verified by the document title\./)
   assert.equal(result.content.filter(b => b.type === 'image').length, 0)
@@ -203,34 +203,28 @@ test('browser_docs_replace routes multiple edits to replace_many with complete a
   assert.match(partial.content[0].text, /docs.failure=.*"index":1.*"text":"missing"/)
 })
 
-test('browser_docs_format validates its schema, forwards desired states, and formats complete and partial results', async t => {
+test('browser_docs_format validates its schema and sends even a simple single edit through export-verified format_many', async t => {
   const { server, url, commands } = await startFakeBridge({
     delays: { docs: 150 },
     respond: (op, args) => {
-      if (op !== 'docs' || args.action !== 'format') return undefined
-      const attributes = ['paragraph_style', 'font_size', 'bold', 'italic', 'underline', 'font']
-        .filter(attribute => args[attribute] !== undefined)
-      const missing = args.font === 'Missing Sans'
-      const results = attributes.map(attribute => ({
-        attribute,
-        value: args[attribute],
-        status: missing && attribute === 'font' ? 'font_missing' : 'applied',
-        verifiedBy: 'toolbar',
-      }))
-      const appliedCount = results.filter(result => result.status === 'applied').length
+      if (op !== 'docs' || args.action !== 'format_many') return undefined
+      const [edit] = args.edits
+      const missing = edit.font === 'Missing Sans'
       return {
         ...DOCS_SET_FONT,
         docs: {
-          action: 'format',
+          action: 'format_many',
           status: missing ? 'partial' : 'completed',
-          matchCount: 1,
-          attributeCount: attributes.length,
-          appliedCount,
+          editCount: 1,
+          attemptedCount: 1,
+          verifiedCount: missing ? 0 : 1,
+          remainingCount: 0,
+          appliedCount: missing ? 0 : 1,
           alreadyAppliedCount: 0,
           fontAdded: false,
-          verifiedBy: 'toolbar',
-          results,
-          ...missing ? { failure: { attribute: 'font', code: 'DOCS_FONT_MISSING', message: 'Font is unavailable' } } : {},
+          verifiedBy: 'export',
+          results: [{ index: 0, text: edit.text, status: missing ? 'partial' : 'verified' }],
+          ...missing ? { failure: { index: 0, text: edit.text, attribute: 'font', code: 'DOCS_FONT_MISSING', message: 'Font is unavailable' } } : {},
         },
       }
     },
@@ -248,6 +242,7 @@ test('browser_docs_format validates its schema, forwards desired states, and for
   const editSchema = tool.parameters.properties.edits.items
   assert.equal(editSchema.properties.font_size.maximum, 400)
   assert.ok(editSchema.properties.paragraph_style.enum.includes('Title'))
+  assert.doesNotMatch(tool.description, /toolbar verification/)
   const exec = { callId: 'c-docs-format', signal: new AbortController().signal }
 
   const completed = await tool.execute({
@@ -255,19 +250,15 @@ test('browser_docs_format validates its schema, forwards desired states, and for
   }, exec)
   assert.deepEqual(commands.at(-1), {
     op: 'docs',
-    args: { action: 'format', text: 'Exact heading', paragraph_style: 'Title', font_size: 28, bold: true, italic: false, font: 'Syne' },
+    args: { action: 'format_many', edits: [{ text: 'Exact heading', paragraph_style: 'Title', font_size: 28, bold: true, italic: false, font: 'Syne' }] },
   })
-  assert.match(completed.content[0].text, /docs.status=completed docs.appliedCount=5\/5 docs.alreadyAppliedCount=0/)
-  assert.match(completed.content[0].text, /every requested formatting state was verified/)
-  assert.match(completed.content[0].text, /docs.results=.*"attribute":"bold"/)
-  assert.equal(completed.content.filter(block => block.type === 'image').length, 1)
+  assert.match(completed.content[0].text, /docs.status=completed/)
 
   const partial = await tool.execute({ edits: [{ text: 'Exact heading', bold: true, font: 'Missing Sans' }] }, exec)
   assert.equal(commands.length, 2)
-  assert.match(partial.content[0].text, /docs.status=partial docs.appliedCount=1\/2/)
-  assert.match(partial.content[0].text, /formatting incomplete; inspect the per-attribute results/)
+  assert.deepEqual(commands.at(-1).args.action, 'format_many')
+  assert.match(partial.content[0].text, /docs.status=partial/)
   assert.match(partial.content[0].text, /docs.failure=.*"attribute":"font"/)
-  assert.doesNotMatch(partial.content[0].text, /batch incomplete/)
 })
 
 test('browser_docs_select_text forwards explicit ordinals and returns text-only selection evidence', async t => {
@@ -1805,7 +1796,7 @@ test('ordinary provider startup omits all eight Docs schemas without changing th
 
   const ordinaryChars = JSON.stringify(toolSchemaPayload(ordinary.tools)).length
   const allChars = JSON.stringify(toolSchemaPayload(docs.tools)).length
-  const docsChars = JSON.stringify(toolSchemaPayload(new Map([...docs.tools].filter(([name]) => name.startsWith('browser_docs_'))))).length
+  const docsChars = JSON.stringify(toolSchemaPayload(new Map([...docs.tools].filter(([name]) => name.startsWith('browser_docs_') || name.startsWith('browser_google_'))))).length
   assert.equal(allChars - ordinaryChars, docsChars - 1)
   assert.ok(1 - ordinaryChars / allChars > 0.25, `expected >25% schema reduction, got ${ordinaryChars}/${allChars}`)
 })

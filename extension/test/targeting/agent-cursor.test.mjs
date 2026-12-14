@@ -524,3 +524,45 @@ test('hide sets display:none + hidePopover and whileHidden fails closed on hide+
   assert.equal(await secondCapture, 'shot2')
   assert.ok(order.indexOf('end:show') < order.lastIndexOf('start:hide'), 'show completed strictly before next hide started')
 })
+
+test('a burst of unawaited glides retargets the waiting glide instead of replaying each one', async t => {
+  const sent = []
+  const releases = []
+  const cursor = createAgentCursor({
+    run: async (_id, _func, args) => {
+      const [command, options] = args
+      if (command !== 'move') return { ok: true, present: true }
+      sent.push({ x: options.x, y: options.y, press: options.press })
+      await new Promise(resolve => releases.push(resolve))
+      return { ok: true, present: true, x: options.x, y: options.y }
+    },
+    activeTabId: async () => 7,
+  })
+  t.after(() => cursor.stop())
+  cursor.start()
+  await tick()
+
+  const first = cursor.moveTo(7, 10, 10)
+  await tick()
+  assert.deepEqual(sent, [{ x: 10, y: 10, press: false }], 'the first glide is in flight')
+  const burst = [
+    cursor.moveTo(7, 20, 20, { press: true }),
+    cursor.moveTo(7, 30, 30),
+    cursor.moveTo(7, 40, 40),
+  ]
+  await tick()
+  assert.equal(sent.length, 1, 'nothing else is sent while a glide is in flight')
+  releases.shift()()
+  await first
+  await tick()
+  assert.deepEqual(sent.slice(1), [{ x: 40, y: 40, press: true }], 'the waiting glide jumps to the newest point and keeps a requested press')
+  releases.shift()()
+  await Promise.all(burst)
+  assert.equal(sent.length, 2, 'four rapid clicks cost two glides, not four')
+
+  const later = cursor.moveTo(7, 50, 50)
+  await tick()
+  assert.deepEqual(sent.at(-1), { x: 50, y: 50, press: false }, 'a glide after the burst queues normally')
+  releases.shift()()
+  await later
+})

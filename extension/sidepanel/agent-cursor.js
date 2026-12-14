@@ -369,12 +369,22 @@ export function createAgentCursor({ run, activeTabId }) {
   const tabQueues = new Map()
   /** Tabs where a cursor was positively attached, so hide+read timeouts fail closed. */
   const attachedTabs = new Set()
+  /**
+   * Per-tab glide that is queued but not yet sent. Each glide resolves only on
+   * arrival, so a burst of fast clicks (a Docs toolbar sequence) used to replay
+   * every glide one after another for seconds after the real input had
+   * finished. A newer target retargets the waiting glide instead of queueing
+   * another one, so the cursor trails the input by at most one glide.
+   */
+  const pendingMoves = new Map()
 
+  /** `options` may be a function, evaluated only when the command is sent. */
   const send = (id, command, options = {}, timeoutMs = COMMAND_TIMEOUT_MS) => {
     const prev = tabQueues.get(id) ?? Promise.resolve()
     const runNext = prev.catch(() => {}).then(async () => {
       try {
-        const result = await run(id, agentCursorPage, [command, { ...position, ...options }], timeoutMs)
+        const resolved = typeof options === 'function' ? options() : options
+        const result = await run(id, agentCursorPage, [command, { ...position, ...resolved }], timeoutMs)
         if (Number.isFinite(result?.x) && Number.isFinite(result?.y)) position = { x: result.x, y: result.y }
         if (result?.present === true) attachedTabs.add(id)
         else if (result?.present === false || command === 'stop') attachedTabs.delete(id)
@@ -457,14 +467,28 @@ export function createAgentCursor({ run, activeTabId }) {
       tabId = undefined
     },
 
-    /** Glide to top-level viewport CSS coordinates; resolves on arrival. */
+    /** Glide to top-level viewport CSS coordinates; resolves on arrival at the newest queued target. */
     async moveTo(id, x, y, { press = false, maxMs } = {}) {
       // A glide that lands mid-capture would create or move a painted cursor.
       if (!active || captures > 0) return
       await useTab(id)
       if (captures > 0) return
-      await send(id, 'move', { x, y, press, ...(maxMs === undefined ? {} : { maxMs }) })
-      position = { x, y }
+      const target = { x, y, press, ...(maxMs === undefined ? {} : { maxMs }) }
+      const waiting = pendingMoves.get(id)
+      if (waiting) {
+        // Not sent yet: aim it at the newest point; a requested press is kept.
+        waiting.options = { ...target, press: waiting.options.press || press }
+        await waiting.done
+        return
+      }
+      const entry = { options: target, done: undefined }
+      pendingMoves.set(id, entry)
+      entry.done = send(id, 'move', () => {
+        if (pendingMoves.get(id) === entry) pendingMoves.delete(id)
+        return entry.options
+      })
+      await entry.done
+      position = { x: entry.options.x, y: entry.options.y }
     },
 
     /** Run a capture with the cursor out of the picture. */

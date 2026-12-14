@@ -36,6 +36,13 @@ import {
   shouldDrawViewportGrid,
 } from './coord-overlay.js'
 import { docsDocumentId, docsFetchExport, docsTabId, invalidateDocsExportCache, seedDocsExportCache } from './docs-export.js'
+import { googleRename as runGoogleRename } from './google-workspace.js'
+import { invalidateSheetsExportCache, seedSheetsExportCache, sheetsFetchExport } from './sheets-export.js'
+import { sheetsFindReplace as runSheetsFindReplace } from './sheets-find.js'
+import { sheetsFormat as runSheetsFormat } from './sheets-format.js'
+import { sheetsStructure as runSheetsStructure } from './sheets-structure.js'
+import { sheetsWriteRange as runSheetsWriteRange } from './sheets-write.js'
+import { sheetsEditCell as runSheetsEditCell, sheetsRead as runSheetsRead } from './sheets.js'
 import { comparableParagraphs, docsCountMatchRegions, docsDescribeRegions, docsFormatBaselineState, docsFormatToggleEvidence, planDocsFormatEdits, validateDocsFormatEdits, verifyDocsFormatEdits } from './docs-format.js'
 import { applyMarkdownChecklist, canonicalDocsLink, formatOutline, parseDocBookmarks, parseDocImages, parseDocPageGeometry, parseDocStructure, parseDocTableWidths, parseInheritedTextMarks, parseNamedStyleDefaults } from './docs-structure.js'
 import {
@@ -7544,11 +7551,22 @@ async function autoView(settings) {
   const windowId = await getWindowId()
   const tab = await getActiveTab(windowId)
   assertCapturable(tab)
-  const docsTabs = chrome.tabs.query({ windowId }).then(tabs => tabs.some(candidate => canvasEditorForUrl(candidate.url) === 'Google Docs')).catch(() => false)
+  const workspaceTabs = chrome.tabs.query({ windowId }).then(tabs => {
+    let docsDocumentTabOpen = false
+    let sheetsSpreadsheetTabOpen = false
+    let slidesPresentationTabOpen = false
+    for (const candidate of tabs) {
+      const editor = canvasEditorForUrl(candidate.url)
+      if (editor === 'Google Docs') docsDocumentTabOpen = true
+      else if (editor === 'Google Sheets') sheetsSpreadsheetTabOpen = true
+      else if (editor === 'Google Slides') slidesPresentationTabOpen = true
+    }
+    return { docsDocumentTabOpen, sheetsSpreadsheetTabOpen, slidesPresentationTabOpen }
+  }).catch(() => ({ docsDocumentTabOpen: false, sheetsSpreadsheetTabOpen: false, slidesPresentationTabOpen: false }))
   const text = await runInTab(tab.id, readPageText, ['page', 0, 6_000, CANVAS_EDITOR_PATTERNS])
   if (text.textUnreliable === true) {
-    const [shot, docsDocumentTabOpen] = await Promise.all([snapshot('normal', settings), docsTabs])
-    return { ...shot, docsDocumentTabOpen }
+    const [shot, openTabs] = await Promise.all([snapshot('normal', settings), workspaceTabs])
+    return { ...shot, ...openTabs }
   }
   const labelled = await labelAllFrames(tab.id, LABEL_LIMIT)
   await clearAllFrames(tab.id)
@@ -7557,14 +7575,14 @@ async function autoView(settings) {
   if (current.id !== tab.id || current.url !== tab.url) {
     throw new BrowserError('STALE_TAB', 'The active tab changed during auto view; retry the view before acting')
   }
-  const docsDocumentTabOpen = await docsTabs
+  const openTabs = await workspaceTabs
   if (shouldCaptureAutoView(metrics, labelled.labels.length)) {
     const shot = await snapshot('normal', settings)
-    return { ...shot, docsDocumentTabOpen }
+    return { ...shot, ...openTabs }
   }
   return {
     op: 'auto_view',
-    docsDocumentTabOpen,
+    ...openTabs,
     view: 'compact',
     screenshotSkipped: true,
     capture: { status: 'skipped', reason: 'DOM_FIRST_AUTO_VIEW' },
@@ -13150,6 +13168,13 @@ const DOCS_VERIFY_SAVE_GRACE_MS = 250
 const DOCS_VERIFY_SAVE_POLL_MS = 150
 const DOCS_VERIFY_SAVE_MAX_WAIT_MS = 4_500
 const DOCS_VERIFY_POST_SAVE_SETTLE_MS = 150
+// Docs keeps its status on "Saving…" for ~2.4 s after every edit (median over
+// 435 logged operations, tight spread: a Docs timer, not the network), which
+// made every semantic write/format/table call pause that long before its one
+// verification export. When the status still says saving at this point, one
+// early export is tried; only an exact verification pass ends the wait early.
+const DOCS_VERIFY_EARLY_EXPORT_MS = 600
+const DOCS_VERIFY_EARLY_PROPAGATE = new Set(['DOCS_DEADLINE', 'DOCS_STALE_TAB', 'DOCS_EXPORT_PERMISSION', 'DOCS_EXPORT_RATE_LIMIT'])
 
 function recordDocsStage(context, stage, durationMs) {
   if (!context || typeof stage !== 'string' || !Number.isFinite(durationMs) || durationMs < 0) return
@@ -13167,7 +13192,15 @@ async function timeDocsStage(context, stage, fn) {
   }
 }
 
-async function docsVerifyInitialSettle(context, verificationEnd) {
+/**
+ * Wait for Docs to report the edit saved before the verification export.
+ * `early`, when given, is called at most once while the status still says
+ * saving; it exports, verifies, and returns true only for an exact pass (it
+ * keeps that result itself). Any miss — mismatch or a non-fatal export error —
+ * falls through to the unchanged save wait, so the caller's normal loop decides
+ * every failure exactly as before. Returns true when `early` was accepted.
+ */
+async function docsVerifyInitialSettle(context, verificationEnd, early = undefined) {
   const now = () => context.driver.now()
   const settleStarted = now()
   const boundedSleep = async ms => {
@@ -13184,17 +13217,33 @@ async function docsVerifyInitialSettle(context, verificationEnd) {
       return undefined
     }
   }
+  const saving = state => state?.available === true && state.saved !== true
   try {
     const initial = await boundedSleep(DOCS_VERIFY_SAVE_GRACE_MS)
     const first = await probeSaveStatus()
     if (first?.available !== true) {
       await boundedSleep(Math.max(0, DOCS_VERIFY_INITIAL_SETTLE_MS - initial))
-      return
+      return false
     }
     const waitEnd = Math.min(verificationEnd - 1_500, now() + DOCS_VERIFY_SAVE_MAX_WAIT_MS)
     let status = first
     let waitedForSave = false
-    while (status?.available === true && status.saved !== true && now() < waitEnd) {
+    if (typeof early === 'function' && saving(status)) {
+      const lead = Math.max(0, settleStarted + DOCS_VERIFY_EARLY_EXPORT_MS - now())
+      if (lead > 0) waitedForSave = (await boundedSleep(lead)) > 0 || waitedForSave
+      if (waitedForSave) status = await probeSaveStatus()
+      if (saving(status)) {
+        let accepted = false
+        try {
+          accepted = await early() === true
+        } catch (error) {
+          if (DOCS_VERIFY_EARLY_PROPAGATE.has(error?.code)) throw error
+        }
+        recordDocsStage(context, accepted ? 'earlyExportHits' : 'earlyExportMisses', 1)
+        if (accepted) return true
+      }
+    }
+    while (saving(status) && now() < waitEnd) {
       const wait = Math.min(DOCS_VERIFY_SAVE_POLL_MS, Math.max(0, waitEnd - now()))
       if (wait <= 0) break
       waitedForSave = true
@@ -13202,6 +13251,7 @@ async function docsVerifyInitialSettle(context, verificationEnd) {
       status = await probeSaveStatus()
     }
     if (waitedForSave) await boundedSleep(DOCS_VERIFY_POST_SAVE_SETTLE_MS)
+    return false
   } finally {
     recordDocsStage(context, 'saveSettleMs', Math.max(0, now() - settleStarted))
   }
@@ -14562,16 +14612,25 @@ async function docsFormatManyFlow(context, edits, options = {}) {
     if (mutationPossible) {
       await timeDocsStage(context, 'verifyExportMs', async () => {
         const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
-        await docsVerifyInitialSettle(context, verificationEnd)
+        const verifyHtml = actualHtml => verifyDocsFormatEdits(baseline, parseDocStructure(actualHtml), plans, edits, attemptedCount, {
+          baseline: baselineInherited,
+          final: parseInheritedTextMarks(actualHtml),
+        }, { maxEdits: options.maxEdits })
+        // A failed edit keeps today's single post-save export, so an early
+        // read never stands in for the export that reports the failure.
+        const accepted = await docsVerifyInitialSettle(context, verificationEnd, failure ? undefined : async () => {
+          const actualHtml = await docsExport(context, 'format-many-verify-early', 'html')
+          const result = verifyHtml(actualHtml)
+          if (!result.ok) return false
+          verifiedHtml = actualHtml
+          verification = result
+          return true
+        })
         let retryDelay = 500
-        while (true) {
+        while (!accepted) {
           const actualHtml = await docsExport(context, 'format-many-verify', 'html')
           verifiedHtml = actualHtml
-          const actual = parseDocStructure(actualHtml)
-          verification = verifyDocsFormatEdits(baseline, actual, plans, edits, attemptedCount, {
-            baseline: baselineInherited,
-            final: parseInheritedTextMarks(actualHtml),
-          }, { maxEdits: options.maxEdits })
+          verification = verifyHtml(actualHtml)
           if (verification.ok || failure || verification.failure?.code !== 'DOCS_FORMAT_VERIFY_FAILED'
             || context.driver.now() + retryDelay > verificationEnd) break
           await context.driver.sleep(retryDelay)
@@ -15989,13 +16048,23 @@ async function docsWriteFlow(context, args) {
     let verifiedHtml
     await timeDocsStage(context, 'verifyExportMs', async () => {
       const verificationEnd = Math.min(context.deadline, context.driver.now() + 8_000)
-      await docsVerifyInitialSettle(context, verificationEnd)
+      const verifyHtml = (html, blocks) => docsWriteVerify(prefix, expected, blocks, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited, suffix)
+      const accepted = await docsVerifyInitialSettle(context, verificationEnd, async () => {
+        const html = await docsExport(context, 'write-verify-early', 'html')
+        const blocks = parseDocStructure(html)
+        const result = verifyHtml(html, blocks)
+        if (!result.ok) return false
+        verifiedHtml = html
+        actual = blocks
+        verification = result
+        return true
+      })
       let retryDelay = 500
-      while (true) {
+      while (!accepted) {
         const html = await docsExport(context, 'write-verify', 'html')
         verifiedHtml = html
         actual = parseDocStructure(html)
-        verification = docsWriteVerify(prefix, expected, actual, args.blocks.length, liveChecklistOwners, parseInheritedTextMarks(html), baselineInherited, suffix)
+        verification = verifyHtml(html, actual)
         if (verification.ok || verification.code !== 'DOCS_WRITE_VERIFY_FAILED' || verification.retryable === false || context.driver.now() + retryDelay > verificationEnd) break
         await context.driver.sleep(retryDelay)
         retryDelay = Math.min(2_000, retryDelay * 2)
@@ -16423,13 +16492,23 @@ async function docsTableCreateFlow(context, args) {
   let verifiedHtml
   await timeDocsStage(context, 'verifyExportMs', async () => {
     const verificationEnd = Math.min(context.deadline, context.driver.now() + 15_000)
-    await docsVerifyInitialSettle(context, verificationEnd)
+    const verifyHtml = (actualHtml, blocks) => docsTableCreateVerification(prefix, docsTables(baseline).length, blocks, args, baselineInherited, parseInheritedTextMarks(actualHtml), suffix)
+    const accepted = await docsVerifyInitialSettle(context, verificationEnd, async () => {
+      const actualHtml = await docsExport(context, 'table-create-verify-early', 'html')
+      const blocks = parseDocStructure(actualHtml)
+      const result = verifyHtml(actualHtml, blocks)
+      if (!result.ok) return false
+      verifiedHtml = actualHtml
+      actual = blocks
+      verification = result
+      return true
+    })
     let retryDelay = 500
-    while (true) {
+    while (!accepted) {
       const actualHtml = await docsExport(context, 'table-create-verify', 'html')
       verifiedHtml = actualHtml
       actual = parseDocStructure(actualHtml)
-      verification = docsTableCreateVerification(prefix, docsTables(baseline).length, actual, args, baselineInherited, parseInheritedTextMarks(actualHtml), suffix)
+      verification = verifyHtml(actualHtml, actual)
       if (verification.ok || verification.code === 'DOCS_TABLE_COLLATERAL' || context.driver.now() + retryDelay > verificationEnd) break
       await context.driver.sleep(retryDelay)
       retryDelay = Math.min(2_000, retryDelay * 2)
@@ -16511,7 +16590,16 @@ async function docsTableSelectPlan(context, plan) {
 
 async function docsTableVerifiedExport(context, stage, verify) {
   const verificationEnd = Math.min(context.deadline, context.driver.now() + 12_000)
-  await docsVerifyInitialSettle(context, verificationEnd)
+  let early
+  const accepted = await docsVerifyInitialSettle(context, verificationEnd, async () => {
+    const html = await docsExport(context, `${stage}-early`, 'html')
+    const blocks = parseDocStructure(html)
+    const verification = verify(blocks)
+    if (!verification.ok) return false
+    early = { html, blocks, verification }
+    return true
+  })
+  if (accepted) return early
   let retryDelay = 500
   while (true) {
     const html = await docsExport(context, stage, 'html')
@@ -17658,68 +17746,80 @@ export async function docsReplaceMany(settings, args, io = {}) {
   }
 }
 
-async function docsRenameFlow(context, title) {
-  invalidateDocsExportCache(context.initialUrl)
-  const control = await docsWait(context, 'rename-target', 'rename', {}, state => state.present && state.enabled && state.point, DOCS_REPLACE_WAIT_MS)
-  await docsClick(context, 'rename-focus', control.point)
-  await docsWait(context, 'rename-focus', 'rename', {}, state => state.focused, DOCS_REPLACE_WAIT_MS)
-  await docsKey(context, 'rename-select', { key: 'a', code: 'KeyA', keyCode: 65 }, MODIFIER_BITS.ctrl)
-  await docsInsertText(context, 'rename-input', title)
-  await docsWait(context, 'rename-input', 'rename', {}, state => state.value === title && state.focused, DOCS_REPLACE_WAIT_MS)
-  await docsKey(context, 'rename-commit', KEY_SPECS.Enter)
-  await docsWait(context, 'rename-commit', 'rename', {}, state => (
-    state.title === title || state.title === `${title} - Google Docs`
-  ), DOCS_REPLACE_WAIT_MS)
-  return docsFinish(context, { status: 'renamed', verifiedBy: 'document-title', title })
+function workspaceDriverBase(io, { defaultFetchExport, defaultInvalidateCache, defaultSeedCache, overrides = {} } = {}) {
+  const base = docsDriver(io)
+  return {
+    ...base,
+    fetchExport: overrides.fetchExport ?? ((io.driver ?? io).fetchExport ?? defaultFetchExport),
+    invalidateExportCache: overrides.invalidateExportCache ?? ((io.driver ?? io).invalidateExportCache ?? defaultInvalidateCache),
+    seedExportCache: overrides.seedExportCache ?? ((io.driver ?? io).seedExportCache ?? defaultSeedCache),
+    invalidateCaches: overrides.invalidateCaches ?? (url => {
+      invalidateDocsExportCache(url)
+      invalidateSheetsExportCache(url)
+    }),
+    invalidateCanvasImageBases,
+    tabSummary,
+    assertCommandActive,
+    isMac: (io.driver ?? io).isMac ?? (() => isMacPlatform()),
+    makeError: (stage, code, message, mutationPossible = false) => {
+      const error = new BrowserError(code, `[${stage}] ${message}`)
+      error.stage = stage
+      error.mutationPossible = mutationPossible
+      return error
+    },
+    ...overrides,
+  }
 }
 
-async function docsRenameLocked(settings, args, tab, driver) {
-  const context = {
-    settings,
-    tab,
-    driver,
-    action: 'rename',
-    initialUrl: tab.url,
-    deadline: driver.now() + DOCS_DEADLINE_MS,
-  }
-  let timer
-  try {
-    return await Promise.race([
-      docsRenameFlow(context, args.title.trim()),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(docsFailure('deadline', 'DOCS_DEADLINE', `The Docs operation exceeded ${DOCS_DEADLINE_MS / 1000}s`)), DOCS_DEADLINE_MS)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
+function googleDriver(io = {}, overrides = {}) {
+  return workspaceDriverBase(io, { overrides })
+}
+
+function sheetsDriver(io = {}, overrides = {}) {
+  return workspaceDriverBase(io, {
+    defaultFetchExport: sheetsFetchExport,
+    defaultInvalidateCache: invalidateSheetsExportCache,
+    defaultSeedCache: seedSheetsExportCache,
+    overrides,
+  })
 }
 
 export async function docsRename(settings, args, io = {}) {
-  if (args?.action !== 'rename') throw docsFailure('validate', 'BAD_DOCS_ACTION', 'docs action must be rename')
-  if (typeof args.title !== 'string' || args.title.trim().length === 0 || args.title.length > 200) {
-    throw docsFailure('validate', 'BAD_DOCS_TITLE', 'title must be a non-empty string of at most 200 characters')
-  }
-  const driver = docsDriver(io)
-  let tab
-  try {
-    const windowId = await driver.getWindowId()
-    tab = await driver.getActiveTab(windowId)
-  } catch (error) {
-    throw docsDriverError('validate-tab', 'DOCS_TAB_CHECK_FAILED', error)
-  }
-  if (tab?.id === undefined || !docsUrl(tab.url)) {
-    throw docsFailure('validate-tab', 'DOCS_URL_UNSUPPORTED', 'The active tab must be an https://docs.google.com/document URL')
-  }
-  const previous = docsTabLocks.get(tab.id) ?? Promise.resolve()
-  const run = previous.catch(() => {}).then(() => docsRenameLocked(settings, args, tab, driver))
-  const gate = run.catch(() => {})
-  docsTabLocks.set(tab.id, gate)
-  try {
-    return await run
-  } finally {
-    if (docsTabLocks.get(tab.id) === gate) docsTabLocks.delete(tab.id)
-  }
+  return runGoogleRename(settings, args, googleDriver(io, {
+    errorPrefix: 'DOCS',
+    resultOp: 'docs',
+    allowedApps: ['docs'],
+    tabLocks: docsTabLocks,
+    deadlineMs: DOCS_DEADLINE_MS,
+  }))
+}
+
+export async function googleRename(settings, args, io = {}) {
+  return runGoogleRename(normalizeSettings(settings), args, googleDriver(io))
+}
+
+export async function sheetsEditCell(settings, args, io = {}) {
+  return runSheetsEditCell(normalizeSettings(settings), args, sheetsDriver(io))
+}
+
+export async function sheetsRead(settings, args, io = {}) {
+  return runSheetsRead(normalizeSettings(settings), args, sheetsDriver(io))
+}
+
+export async function sheetsWriteRange(settings, args, io = {}) {
+  return runSheetsWriteRange(normalizeSettings(settings), args, sheetsDriver(io))
+}
+
+export async function sheetsFormat(settings, args, io = {}) {
+  return runSheetsFormat(normalizeSettings(settings), args, sheetsDriver(io))
+}
+
+export async function sheetsStructure(settings, args, io = {}) {
+  return runSheetsStructure(normalizeSettings(settings), args, sheetsDriver(io))
+}
+
+export async function sheetsFindReplace(settings, args, io = {}) {
+  return runSheetsFindReplace(normalizeSettings(settings), args, sheetsDriver(io))
 }
 
 function docsPageSetupMatches(state, args) {
@@ -18520,6 +18620,7 @@ async function executeOperationUnchecked(op, args, normalized, io = {}) {
   assertCommandActive(normalized.signal)
   if (INVALIDATE_DOCS_EXPORT_OPS.has(op) || (op === 'clipboard' && args?.action === 'paste')) {
     invalidateDocsExportCache()
+    invalidateSheetsExportCache()
   }
   if (op === 'snapshot') {
     const request = parseScreenshotArgs(args)
@@ -18590,6 +18691,19 @@ async function executeOperationUnchecked(op, args, normalized, io = {}) {
     if (args.action === 'table') return docsTable(normalized, args, io)
     if (args.action === 'page_setup') return docsPageSetup(normalized, args)
     return docsSetFont(normalized, args)
+  }
+  if (op === 'google') {
+    if (args.action === 'rename') return runGoogleRename(normalized, args, googleDriver(io))
+    throw new BrowserError('BAD_OP', `Unknown Google Workspace action: ${String(args?.action)}`)
+  }
+  if (op === 'sheets') {
+    if (args.action === 'read') return runSheetsRead(normalized, args, sheetsDriver(io))
+    if (args.action === 'edit_cell') return runSheetsEditCell(normalized, args, sheetsDriver(io))
+    if (args.action === 'write_range') return runSheetsWriteRange(normalized, args, sheetsDriver(io))
+    if (args.action === 'format') return runSheetsFormat(normalized, args, sheetsDriver(io))
+    if (args.action === 'structure') return runSheetsStructure(normalized, args, sheetsDriver(io))
+    if (args.action === 'find_replace') return runSheetsFindReplace(normalized, args, sheetsDriver(io))
+    throw new BrowserError('BAD_OP', `Unknown Sheets action: ${String(args?.action)}`)
   }
   if (op === 'type') {
     return typeText(normalized, args)

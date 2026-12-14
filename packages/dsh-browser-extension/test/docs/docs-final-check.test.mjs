@@ -866,14 +866,21 @@ test('no-docs-tab is not shadowed by an earlier read-error, and agent_request_he
   assert.equal(endedHelp.docsVerificationReason, 'awaiting-user')
 })
 
-test('completed browser_docs_rename is verified without nudging, and Docs tab-switch treeitem clicks are not mutations', async t => {
-  // 1. Completed browser_docs_rename (status:"renamed", verifiedBy:"document-title") counts as verified.
+test('completed browser_google_rename on Docs is verified without nudging, Sheets rename is ignored by Docs check, and Docs tab-switch treeitem clicks are not mutations', async t => {
+  // 1. Completed browser_google_rename on a Docs URL (status:"renamed", verifiedBy:"document-title") counts as verified.
   const renameTurn = await setup(t, command => {
-    if (command.op === 'docs' && command.args?.action === 'rename') {
-      return docsResult('rename', 'renamed', 'document-title', { title: 'US Applications RD' })
+    if (command.op === 'google' && command.args?.action === 'rename') {
+      return {
+        op: 'google',
+        view: 'none',
+        screenshotSkipped: true,
+        capture: { status: 'skipped', reason: 'GOOGLE_RENAME_VERIFIED' },
+        tab: { id: 7, title: 'US Applications RD - Google Docs', url: DOCS_URL },
+        google: { action: 'rename', app: 'docs', status: 'renamed', verifiedBy: 'document-title', title: 'US Applications RD' },
+      }
     }
   })
-  const renamed = await runTool(renameTurn, { tool: 'browser_docs_rename', args: { title: 'US Applications RD' }, callId: 'rename-1' })
+  const renamed = await runTool(renameTurn, { tool: 'browser_google_rename', args: { title: 'US Applications RD' }, callId: 'rename-1' })
   assert.equal(renamed.error, undefined)
   await stop(renameTurn)
   assert.equal(renameTurn.steered.length, 0, 'verified rename must not trigger final-read nudge')
@@ -881,7 +888,28 @@ test('completed browser_docs_rename is verified without nudging, and Docs tab-sw
   assert.equal(endedRename.docsVerification, 'verified')
   assert.equal(endedRename.docsVerificationReason, 'document-title')
 
-  // 2. Clicking a Docs left-sidebar document tab (role:"treeitem") does not flag a generic mutation.
+  // 2. Completed browser_google_rename on a Sheets URL does not trigger Docs final verification.
+  const sheetsRenameTurn = await setup(t, command => {
+    if (command.op === 'google' && command.args?.action === 'rename') {
+      return {
+        op: 'google',
+        view: 'none',
+        screenshotSkipped: true,
+        capture: { status: 'skipped', reason: 'GOOGLE_RENAME_VERIFIED' },
+        tab: { id: 8, title: 'Budget - Google Sheets', url: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=0' },
+        google: { action: 'rename', app: 'sheets', status: 'renamed', verifiedBy: 'document-title', title: 'Budget' },
+      }
+    }
+  })
+  const sheetsRenamed = await runTool(sheetsRenameTurn, { tool: 'browser_google_rename', args: { title: 'Budget' }, callId: 'rename-sheets-1' })
+  assert.equal(sheetsRenamed.error, undefined)
+  await stop(sheetsRenameTurn)
+  assert.equal(sheetsRenameTurn.steered.length, 0)
+  assert.equal(finalLogs(sheetsRenameTurn).length, 0)
+  const endedSheetsRename = await finish(sheetsRenameTurn)
+  assert.equal(endedSheetsRename.docsVerification, undefined)
+
+  // 3. Clicking a Docs left-sidebar document tab (role:"treeitem") does not flag a generic mutation.
   const tabSwitchTurn = await setup(t, command => {
     if (command.op === 'click') {
       return genericResult('click', {

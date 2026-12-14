@@ -150,7 +150,7 @@ export function createImageTransitionTracker() {
       let reason
       if (pageChanged && current.navigation && !current.canvas) reason = 'navigation'
       else if (pageChanged && current.toolName === 'browser_switch_tab' && !current.canvas) reason = 'tab'
-      else if ((pageChanged || continuedPageChange) && current.reliableText && (!current.canvas || current.toolName === 'browser_docs_read')) reason = 'text'
+      else if ((pageChanged || continuedPageChange) && current.reliableText && (!current.canvas || current.toolName === 'browser_docs_read' || current.toolName === 'browser_sheets_read')) reason = 'text'
       if (reason !== undefined) state.pendingPageKey = undefined
       else if (pageChanged) state.pendingPageKey = current.pageKey
       state.current = current

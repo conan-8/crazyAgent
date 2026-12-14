@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { WebSocketServer } from 'ws'
-import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../../lib/guidance.js'
+import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE, GOOGLE_WORKSPACE_GUIDANCE, SHEETS_MODE_GUIDANCE } from '../../lib/guidance.js'
 import { apply, CLICK, IMAGE, makeContext, startFakeBridge, waitFor } from '../provider-harness.mjs'
 
 test('registers the provider, guidance, and the consolidated browser tools', async t => {
@@ -27,7 +27,6 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
     'browser_docs_format',
     'browser_docs_page_setup',
     'browser_docs_read',
-    'browser_docs_rename',
     'browser_docs_replace',
     'browser_docs_select_text',
     'browser_docs_table',
@@ -36,6 +35,7 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
     'browser_downloads',
     'browser_drag',
     'browser_find',
+    'browser_google_rename',
     'browser_hover',
     'browser_navigate',
     'browser_places',
@@ -55,10 +55,21 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   ])
   await waitFor(() => logEvents.some(event => event.type === 'provider.registered'))
   const registered = logEvents.find(event => event.type === 'provider.registered')
-  assert.deepEqual([...registered.data.tools].sort(), toolNames.filter(name => !name.startsWith('browser_docs_')))
-  assert.deepEqual([...registered.data.availableTools].sort(), toolNames)
+  const isSitePackTool = name => name.startsWith('browser_docs_') || name.startsWith('browser_google_') || name.startsWith('browser_sheets_')
+  assert.deepEqual([...registered.data.tools].sort(), toolNames.filter(name => !isSitePackTool(name)))
+  const expectedSheetsTools = [
+    'browser_sheets_edit_cell',
+    'browser_sheets_find_replace',
+    'browser_sheets_format',
+    'browser_sheets_read',
+    'browser_sheets_structure',
+    'browser_sheets_write_range',
+  ]
+  assert.deepEqual([...registered.data.availableTools].sort(), [...toolNames, ...expectedSheetsTools].sort())
+  assert.deepEqual([...registered.data.conditionalTools.google_workspace].sort(), ['browser_google_rename'])
   assert.deepEqual([...registered.data.conditionalTools.docs].sort(), toolNames.filter(name => name.startsWith('browser_docs_')))
-  const parallelSafe = new Set(['browser_tabs', 'browser_places', 'browser_read_text', 'browser_docs_read', 'browser_downloads'])
+  assert.deepEqual([...registered.data.conditionalTools.sheets].sort(), expectedSheetsTools)
+  const parallelSafe = new Set(['browser_tabs', 'browser_places', 'browser_read_text', 'browser_docs_read', 'browser_sheets_read', 'browser_downloads'])
   for (const [name, tool] of fake.tools) {
     if (parallelSafe.has(name)) assert.equal(tool.isConcurrencySafe(), true, `${name} must be parallel-safe`)
     else assert.equal(tool.isConcurrencySafe, undefined, `${name} must remain exclusive`)
@@ -71,16 +82,24 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   // the core must leave real headroom for future tools.
   assert.equal(guidance, CORE_GUIDANCE)
   assert.ok(guidance.length >= 9_000 && guidance.length <= 17_100, `CORE_GUIDANCE must be 9-17.1K chars, got ${guidance.length}`)
-  const combined = `${CORE_GUIDANCE}\n\n${DOCS_MODE_GUIDANCE}`
-  assert.ok(combined.length <= 17_100, `core + Docs block must fit the 17.1K ceiling, got ${combined.length}`)
+  const combined = `${CORE_GUIDANCE}\n\n${GOOGLE_WORKSPACE_GUIDANCE}\n\n${DOCS_MODE_GUIDANCE}`
+  assert.ok(combined.length <= 17_100, `core + Workspace + Docs block must fit the 17.1K ceiling, got ${combined.length}`)
   assert.ok(combined.length >= 12_000, `combined guidance lost too much content: ${combined.length}`)
+  const sheetsCombined = `${CORE_GUIDANCE}\n\n${GOOGLE_WORKSPACE_GUIDANCE}\n\n${SHEETS_MODE_GUIDANCE}`
+  assert.ok(sheetsCombined.length <= 17_100, `core + Workspace + Sheets block must fit the 17.1K ceiling, got ${sheetsCombined.length}`)
+  assert.ok(SHEETS_MODE_GUIDANCE.length <= 2_500, `SHEETS_MODE_GUIDANCE too large: ${SHEETS_MODE_GUIDANCE.length}`)
+  assert.match(GOOGLE_WORKSPACE_GUIDANCE, /^<google_workspace_mode>\n/u)
+  assert.match(GOOGLE_WORKSPACE_GUIDANCE, /\n<\/google_workspace_mode>$/u)
   assert.match(DOCS_MODE_GUIDANCE, /^<docs_mode>\n/u)
   assert.match(DOCS_MODE_GUIDANCE, /\n<\/docs_mode>$/u)
-  assert.match(guidance, /Google Docs tools \(browser_docs_\*\): their rules arrive in a <docs_mode> block/)
+  assert.match(SHEETS_MODE_GUIDANCE, /^<sheets_mode>\n/u)
+  assert.match(SHEETS_MODE_GUIDANCE, /\n<\/sheets_mode>$/u)
+  assert.match(guidance, /Google Workspace tools \(browser_google_\*, browser_docs_\*, browser_sheets_\*\): rules arrive in <google_workspace_mode> and <docs_mode>\/<sheets_mode>/)
   // Every registered tool must be named by the guidance at least once; the
-  // non-Docs tools must be named in the standing core itself.
+  // non-site-pack tools must be named in the standing core itself.
   for (const name of toolNames) assert.match(combined, new RegExp(`\\b${name}\\b`), `${name} must be mentioned in guidance`)
-  for (const name of toolNames.filter(name => !name.startsWith('browser_docs_'))) assert.match(guidance, new RegExp(`\\b${name}\\b`), `${name} must be mentioned in CORE_GUIDANCE`)
+  assert.match(sheetsCombined, /\bbrowser_sheets_edit_cell\b/)
+  for (const name of toolNames.filter(name => !isSitePackTool(name))) assert.match(guidance, new RegExp(`\\b${name}\\b`), `${name} must be mentioned in CORE_GUIDANCE`)
   for (const pattern of [
     /browser_scroll scrolls the active tab and returns a fresh view/,
     /pages defaults to 0\.85 viewport/,
@@ -188,7 +207,8 @@ test('registers the provider, guidance, and the consolidated browser tools', asy
   assert.match(DOCS_MODE_GUIDANCE, /exits lists with Enter twice/)
   assert.match(DOCS_MODE_GUIDANCE, /never retype content or drop requested attributes/)
   assert.match(DOCS_MODE_GUIDANCE, /browser_docs_page_setup/)
-  assert.match(DOCS_MODE_GUIDANCE, /browser_docs_rename/)
+  assert.match(DOCS_MODE_GUIDANCE, /browser_google_rename/)
+  assert.match(GOOGLE_WORKSPACE_GUIDANCE, /browser_google_rename/)
   assert.match(DOCS_MODE_GUIDANCE, /Returned export results suffice/)
   assert.match(DOCS_MODE_GUIDANCE, /after generic UI\/key\/menu Docs edits, call browser_docs_read\(format:"html",offset:0,max_chars:100000\) once before answering/)
   assert.match(DOCS_MODE_GUIDANCE, /partial\/failed\/non-export mutations stay unverified/)
@@ -216,7 +236,7 @@ test('how-to questions get advice, not unsolicited account/credential mutations'
   assert.match(CORE_GUIDANCE, /A "how do I…" question wants instructions\/advice/)
   assert.match(CORE_GUIDANCE, /never submit profiles, create API keys\/credentials, or change account settings unless the user explicitly asks or confirms/)
   assert.match(CORE_GUIDANCE, /with confirmIrreversible off, never infer permission for account\/credential mutations/)
-  assert.ok(CORE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length < 17_100, `combined guidance ${CORE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length} >= 17100`)
+  assert.ok(CORE_GUIDANCE.length + GOOGLE_WORKSPACE_GUIDANCE.length + 2 + DOCS_MODE_GUIDANCE.length < 17_100, `combined guidance ${CORE_GUIDANCE.length + GOOGLE_WORKSPACE_GUIDANCE.length + DOCS_MODE_GUIDANCE.length} >= 17100`)
   assert.ok(CORE_GUIDANCE.length < 12_000, `core guidance should leave headroom, got ${CORE_GUIDANCE.length}`)
 })
 

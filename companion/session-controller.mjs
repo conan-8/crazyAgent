@@ -17,7 +17,7 @@ import { WatchLedger } from './watch-ledger.mjs'
 import { Watcher } from './watcher.mjs'
 import { formatDiaryPromptBlock, hostnameFromUrl, matchDiaryForTurn } from './diary.mjs'
 import { DiaryTurnCollector } from './diary-suggester.mjs'
-import { buildPromptBlocks, isDocsDocumentUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from './prompt.mjs'
+import { buildPromptBlocks, isDocsDocumentUrl, isSheetsSpreadsheetUrl, isSlidesPresentationUrl, normalizeImageAttachments, normalizePlanSeed, promptStats } from './prompt.mjs'
 import { SESSION_RULES_MAX, SessionRules, formatSessionRulesBlock, parsePinCommand } from './session-rules.mjs'
 import { PROTOCOL_VERSION, errorMessage, isRecord } from './protocol.mjs'
 import { browserEvidenceOutcome, normalizeBrowserEvidence } from '../packages/dsh-browser-extension/lib/repeat-guards.js'
@@ -104,7 +104,11 @@ export class SessionController {
     }
     this.runtimeTurn = undefined
     /** @type {string | null} */
+    this.googleWorkspaceGuidanceSentSessionId = null
+    /** @type {string | null} */
     this.docsGuidanceSentSessionId = null
+    /** @type {string | null} */
+    this.sheetsGuidanceSentSessionId = null
     /**
      * Previous turn's interrupted/incomplete reasoning effort carried across
      * DSH restarts (which wipe provider-local memory on user stop/steer).
@@ -1179,7 +1183,9 @@ export class SessionController {
       // A new chat never inherits the previous chat's marathon switch.
       this.#resetMarathon()
       this.#resetSessionRules('new_chat')
+      this.googleWorkspaceGuidanceSentSessionId = null
       this.docsGuidanceSentSessionId = null
+      this.sheetsGuidanceSentSessionId = null
       this.effortCarry = null
       this.turnResolvedEffort = undefined
       this.planToolSeenInChat = false
@@ -1234,7 +1240,9 @@ export class SessionController {
       // path above never reaches here: the session did not change).
       this.#resetMarathon()
       this.#resetSessionRules('resume_chat')
+      this.googleWorkspaceGuidanceSentSessionId = null
       this.docsGuidanceSentSessionId = null
+      this.sheetsGuidanceSentSessionId = null
       this.effortCarry = null
       this.turnResolvedEffort = undefined
       this.planToolSeenInChat = false
@@ -1331,10 +1339,23 @@ export class SessionController {
       // covered by the provider's first-Docs-call fail-safe.
       this.ledger.noteInitialTab(view?.tab)
       const docsMode = isDocsDocumentUrl(view?.tab?.url)
+      const sheetsMode = isSheetsSpreadsheetUrl(view?.tab?.url)
+      const slidesMode = isSlidesPresentationUrl(view?.tab?.url)
+      const googleWorkspaceMode = docsMode || sheetsMode || slidesMode
       const docsToolsMode = docsMode || view?.docsDocumentTabOpen === true
-      bridge.setDocsMode?.(docsToolsMode)
+      const sheetsToolsMode = sheetsMode || view?.sheetsSpreadsheetTabOpen === true
+      const slidesToolsMode = slidesMode || view?.slidesPresentationTabOpen === true
+      if (typeof bridge.setWorkspaceModes === 'function') {
+        bridge.setWorkspaceModes({ docsMode: docsToolsMode, sheetsMode: sheetsToolsMode, slidesMode: slidesToolsMode })
+      } else {
+        bridge.setDocsMode?.(docsToolsMode)
+        bridge.setSheetsMode?.(sheetsToolsMode)
+        bridge.setSlidesMode?.(slidesToolsMode)
+      }
       const activeSessionId = typeof runner.sessionId === 'string' && runner.sessionId.length > 0 ? runner.sessionId : null
+      const sendGoogleWorkspaceMode = googleWorkspaceMode && (activeSessionId === null || this.googleWorkspaceGuidanceSentSessionId !== activeSessionId)
       const sendDocsMode = docsMode && (activeSessionId === null || this.docsGuidanceSentSessionId !== activeSessionId)
+      const sendSheetsMode = sheetsMode && (activeSessionId === null || this.sheetsGuidanceSentSessionId !== activeSessionId)
       const diaryMatch = this.diaryStore !== null
         ? matchDiaryForTurn(this.diaryStore.snapshot().entries, { url: view?.tab?.url, prompt: shownText })
         : { entries: [], ids: [], globalCount: 0, siteCount: 0, omitted: 0 }
@@ -1379,7 +1400,7 @@ export class SessionController {
           chars: sessionRulesBlock.length,
         }, { turnId, severity: 'info' })
       }
-      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, docsMode: sendDocsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
+      const blocks = buildPromptBlocks(view, prompt, new Date(), images, { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, googleWorkspaceMode: sendGoogleWorkspaceMode, docsMode: sendDocsMode, sheetsMode: sendSheetsMode, diaryBlock, sessionRulesBlock, marathon: { seed: planSeed } })
       const stats = promptStats(blocks)
       promptTextBytes = stats.textBytes
       imageBytes = stats.imageBytes
@@ -1389,7 +1410,9 @@ export class SessionController {
         images: stats.images,
         planMode,
         confirmMode,
+        googleWorkspaceMode: sendGoogleWorkspaceMode,
         docsMode: sendDocsMode,
+        sheetsMode: sendSheetsMode,
         text: blocks[0]?.text,
       }, { turnId, severity: 'debug' })
 
@@ -1417,7 +1440,9 @@ export class SessionController {
         return result
       }
       turnStats.userMessageSeen = false
+      turnStats.googleWorkspaceModeSentInPrompt = sendGoogleWorkspaceMode
       turnStats.docsModeSentInPrompt = sendDocsMode
+      turnStats.sheetsModeSentInPrompt = sendSheetsMode
       let result = await run(blocks)
       // The runtime ended the turn on an error: a reply that could not be
       // parsed (typically a tool call with broken JSON arguments), a request
@@ -1436,7 +1461,9 @@ export class SessionController {
         // prompt never reached the session and is sent again as it was.
         // Otherwise the prompt is in the session and a notice continues it.
         const resend = rerunCode === 'MODEL_SWITCH_COMPACTION_FAILED' && turnStats.userMessageSeen !== true
+        const retryGoogleWorkspaceMode = googleWorkspaceMode && (activeSessionId === null || this.googleWorkspaceGuidanceSentSessionId !== activeSessionId) && !turnStats.userMessageSeen
         const retryDocsMode = docsMode && (activeSessionId === null || this.docsGuidanceSentSessionId !== activeSessionId) && !turnStats.userMessageSeen
+        const retrySheetsMode = sheetsMode && (activeSessionId === null || this.sheetsGuidanceSentSessionId !== activeSessionId) && !turnStats.userMessageSeen
         logStore.record('companion', 'turn.retry', {
           reason: rerunCode === 'MALFORMED_RESPONSE' ? 'malformed-response' : 'request-failed',
           code: rerunCode,
@@ -1446,14 +1473,16 @@ export class SessionController {
         }, { turnId, severity: 'warn' })
         turnStats.endError = undefined
         turnStats.userMessageSeen = false
+        turnStats.googleWorkspaceModeSentInPrompt = resend ? sendGoogleWorkspaceMode : retryGoogleWorkspaceMode
         turnStats.docsModeSentInPrompt = resend ? sendDocsMode : retryDocsMode
+        turnStats.sheetsModeSentInPrompt = resend ? sendSheetsMode : retrySheetsMode
         // M2: re-arm with the CURRENT plan snapshot, not the turn-start one.
         const currentSeed = this.#currentPlanSeed()
-        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, docsMode: docsToolsMode, planSeed: currentSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}), ...(diaryContext ? { diaryContext } : {}) })
+        bridge.setTurnId(turnId, { planMode, confirmMode, confirmGuard, docsMode: docsToolsMode, sheetsMode: sheetsToolsMode, slidesMode: slidesToolsMode, planSeed: currentSeed, userPrompt: prompt, ...(turnEffortCarry ? { effortCarry: turnEffortCarry } : {}), ...(diaryContext ? { diaryContext } : {}) })
         const notice = rerunCode === 'MALFORMED_RESPONSE'
           ? (midRunMalformed ? MALFORMED_TOOL_RETRY_NOTICE : MALFORMED_RETRY_NOTICE)
           : REQUEST_RETRY_NOTICE
-        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, docsMode: retryDocsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
+        result = await run(resend ? blocks : buildPromptBlocks(null, notice, new Date(), [], { planMode, marathonOff: !planMode && this.planToolSeenInChat, confirmMode, googleWorkspaceMode: retryGoogleWorkspaceMode, docsMode: retryDocsMode, sheetsMode: retrySheetsMode, sessionRulesBlock, marathon: { seed: currentSeed } }))
       }
       // A run that still ended in a runtime error is a failed turn, never an
       // empty successful one.
@@ -1464,8 +1493,14 @@ export class SessionController {
         }
         throw new Error(runtimeErrorText(code, toolCalls.size))
       }
+      if (turnStats.googleWorkspaceModeSentInPrompt === true && activeSessionId !== null) {
+        this.googleWorkspaceGuidanceSentSessionId = activeSessionId
+      }
       if (turnStats.docsModeSentInPrompt === true && activeSessionId !== null) {
         this.docsGuidanceSentSessionId = activeSessionId
+      }
+      if (turnStats.sheetsModeSentInPrompt === true && activeSessionId !== null) {
+        this.sheetsGuidanceSentSessionId = activeSessionId
       }
 
       // The model asked for the user. Its run has finished, so one capture of
@@ -1735,15 +1770,19 @@ export class SessionController {
       return
     }
     if (event.type === 'compaction/summary') {
+      this.googleWorkspaceGuidanceSentSessionId = null
       this.docsGuidanceSentSessionId = null
+      this.sheetsGuidanceSentSessionId = null
       this.effortCarry = null
       return
     }
     if (event.type === 'user/message') {
       // The runtime committed this run's prompt (or its context) to the session.
       turnStats.userMessageSeen = true
-      if (turnStats.docsModeSentInPrompt === true && typeof rootSessionId === 'string' && rootSessionId.length > 0) {
-        this.docsGuidanceSentSessionId = rootSessionId
+      if (typeof rootSessionId === 'string' && rootSessionId.length > 0) {
+        if (turnStats.googleWorkspaceModeSentInPrompt === true) this.googleWorkspaceGuidanceSentSessionId = rootSessionId
+        if (turnStats.docsModeSentInPrompt === true) this.docsGuidanceSentSessionId = rootSessionId
+        if (turnStats.sheetsModeSentInPrompt === true) this.sheetsGuidanceSentSessionId = rootSessionId
       }
       return
     }
@@ -1816,8 +1855,10 @@ export class SessionController {
       const failed = isError || (outcome.state === 'absent'
         ? BATCH_FAILED_RESULT.test(text) || /^refused [A-Z_]+:/u.test(text)
         : outcome.failed)
-      if (text.includes('<docs_mode>') && typeof rootSessionId === 'string' && rootSessionId.length > 0) {
-        this.docsGuidanceSentSessionId = rootSessionId
+      if (typeof rootSessionId === 'string' && rootSessionId.length > 0) {
+        if (text.includes('<google_workspace_mode>')) this.googleWorkspaceGuidanceSentSessionId = rootSessionId
+        if (text.includes('<docs_mode>')) this.docsGuidanceSentSessionId = rootSessionId
+        if (text.includes('<sheets_mode>')) this.sheetsGuidanceSentSessionId = rootSessionId
       }
       if (failed) turnStats.failedCalls += 1
       const ok = !failed

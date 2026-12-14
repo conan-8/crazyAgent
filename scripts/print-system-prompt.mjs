@@ -21,7 +21,7 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE } from '../packages/dsh-browser-extension/lib/guidance.js'
+import { CORE_GUIDANCE, DOCS_MODE_GUIDANCE, GOOGLE_WORKSPACE_GUIDANCE, SHEETS_MODE_GUIDANCE } from '../packages/dsh-browser-extension/lib/guidance.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CONFIG = join(ROOT, 'config', 'browser.patch.yml')
@@ -47,8 +47,11 @@ if (process.argv.includes('--json')) {
     chars: prompt.length,
     personaChars: persona.length,
     guidanceChars: guidance.length,
+    googleWorkspaceModeChars: GOOGLE_WORKSPACE_GUIDANCE.length,
     docsModeChars: DOCS_MODE_GUIDANCE.length,
-    docsTurnChars: prompt.length + 2 + DOCS_MODE_GUIDANCE.length,
+    docsTurnChars: prompt.length + 2 + GOOGLE_WORKSPACE_GUIDANCE.length + 2 + DOCS_MODE_GUIDANCE.length,
+    sheetsModeChars: SHEETS_MODE_GUIDANCE.length,
+    sheetsTurnChars: prompt.length + 2 + GOOGLE_WORKSPACE_GUIDANCE.length + 2 + SHEETS_MODE_GUIDANCE.length,
     prompt,
   }, null, 2)}\n`)
 } else {

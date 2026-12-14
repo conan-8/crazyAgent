@@ -1018,6 +1018,688 @@ function buildDocsTableCreateHtml(request) {
   }
 }
 
+const SHEETS_VALUE_MAX_CHARS = 10_000
+const SHEETS_NAME_MAX_CHARS = 100
+const SHEETS_MAX_COL = 18_278 // ZZZ
+const SHEETS_MAX_ROW = 10_000_000
+
+function normalizeGoogleRenameArgs(args) {
+  if (!isRecord(args)) throw new Error('browser_google_rename arguments must be an object')
+  rejectUnknownArguments('browser_google_rename', args, ['title'])
+  if (typeof args.title !== 'string' || args.title.trim().length === 0 || args.title.length > 200) {
+    throw new Error('browser_google_rename title must be a non-empty string of at most 200 characters')
+  }
+  return { title: args.title.trim() }
+}
+
+function normalizeSheetsCellRef(raw, label = 'browser_sheets_edit_cell cell') {
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} must be an A1 cell string (got ${describeReceivedValue(raw)})`)
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) throw new Error(`${label} must be a non-empty A1 cell address (e.g. "B5")`)
+  if (trimmed.includes('!')) {
+    throw new Error(`${label} must not include a sheet prefix ("!"): pass the tab name in "sheet" and the A1 address in "cell", e.g. {"sheet":"Sheet2","cell":"B5"}`)
+  }
+  if (trimmed.includes(':')) {
+    throw new Error(`${label} targets one single cell (e.g. "B5"), not a range`)
+  }
+  const match = /^([A-Za-z]{1,3})([1-9][0-9]{0,7})$/u.exec(trimmed)
+  if (!match) {
+    throw new Error(`${label} must be a valid A1 cell address like "A1" or "AA12" (got ${JSON.stringify(raw)})`)
+  }
+  const colLetters = match[1].toUpperCase()
+  let col = 0
+  for (let i = 0; i < colLetters.length; i += 1) col = col * 26 + (colLetters.charCodeAt(i) - 64)
+  const row = Number(match[2])
+  if (col < 1 || col > SHEETS_MAX_COL || !Number.isSafeInteger(row) || row < 1 || row > SHEETS_MAX_ROW) {
+    throw new Error(`${label} is out of Google Sheets A1 bounds (A1..ZZZ10000000)`)
+  }
+  return `${colLetters}${row}`
+}
+
+function normalizeSheetsEditCellArgs(args) {
+  const example = '{"cell":"B5","value":"=SUM(B2:B4)"}'
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_edit_cell', ['browser_sheets_edit_cell arguments must be an object'], example))
+  }
+  const allowed = ['cell', 'value', 'sheet']
+  const errors = []
+  for (const key of Object.keys(args)) {
+    if (!allowed.includes(key)) errors.push(unknownArgumentMessage('browser_sheets_edit_cell', key, allowed))
+  }
+  let cell
+  try {
+    cell = normalizeSheetsCellRef(args.cell, 'browser_sheets_edit_cell cell')
+  } catch (error) {
+    errors.push(error.message)
+  }
+  if (typeof args.value !== 'string') {
+    errors.push(`browser_sheets_edit_cell value must be a string (got ${describeReceivedValue(args.value)}; pass numbers/booleans as strings, e.g. "42", or "" to clear)`)
+  } else if (args.value.length > SHEETS_VALUE_MAX_CHARS) {
+    errors.push(`browser_sheets_edit_cell value must be at most ${SHEETS_VALUE_MAX_CHARS} characters`)
+  }
+  let sheet
+  if (args.sheet !== undefined) {
+    if (typeof args.sheet !== 'string' || args.sheet.trim().length === 0 || args.sheet.length > SHEETS_NAME_MAX_CHARS || /[\u0000-\u001f\u007f]/u.test(args.sheet)) {
+      errors.push(`browser_sheets_edit_cell sheet must be a non-empty single-line string of at most ${SHEETS_NAME_MAX_CHARS} characters`)
+    } else {
+      sheet = args.sheet.trim()
+    }
+  }
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_edit_cell', errors, example))
+  }
+  return {
+    cell,
+    value: args.value,
+    ...(sheet !== undefined ? { sheet } : {}),
+  }
+}
+
+function normalizeSheetsOptionalName(raw, toolName, errors) {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > SHEETS_NAME_MAX_CHARS || /[\u0000-\u001f\u007f]/u.test(raw)) {
+    errors.push(`${toolName} sheet must be a non-empty single-line string of at most ${SHEETS_NAME_MAX_CHARS} characters`)
+    return undefined
+  }
+  return raw.trim()
+}
+
+function normalizeSheetsRangeRef(raw, label) {
+  if (typeof raw !== 'string') throw new Error(`${label} must be an A1 cell or range string (e.g. "A1:D20")`)
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.includes('!')) {
+    throw new Error(`${label} must not include a sheet prefix ("!"): pass the tab name in "sheet"`)
+  }
+  const colon = trimmed.indexOf(':')
+  if (colon < 0) return normalizeSheetsCellRef(trimmed, label)
+  if (trimmed.indexOf(':', colon + 1) >= 0) {
+    throw new Error(`${label} ${JSON.stringify(raw)} is not a valid A1 range (e.g. "A1:D20")`)
+  }
+  const start = normalizeSheetsCellRef(trimmed.slice(0, colon), label)
+  const end = normalizeSheetsCellRef(trimmed.slice(colon + 1), label)
+  return `${start}:${end}`
+}
+
+function normalizeSheetsReadArgs(args) {
+  const example = { sheet: 'Sheet1', range: 'A1:F20', include: 'values' }
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_read', ['arguments must be an object'], example))
+  }
+  rejectUnknownArguments('browser_sheets_read', args, ['sheet', 'range', 'include', 'max_rows', 'max_cols', 'row_offset', 'col_offset'])
+  const errors = []
+  const sheet = normalizeSheetsOptionalName(args.sheet, 'browser_sheets_read', errors)
+  let range
+  if (args.range !== undefined) {
+    try {
+      range = normalizeSheetsRangeRef(args.range, 'browser_sheets_read range')
+    } catch (error) {
+      errors.push(error.message)
+    }
+  }
+  const include = args.include ?? 'values'
+  if (!['values', 'formulas', 'both'].includes(include)) {
+    errors.push('browser_sheets_read include must be values, formulas, or both')
+  }
+  if (args.max_rows !== undefined && (!Number.isInteger(args.max_rows) || args.max_rows < 1 || args.max_rows > 500)) {
+    errors.push('browser_sheets_read max_rows must be an integer from 1 to 500')
+  }
+  if (args.max_cols !== undefined && (!Number.isInteger(args.max_cols) || args.max_cols < 1 || args.max_cols > 52)) {
+    errors.push('browser_sheets_read max_cols must be an integer from 1 to 52')
+  }
+  if (args.row_offset !== undefined && (!Number.isSafeInteger(args.row_offset) || args.row_offset < 0)) {
+    errors.push('browser_sheets_read row_offset must be a non-negative integer')
+  }
+  if (args.col_offset !== undefined && (!Number.isSafeInteger(args.col_offset) || args.col_offset < 0)) {
+    errors.push('browser_sheets_read col_offset must be a non-negative integer')
+  }
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_read', errors, example))
+  }
+  return {
+    ...(sheet !== undefined ? { sheet } : {}),
+    ...(range !== undefined ? { range } : {}),
+    include,
+    ...(args.max_rows !== undefined ? { max_rows: args.max_rows } : {}),
+    ...(args.max_cols !== undefined ? { max_cols: args.max_cols } : {}),
+    ...(args.row_offset !== undefined ? { row_offset: args.row_offset } : {}),
+    ...(args.col_offset !== undefined ? { col_offset: args.col_offset } : {}),
+  }
+}
+
+function parseValidatedCellCoords(cellRef) {
+  const match = /^([A-Z]{1,3})([1-9][0-9]*)$/u.exec(cellRef)
+  let col = 0
+  for (let i = 0; i < match[1].length; i += 1) col = col * 26 + (match[1].charCodeAt(i) - 64)
+  return { col, row: Number(match[2]) }
+}
+
+function normalizeSheetsWriteRangeArgs(args) {
+  const example = { start_cell: 'A1', values: [['Item', 'Qty'], ['Apples', '4']] }
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_write_range', ['arguments must be an object'], example))
+  }
+  rejectUnknownArguments('browser_sheets_write_range', args, ['sheet', 'start_cell', 'values', 'edits'])
+  const errors = []
+  const sheet = normalizeSheetsOptionalName(args.sheet, 'browser_sheets_write_range', errors)
+  const hasStart = args.start_cell !== undefined
+  const hasValues = args.values !== undefined
+  const hasEdits = args.edits !== undefined
+  if ((hasStart || hasValues) && hasEdits) {
+    errors.push('Provide either {start_cell, values} OR {edits}, never both')
+  } else if (!hasStart && !hasValues && !hasEdits) {
+    errors.push('Provide either {start_cell, values} OR {edits}')
+  } else if (hasStart !== hasValues) {
+    errors.push('Matrix writes require both start_cell and values')
+  }
+
+  let startCell
+  let normalizedValues
+  let normalizedEdits
+
+  if (hasStart && hasValues && !hasEdits) {
+    try {
+      startCell = normalizeSheetsCellRef(args.start_cell, 'browser_sheets_write_range start_cell')
+    } catch (error) {
+      errors.push(error.message)
+    }
+    if (!Array.isArray(args.values) || args.values.length === 0 || args.values.length > 200) {
+      errors.push('browser_sheets_write_range values must be a non-empty array of 1..200 rows')
+    } else {
+      const width = Array.isArray(args.values[0]) ? args.values[0].length : 0
+      if (width < 1 || width > 50) {
+        errors.push('Each row in values must be an array of 1..50 string cells')
+      } else {
+        if (args.values.length * width > 2000) {
+          errors.push(`values matrix has ${args.values.length * width} cells (maximum 2000)`)
+        }
+        if (startCell) {
+          const origin = parseValidatedCellCoords(startCell)
+          if (origin.col + width - 1 > SHEETS_MAX_COL || origin.row + args.values.length - 1 > SHEETS_MAX_ROW) {
+            errors.push('write_range matrix extends past maximum spreadsheet bounds (ZZZ10000000)')
+          }
+        }
+        normalizedValues = []
+        for (let r = 0; r < args.values.length; r += 1) {
+          const row = args.values[r]
+          if (!Array.isArray(row) || row.length !== width) {
+            errors.push(`values row ${r} must have length ${width} to keep a rectangular range`)
+            break
+          }
+          const outRow = []
+          for (let c = 0; c < width; c += 1) {
+            if (typeof row[c] !== 'string') {
+              errors.push(`values[${r}][${c}] must be a string (got ${describeReceivedValue(row[c])})`)
+              break
+            }
+            if (row[c].length > SHEETS_VALUE_MAX_CHARS) {
+              errors.push(`values[${r}][${c}] exceeds ${SHEETS_VALUE_MAX_CHARS} characters`)
+              break
+            }
+            outRow.push(row[c].replace(/\r\n?/gu, '\n'))
+          }
+          if (outRow.length !== width) break
+          normalizedValues.push(outRow)
+        }
+      }
+    }
+  } else if (hasEdits && !hasStart && !hasValues) {
+    if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 200) {
+      errors.push('browser_sheets_write_range edits must be a non-empty array of 1..200 {cell, value} objects')
+    } else {
+      const seen = new Set()
+      normalizedEdits = []
+      for (let i = 0; i < args.edits.length; i += 1) {
+        const entry = args.edits[i]
+        if (!isRecord(entry)) {
+          errors.push(`edits[${i}] must be a {cell, value} object`)
+          break
+        }
+        rejectUnknownArguments(`browser_sheets_write_range edits[${i}]`, entry, ['cell', 'value'])
+        let cell
+        try {
+          cell = normalizeSheetsCellRef(entry.cell, `browser_sheets_write_range edits[${i}].cell`)
+        } catch (error) {
+          errors.push(error.message)
+          continue
+        }
+        if (seen.has(cell)) {
+          errors.push(`Duplicate cell target ${cell} in edits`)
+          continue
+        }
+        seen.add(cell)
+        if (typeof entry.value !== 'string') {
+          errors.push(`edits[${i}].value must be a string (got ${describeReceivedValue(entry.value)})`)
+          continue
+        }
+        if (entry.value.length > SHEETS_VALUE_MAX_CHARS) {
+          errors.push(`edits[${i}].value exceeds ${SHEETS_VALUE_MAX_CHARS} characters`)
+          continue
+        }
+        normalizedEdits.push({ cell, value: entry.value.replace(/\r\n?/gu, '\n') })
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_write_range', errors, example))
+  }
+  return {
+    ...(sheet !== undefined ? { sheet } : {}),
+    ...(startCell !== undefined ? { start_cell: startCell, values: normalizedValues } : { edits: normalizedEdits }),
+  }
+}
+
+const SHEETS_FORMAT_BORDER_STYLES = ['solid', 'solid_medium', 'solid_thick', 'dashed', 'dotted', 'double', 'none']
+const SHEETS_FORMAT_BORDER_SIDES = ['all', 'outer', 'inner', 'top', 'bottom', 'left', 'right']
+const SHEETS_FORMAT_MERGE_MODES = ['merge_all', 'merge_horizontal', 'merge_vertical', 'unmerge']
+const SHEETS_FORMAT_EDIT_KEYS = [
+  'range', 'bold', 'italic', 'strikethrough', 'underline', 'font', 'font_size',
+  'color', 'fill', 'align', 'valign', 'wrap', 'number_format', 'borders', 'merge',
+]
+
+function colLettersToNumValidated(letters) {
+  let col = 0
+  for (let i = 0; i < letters.length; i += 1) col = col * 26 + (letters.charCodeAt(i) - 64)
+  return col
+}
+
+function normalizeSheetsTargetRef(raw, label = 'browser_sheets_format range') {
+  if (typeof raw !== 'string') throw new Error(`${label} must be an A1 cell, range, row range (e.g. "1:1"), or column range (e.g. "A:D")`)
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.includes('!')) {
+    throw new Error(`${label} must not include a sheet prefix ("!"): pass the tab name in "sheet"`)
+  }
+  const rowRange = /^([1-9][0-9]{0,7}):([1-9][0-9]{0,7})$/u.exec(trimmed)
+  if (rowRange) {
+    const r1 = Number(rowRange[1])
+    const r2 = Number(rowRange[2])
+    if (!Number.isSafeInteger(r1) || !Number.isSafeInteger(r2) || r1 < 1 || r2 < 1 || r1 > SHEETS_MAX_ROW || r2 > SHEETS_MAX_ROW) {
+      throw new Error(`${label} row range ${JSON.stringify(raw)} is out of spreadsheet bounds (1..${SHEETS_MAX_ROW})`)
+    }
+    return { canonical: `${Math.min(r1, r2)}:${Math.max(r1, r2)}`, kind: 'row_range' }
+  }
+  const colRange = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/u.exec(trimmed)
+  if (colRange) {
+    const c1s = colRange[1].toUpperCase()
+    const c2s = colRange[2].toUpperCase()
+    const c1 = colLettersToNumValidated(c1s)
+    const c2 = colLettersToNumValidated(c2s)
+    if (c1 < 1 || c2 < 1 || c1 > SHEETS_MAX_COL || c2 > SHEETS_MAX_COL) {
+      throw new Error(`${label} column range ${JSON.stringify(raw)} is out of spreadsheet bounds (A..ZZZ)`)
+    }
+    return { canonical: c1 <= c2 ? `${c1s}:${c2s}` : `${c2s}:${c1s}`, kind: 'col_range' }
+  }
+  const colon = trimmed.indexOf(':')
+  if (colon < 0) {
+    return { canonical: normalizeSheetsCellRef(trimmed, label), kind: 'cell' }
+  }
+  if (trimmed.indexOf(':', colon + 1) >= 0) {
+    throw new Error(`${label} ${JSON.stringify(raw)} is not a valid A1 range`)
+  }
+  const start = normalizeSheetsCellRef(trimmed.slice(0, colon), label)
+  const end = normalizeSheetsCellRef(trimmed.slice(colon + 1), label)
+  return { canonical: `${start}:${end}`, kind: 'range' }
+}
+
+function normalizeSheetsFormatArgs(args) {
+  const example = { edits: [{ range: 'A1:D1', bold: true, fill: '#1f4e79', color: '#ffffff' }] }
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_format', ['arguments must be an object'], example))
+  }
+  rejectUnknownArguments('browser_sheets_format', args, ['sheet', 'edits'])
+  const errors = []
+  const sheet = normalizeSheetsOptionalName(args.sheet, 'browser_sheets_format', errors)
+  if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 50) {
+    errors.push('browser_sheets_format edits must be a non-empty array of 1..50 format edit objects')
+  }
+  const normalizedEdits = []
+  if (Array.isArray(args.edits) && args.edits.length > 0 && args.edits.length <= 50) {
+    for (let i = 0; i < args.edits.length; i += 1) {
+      const edit = args.edits[i]
+      if (!isRecord(edit)) {
+        errors.push(`edits[${i}] must be an object`)
+        continue
+      }
+      rejectUnknownArguments(`browser_sheets_format edits[${i}]`, edit, SHEETS_FORMAT_EDIT_KEYS)
+      let target
+      try {
+        target = normalizeSheetsTargetRef(edit.range, `browser_sheets_format edits[${i}].range`)
+      } catch (error) {
+        errors.push(error.message)
+        continue
+      }
+      const attrKeys = Object.keys(edit).filter(k => k !== 'range' && edit[k] !== undefined)
+      if (attrKeys.length === 0) {
+        errors.push(`edits[${i}] must specify at least one formatting attribute alongside range`)
+        continue
+      }
+      const normalized = { range: target.canonical }
+      for (const boolAttr of ['bold', 'italic', 'strikethrough', 'underline']) {
+        if (edit[boolAttr] !== undefined) {
+          if (typeof edit[boolAttr] !== 'boolean') errors.push(`edits[${i}].${boolAttr} must be a boolean`)
+          else normalized[boolAttr] = edit[boolAttr]
+        }
+      }
+      if (edit.font !== undefined) {
+        if (typeof edit.font !== 'string' || edit.font.trim().length === 0 || edit.font.length > SHEETS_NAME_MAX_CHARS) {
+          errors.push(`edits[${i}].font must be a non-empty string of at most ${SHEETS_NAME_MAX_CHARS} characters`)
+        } else {
+          normalized.font = edit.font.trim()
+        }
+      }
+      if (edit.font_size !== undefined) {
+        if (!Number.isInteger(edit.font_size) || edit.font_size < 1 || edit.font_size > 400) {
+          errors.push(`edits[${i}].font_size must be an integer from 1 to 400`)
+        } else {
+          normalized.font_size = edit.font_size
+        }
+      }
+      if (edit.color !== undefined) {
+        if (typeof edit.color !== 'string' || !/^#[0-9a-fA-F]{6}$/u.test(edit.color.trim())) {
+          errors.push(`edits[${i}].color must be a 6-digit hex color like "#112233"`)
+        } else {
+          normalized.color = edit.color.trim().toLowerCase()
+        }
+      }
+      if (edit.fill !== undefined) {
+        if (typeof edit.fill !== 'string' || (!/^#[0-9a-fA-F]{6}$/u.test(edit.fill.trim()) && edit.fill.trim().toLowerCase() !== 'none')) {
+          errors.push(`edits[${i}].fill must be a 6-digit hex color like "#e8f0fe" or "none"`)
+        } else {
+          normalized.fill = edit.fill.trim().toLowerCase()
+        }
+      }
+      if (edit.align !== undefined) {
+        if (!['left', 'center', 'right'].includes(edit.align)) errors.push(`edits[${i}].align must be left, center, or right`)
+        else normalized.align = edit.align
+      }
+      if (edit.valign !== undefined) {
+        if (!['top', 'middle', 'bottom'].includes(edit.valign)) errors.push(`edits[${i}].valign must be top, middle, or bottom`)
+        else normalized.valign = edit.valign
+      }
+      if (edit.wrap !== undefined) {
+        if (!['overflow', 'wrap', 'clip'].includes(edit.wrap)) errors.push(`edits[${i}].wrap must be overflow, wrap, or clip`)
+        else normalized.wrap = edit.wrap
+      }
+      if (edit.number_format !== undefined) {
+        if (typeof edit.number_format !== 'string' || edit.number_format.trim().length === 0 || edit.number_format.length > 100 || /[\u0000-\u001f\u007f]/u.test(edit.number_format)) {
+          errors.push(`edits[${i}].number_format must be a non-empty single-line string (preset or custom format) of at most 100 chars`)
+        } else {
+          normalized.number_format = edit.number_format.trim()
+        }
+      }
+      if (edit.borders !== undefined) {
+        if (!isRecord(edit.borders)) {
+          errors.push(`edits[${i}].borders must be an object`)
+        } else {
+          rejectUnknownArguments(`browser_sheets_format edits[${i}].borders`, edit.borders, ['style', 'color', 'sides'])
+          const bOut = {}
+          if (edit.borders.style !== undefined) {
+            if (!SHEETS_FORMAT_BORDER_STYLES.includes(edit.borders.style)) errors.push(`edits[${i}].borders.style must be one of ${SHEETS_FORMAT_BORDER_STYLES.join(', ')}`)
+            else bOut.style = edit.borders.style
+          }
+          if (edit.borders.color !== undefined) {
+            if (typeof edit.borders.color !== 'string' || !/^#[0-9a-fA-F]{6}$/u.test(edit.borders.color.trim())) errors.push(`edits[${i}].borders.color must be a 6-digit hex color`)
+            else bOut.color = edit.borders.color.trim().toLowerCase()
+          }
+          if (edit.borders.sides !== undefined) {
+            if (!Array.isArray(edit.borders.sides) || edit.borders.sides.length === 0 || edit.borders.sides.some(s => !SHEETS_FORMAT_BORDER_SIDES.includes(s))) {
+              errors.push(`edits[${i}].borders.sides must be a non-empty subset of ${SHEETS_FORMAT_BORDER_SIDES.join(', ')}`)
+            } else {
+              bOut.sides = [...new Set(edit.borders.sides)]
+            }
+          }
+          if (Object.keys(bOut).length === 0) bOut.style = 'solid'
+          normalized.borders = bOut
+        }
+      }
+      if (edit.merge !== undefined) {
+        if (!SHEETS_FORMAT_MERGE_MODES.includes(edit.merge)) {
+          errors.push(`edits[${i}].merge must be one of ${SHEETS_FORMAT_MERGE_MODES.join(', ')}`)
+        } else if (target.kind === 'row_range' || target.kind === 'col_range') {
+          errors.push(`edits[${i}].merge requires an A1 range (e.g. "A1:C1"), not a full row/column range`)
+        } else {
+          normalized.merge = edit.merge
+        }
+      }
+      normalizedEdits.push(normalized)
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_format', errors, example))
+  }
+  return {
+    ...(sheet !== undefined ? { sheet } : {}),
+    edits: normalizedEdits,
+  }
+}
+
+const SHEETS_STRUCTURE_OPERATIONS = [
+  'insert_rows',
+  'delete_rows',
+  'resize_rows',
+  'insert_columns',
+  'delete_columns',
+  'resize_columns',
+  'switch_sheet',
+  'add_sheet',
+  'rename_sheet',
+  'duplicate_sheet',
+  'delete_sheet',
+  'freeze',
+]
+
+function parseColumnIndexOrLetters(raw, label, errors) {
+  if (Number.isInteger(raw)) {
+    if (raw < 1 || raw > SHEETS_MAX_COL) errors.push(`${label} must be an integer 1..${SHEETS_MAX_COL} or column letters "A".."ZZZ"`)
+    return raw
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^[A-Za-z]{1,3}$/u.test(trimmed)) {
+      const col = colLettersToNumValidated(trimmed.toUpperCase())
+      if (col >= 1 && col <= SHEETS_MAX_COL) return col
+    }
+    if (/^[1-9][0-9]*$/u.test(trimmed)) {
+      const n = Number(trimmed)
+      if (n >= 1 && n <= SHEETS_MAX_COL) return n
+    }
+  }
+  errors.push(`${label} must be a positive column index or A..ZZZ column letters (got ${describeReceivedValue(raw)})`)
+  return undefined
+}
+
+function normalizeRequiredTabName(raw, fieldName, toolName, errors) {
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw.length > SHEETS_NAME_MAX_CHARS || /[\u0000-\u001f\u007f]/u.test(raw)) {
+    errors.push(`${toolName} ${fieldName} must be a non-empty single-line string of at most ${SHEETS_NAME_MAX_CHARS} characters`)
+    return undefined
+  }
+  return raw.trim()
+}
+
+function normalizeOptionalTabField(raw, fieldName, toolName, errors) {
+  if (raw === undefined) return undefined
+  return normalizeRequiredTabName(raw, fieldName, toolName, errors)
+}
+
+function normalizeSheetsStructureArgs(args) {
+  const example = { operation: 'freeze', rows: 1 }
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_structure', ['arguments must be an object'], example))
+  }
+  rejectUnknownArguments('browser_sheets_structure', args, [
+    'operation', 'sheet', 'index', 'count', 'position', 'start', 'end', 'pixels', 'target_sheet', 'new_name', 'rows', 'columns',
+  ])
+  const errors = []
+  const op = args.operation
+  if (!SHEETS_STRUCTURE_OPERATIONS.includes(op)) {
+    errors.push(`browser_sheets_structure operation must be one of: ${SHEETS_STRUCTURE_OPERATIONS.join(', ')}`)
+    throw new Error(formatValidationErrors('browser_sheets_structure', errors, example))
+  }
+
+  const perOpAllowed = {
+    insert_rows: ['operation', 'sheet', 'index', 'count', 'position'],
+    delete_rows: ['operation', 'sheet', 'start', 'end'],
+    resize_rows: ['operation', 'sheet', 'start', 'end', 'pixels'],
+    insert_columns: ['operation', 'sheet', 'index', 'count', 'position'],
+    delete_columns: ['operation', 'sheet', 'start', 'end'],
+    resize_columns: ['operation', 'sheet', 'start', 'end', 'pixels'],
+    switch_sheet: ['operation', 'target_sheet'],
+    add_sheet: ['operation', 'new_name'],
+    rename_sheet: ['operation', 'target_sheet', 'new_name'],
+    duplicate_sheet: ['operation', 'target_sheet', 'new_name'],
+    delete_sheet: ['operation', 'target_sheet'],
+    freeze: ['operation', 'sheet', 'rows', 'columns'],
+  }
+  rejectUnknownArguments(`browser_sheets_structure (${op})`, args, perOpAllowed[op])
+
+  const sheet = normalizeSheetsOptionalName(args.sheet, 'browser_sheets_structure', errors)
+  const out = { operation: op, ...(sheet !== undefined ? { sheet } : {}) }
+
+  if (op === 'insert_rows') {
+    if (!Number.isInteger(args.index) || args.index < 1 || args.index > SHEETS_MAX_ROW) errors.push(`insert_rows index must be an integer 1..${SHEETS_MAX_ROW}`)
+    const count = args.count ?? 1
+    if (!Number.isInteger(count) || count < 1 || count > 50) errors.push('insert_rows count must be an integer from 1 to 50')
+    const position = args.position ?? 'above'
+    if (!['above', 'below'].includes(position)) errors.push('insert_rows position must be above or below')
+    out.index = args.index
+    out.count = count
+    out.position = position
+  } else if (op === 'delete_rows' || op === 'resize_rows') {
+    if (!Number.isInteger(args.start) || args.start < 1 || args.start > SHEETS_MAX_ROW) errors.push(`${op} start must be an integer >= 1`)
+    const end = args.end ?? args.start
+    if (!Number.isInteger(end) || end < 1 || end > SHEETS_MAX_ROW) errors.push(`${op} end must be an integer >= start`)
+    if (Number.isInteger(args.start) && Number.isInteger(end) && end < args.start) errors.push(`${op} end must be >= start`)
+    if (op === 'delete_rows' && Number.isInteger(args.start) && Number.isInteger(end) && end - args.start + 1 > 500) {
+      errors.push('delete_rows may delete at most 500 rows at once')
+    }
+    out.start = args.start
+    out.end = end
+    if (op === 'resize_rows') {
+      if (!Number.isInteger(args.pixels) || args.pixels < 2 || args.pixels > 1000) errors.push('resize_rows pixels must be an integer from 2 to 1000')
+      out.pixels = args.pixels
+    }
+  } else if (op === 'insert_columns') {
+    const col = parseColumnIndexOrLetters(args.index, 'insert_columns index', errors)
+    const count = args.count ?? 1
+    if (!Number.isInteger(count) || count < 1 || count > 50) errors.push('insert_columns count must be an integer from 1 to 50')
+    const position = args.position ?? 'left'
+    if (!['left', 'right'].includes(position)) errors.push('insert_columns position must be left or right')
+    out.index = col
+    out.count = count
+    out.position = position
+  } else if (op === 'delete_columns' || op === 'resize_columns') {
+    const startCol = parseColumnIndexOrLetters(args.start, `${op} start`, errors)
+    const endCol = args.end === undefined ? startCol : parseColumnIndexOrLetters(args.end, `${op} end`, errors)
+    if (startCol !== undefined && endCol !== undefined && endCol < startCol) errors.push(`${op} end must be >= start`)
+    if (op === 'delete_columns' && startCol !== undefined && endCol !== undefined && endCol - startCol + 1 > 100) {
+      errors.push('delete_columns may delete at most 100 columns at once')
+    }
+    out.start = startCol
+    out.end = endCol
+    if (op === 'resize_columns') {
+      if (!Number.isInteger(args.pixels) || args.pixels < 2 || args.pixels > 1000) errors.push('resize_columns pixels must be an integer from 2 to 1000')
+      out.pixels = args.pixels
+    }
+  } else if (op === 'switch_sheet') {
+    const targetSheet = normalizeRequiredTabName(args.target_sheet, 'target_sheet', 'browser_sheets_structure', errors)
+    if (targetSheet !== undefined) out.target_sheet = targetSheet
+  } else if (op === 'add_sheet') {
+    const newName = normalizeOptionalTabField(args.new_name, 'new_name', 'browser_sheets_structure', errors)
+    if (newName !== undefined) out.new_name = newName
+  } else if (op === 'rename_sheet') {
+    const targetSheet = normalizeOptionalTabField(args.target_sheet, 'target_sheet', 'browser_sheets_structure', errors)
+    const newName = normalizeRequiredTabName(args.new_name, 'new_name', 'browser_sheets_structure', errors)
+    if (targetSheet !== undefined) out.target_sheet = targetSheet
+    if (newName !== undefined) out.new_name = newName
+  } else if (op === 'duplicate_sheet') {
+    const targetSheet = normalizeOptionalTabField(args.target_sheet, 'target_sheet', 'browser_sheets_structure', errors)
+    const newName = normalizeOptionalTabField(args.new_name, 'new_name', 'browser_sheets_structure', errors)
+    if (targetSheet !== undefined) out.target_sheet = targetSheet
+    if (newName !== undefined) out.new_name = newName
+  } else if (op === 'delete_sheet') {
+    const targetSheet = normalizeOptionalTabField(args.target_sheet, 'target_sheet', 'browser_sheets_structure', errors)
+    if (targetSheet !== undefined) out.target_sheet = targetSheet
+  } else if (op === 'freeze') {
+    if (args.rows === undefined && args.columns === undefined) {
+      errors.push('freeze requires rows (0..50) and/or columns (0..20)')
+    }
+    if (args.rows !== undefined) {
+      if (!Number.isInteger(args.rows) || args.rows < 0 || args.rows > 50) errors.push('freeze rows must be an integer from 0 to 50')
+      else out.rows = args.rows
+    }
+    if (args.columns !== undefined) {
+      if (!Number.isInteger(args.columns) || args.columns < 0 || args.columns > 20) errors.push('freeze columns must be an integer from 0 to 20')
+      else out.columns = args.columns
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_structure', errors, example))
+  }
+  return out
+}
+
+function normalizeSheetsFindReplaceArgs(args) {
+  const example = { find: 'TBD', replace: 'Confirmed', replace_all: true, scope: 'active_sheet' }
+  if (!isRecord(args)) {
+    throw new Error(formatValidationErrors('browser_sheets_find_replace', ['arguments must be an object'], example))
+  }
+  rejectUnknownArguments('browser_sheets_find_replace', args, [
+    'find', 'replace', 'replace_all', 'sheet', 'scope', 'range', 'match_case', 'entire_cell', 'search_formulas',
+  ])
+  const errors = []
+  if (typeof args.find !== 'string' || args.find.length === 0 || args.find.length > SHEETS_VALUE_MAX_CHARS) {
+    errors.push(`browser_sheets_find_replace find must be a non-empty string of at most ${SHEETS_VALUE_MAX_CHARS} characters`)
+  }
+  if (typeof args.replace !== 'string' || args.replace.length > SHEETS_VALUE_MAX_CHARS) {
+    errors.push(`browser_sheets_find_replace replace must be a string (got ${describeReceivedValue(args.replace)})`)
+  }
+  const replaceAll = args.replace_all ?? false
+  if (typeof replaceAll !== 'boolean') errors.push('browser_sheets_find_replace replace_all must be a boolean')
+  const sheet = normalizeSheetsOptionalName(args.sheet, 'browser_sheets_find_replace', errors)
+  const scope = args.scope ?? 'active_sheet'
+  if (!['active_sheet', 'all_sheets', 'specific_range'].includes(scope)) {
+    errors.push('browser_sheets_find_replace scope must be active_sheet, all_sheets, or specific_range')
+  }
+  let range
+  if (scope === 'specific_range') {
+    if (args.range === undefined) {
+      errors.push('browser_sheets_find_replace requires range when scope is "specific_range"')
+    } else {
+      try {
+        range = normalizeSheetsTargetRef(args.range, 'browser_sheets_find_replace range').canonical
+      } catch (error) {
+        errors.push(error.message)
+      }
+    }
+  } else if (args.range !== undefined) {
+    errors.push('browser_sheets_find_replace range is only valid when scope is "specific_range"')
+  }
+  for (const flag of ['match_case', 'entire_cell', 'search_formulas']) {
+    if (args[flag] !== undefined && typeof args[flag] !== 'boolean') {
+      errors.push(`browser_sheets_find_replace ${flag} must be a boolean`)
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(formatValidationErrors('browser_sheets_find_replace', errors, example))
+  }
+  return {
+    find: args.find,
+    replace: args.replace,
+    replace_all: replaceAll,
+    ...(sheet !== undefined ? { sheet } : {}),
+    scope,
+    ...(range !== undefined ? { range } : {}),
+    match_case: args.match_case === true,
+    entire_cell: args.entire_cell === true,
+    search_formulas: args.search_formulas === true,
+  }
+}
+
 export {
   CLICK_AT_VIEW_MODES,
   DOCS_ALIGN_VALUES,
@@ -1036,8 +1718,19 @@ export {
   normalizeDocsAnchorArgs,
   normalizeDocsFormatAttributes,
   normalizeDocsTableArgs,
+  normalizeGoogleRenameArgs,
   normalizeKeyChord,
   normalizeReadTextQuery,
+  normalizeSheetsCellRef,
+  normalizeSheetsEditCellArgs,
+  normalizeSheetsFindReplaceArgs,
+  normalizeSheetsFormatArgs,
+  normalizeSheetsOptionalName,
+  normalizeSheetsRangeRef,
+  normalizeSheetsReadArgs,
+  normalizeSheetsStructureArgs,
+  normalizeSheetsTargetRef,
+  normalizeSheetsWriteRangeArgs,
   normalizeWaitConditions,
   rejectUnknownArguments,
   selectPoint,

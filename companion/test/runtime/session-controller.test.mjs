@@ -2416,6 +2416,32 @@ test('an open background Docs tab arms Docs tools without injecting Docs guidanc
   await turn.done
 })
 
+test('active and background Google Sheets/Slides tabs arm tools and deliver workspace/sheets guidance once per uncompacted session', async () => {
+  const { controller, runner, bridge } = setup({ autoCapture: true })
+  bridge.requestUi = async () => ({
+    tab: { id: 8, title: 'Budget - Google Sheets', url: 'https://docs.google.com/spreadsheets/d/sheet1/edit?gid=0#gid=0' },
+    sheetsSpreadsheetTabOpen: true,
+    slidesPresentationTabOpen: true,
+    viewport: { width: 1280, height: 720 },
+    scroll: { y: 0, maxY: 0 },
+  })
+  const t1 = controller.submit({ text: 'Set B5 to 42' })
+  await runner.started()
+  assert.deepEqual(bridge.sheetsModes, [true])
+  assert.deepEqual(bridge.slidesModes, [true])
+  assert.match(runner.runs[0][0].text, /<google_workspace_mode>/u)
+  assert.match(runner.runs[0][0].text, /<sheets_mode>/u)
+  runner.current.resolve('DONE')
+  await t1.done
+
+  const t2 = controller.submit({ text: 'Set B6 to 43' })
+  await runner.started()
+  assert.doesNotMatch(runner.runs[1][0].text, /<google_workspace_mode>/u)
+  assert.doesNotMatch(runner.runs[1][0].text, /<sheets_mode>/u)
+  runner.current.resolve('DONE')
+  await t2.done
+})
+
 test('normal turn using browser_plan surfaces outcome, exposes runningTurn.plan, preserves rerun seed, and never carries over or emits marathon_off', async () => {
   const { controller, runner, bridge, frames } = setup()
   const first = controller.submit({ text: 'complete a multi-step normal task', origin: 'ui' })

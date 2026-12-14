@@ -1059,9 +1059,12 @@ test('Docs write gates initial verify settle on live saveStatus and degrades cle
   const startMs = gated.io.now()
   const gatedRes = await runWrite(gated, [{ text: 'Saved after Saving indicator' }])
   assert.equal(gatedRes.docs.status, 'completed')
-  assert.equal(savePolls, 3)
+  // The export is already exact while Docs still says Saving, so the early
+  // export at 600 ms ends the wait instead of polling the indicator to Saved.
+  assert.equal(savePolls, 2)
   assert.equal(gated.exports.length, 2)
-  assert.ok(gated.io.now() - startMs >= 250 + 300 + 150)
+  assert.equal(gated.io.now() - startMs, 600)
+  assert.equal(gatedRes.docs.stageTimings.earlyExportHits, 1)
 
   const unavailable = fakeWrite({
     blocks: [para('')],
@@ -1072,6 +1075,30 @@ test('Docs write gates initial verify settle on live saveStatus and degrades cle
   assert.equal(unavailRes.docs.status, 'completed')
   assert.equal(unavailable.exports.length, 2)
   assert.equal(unavailable.io.now() - startUnavail, 350)
+})
+
+test('Docs write falls back to the unchanged save wait when the early export is stale', async () => {
+  let savePolls = 0
+  const stale = fakeWrite({
+    blocks: [para('')],
+    saveStatus: () => {
+      savePolls += 1
+      if (savePolls <= 4) return { ok: true, available: true, label: 'Document status: Saving...', saving: true, saved: false }
+      return { ok: true, available: true, label: 'Document status: Saved to Drive.', saving: false, saved: true }
+    },
+    // Export #2 is the early read: Drive has not caught up, so it still shows
+    // the empty document. A stale early read must never become the result.
+    transformVerifyBlocks: (blocks, exportNum) => exportNum === 2 ? [para('')] : blocks,
+  })
+  const startMs = stale.io.now()
+  const result = await runWrite(stale, [{ text: 'Landed after the early read' }])
+  assert.equal(result.docs.status, 'completed')
+  assert.equal(result.docs.verifiedCount, 1)
+  assert.equal(stale.exports.length, 3, 'baseline + stale early export + post-save export')
+  assert.equal(result.docs.stageTimings.earlyExportMisses, 1)
+  assert.equal(result.docs.stageTimings.earlyExportHits, undefined)
+  assert.equal(savePolls, 5, 'the miss resumes polling the indicator until Saved')
+  assert.ok(stale.io.now() - startMs >= 600 + 150 + 150)
 })
 
 test('Docs write tolerates slow saveStatus plus delayed write-position convergence within 6500ms', async () => {
