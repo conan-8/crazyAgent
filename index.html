@@ -342,17 +342,21 @@ a.platform:hover { background: #ffd23f; }
 .bench { padding-block: 64px; display: grid; grid-template-columns: minmax(0,.76fr) minmax(0,1.24fr); gap: 28px 48px; align-items: center; }
 .bench h2 { max-width: 10em; }
 .bench p { margin-top: 18px; max-width: 38em; }
-.bench strong { color: var(--accent); font-weight: 600; }
-.results { padding: 20px 24px; background: var(--dk-surface); border: 1px solid var(--dk-line); border-radius: 16px; }
+.bench-title p { text-wrap: balance; }
+.bench strong { color: var(--accent); font-weight: 600; white-space: nowrap; }
+.results { --gutter: clamp(20px, 2vw, 28px); padding: 24px; background: var(--dk-surface); border: 1px solid var(--dk-line); border-radius: 16px; }
 .results table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: right; }
 .results th { font-size: .875rem; font-weight: 500; color: #bbb; }
-.results thead th { padding-bottom: 10px; }
-.results th:first-child { text-align: left; width: 32%; }
+.results thead th { padding-bottom: 14px; }
+.results th:first-child { text-align: left; width: 28%; padding-right: 12px; }
+.results tr > :nth-child(2) { padding-right: var(--gutter); }
+.results tr > :last-child { padding-left: var(--gutter); border-left: 1px solid #373734; }
 .results tbody th { color: var(--dk-ink); font-size: 1rem; font-weight: 600; }
 .results th small { display: block; color: #aaa; font-weight: 400; font-size: .8rem; line-height: 1.25; }
-.results td, .results tbody th { padding-block: 13px; border-top: 1px solid #373734; }
-.results td { position: relative; font: .9rem var(--font-mono); }
-.results td span { position: absolute; left: 18px; right: 5em; top: calc(50% - 6px); height: 12px; }
+.results td, .results tbody th { padding-block: 18px; height: 76px; border-top: 1px solid #373734; }
+.results td { font: .9rem var(--font-mono); }
+.results .metric { display: grid; grid-template-columns: 1fr 6ch; align-items: center; gap: 16px; white-space: nowrap; }
+.results .metric span { height: 12px; }
 .results td span::before { content: ""; display: block; width: var(--ratio); min-width: 3px; height: 100%; border-radius: 3px; background: #82817c; }
 .results tbody tr:first-child :is(th,td) { color: var(--accent); }
 .results tbody tr:first-child span::before { background: var(--accent); }
@@ -361,11 +365,6 @@ a.platform:hover { background: #ffd23f; }
 .handoff { display: grid; grid-template-columns: minmax(0,.9fr) minmax(0,1.1fr); align-items: center; gap: 40px 64px; }
 .handoff p { margin-top: 18px; color: var(--muted); max-width: 32em; }
 .handoff .handoff-note { font-size: .875rem; margin-top: 12px; }
-.sources { display: flex; gap: 10px; margin-top: 24px; }
-.sources button { display: flex; align-items: center; justify-content: center; gap: 8px; font: 600 .95rem var(--font-body); color: var(--ink); padding: 11px 18px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; }
-.sources button:hover { border-color: var(--ink); }
-.sources button[aria-pressed="true"] { background: var(--ink); color: var(--ground); border-color: var(--ink); }
-.sources svg { width: 20px; height: 20px; }
 .transfer-window { color: #eee; background: #191919; border: 1px solid #282828; box-shadow: var(--shadow); border-radius: 16px; overflow: hidden; }
 .transfer-bar, .transfer-brand { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: .875rem; font-weight: 600; }
 .transfer-bar span + span { flex: 1; padding: 7px 12px; color: #bbb; border-radius: 16px; background: #282828; font-weight: 400; font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -386,12 +385,12 @@ a.platform:hover { background: #ffd23f; }
   .handoff p { max-width: none; }
 }
 @media (max-width: 590px) {
-  .results { padding: 16px; }
-  .results th:first-child { width: 40%; }
+  .results { --gutter: clamp(10px, 3.5vw, 18px); padding: 16px; }
+  .results th:first-child { width: 36%; }
   .results td, .results th, .results tbody th { font-size: .8125rem; }
   .results th small { font-size: .75rem; }
-  .results td span { inset: auto 0 13px 12px; height: 5px; }
-  .results td { padding-bottom: 25px; }
+  .results .metric { grid-template-columns: 1fr; gap: 8px; }
+  .results .metric span { grid-row: 2; height: 6px; }
   .transfer-bar { padding: 10px; gap: 6px; }
   .transfer-scene { align-items: center; justify-content: center; padding: 24px 14px; min-height: 300px; }
 }
@@ -507,17 +506,7 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     <symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
     <symbol id="i-connector" viewBox="0 0 24 24"><path d="m10 13 4-4m-1-4 1-1a4.95 4.95 0 0 1 7 7l-4 4a5 5 0 0 1-7 0m4-6a5 5 0 0 0-7 0l-4 4a4.95 4.95 0 0 0 7 7l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="pause-icon" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="4" stroke-linecap="round"/></symbol>
-    <symbol id="chrome-logo" viewBox="0 0 24 24">
-      <path fill="#ea4335" d="M1.6 6A12 12 0 0 1 22.4 6H12L7 15Z"/>
-      <path fill="#fbbc05" d="M22.4 6A12 12 0 0 1 12 24L17.2 15 12 6Z"/>
-      <path fill="#34a853" d="M12 24A12 12 0 0 1 1.6 6L7 15h10.2Z"/>
-      <circle cx="12" cy="12" r="5.6" fill="#4285f4" stroke="white" stroke-width="1.1"/>
-    </symbol>
-    <symbol id="edge-logo" viewBox="0 0 24 24">
-      <path fill="#0a82df" d="M0 12A12 12 0 1 1 24 12C24 4 7 4 7 14L3 18Z"/>
-      <path fill="#0564ae" d="M0 12Q6 4 15 9C5 6 5 21 22 16A11.5 11.5 0 0 1 0 12Z"/>
-      <path fill="#0dc6ab" d="M0 12C2 2 23-2 24 10Q24 17 12 14C20 8 5 4 0 12Z"/>
-    </symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></g></symbol>
     <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.4 12.6c0-2.5 2-3.7 2.1-3.8-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.3.8 1.4 0 2.3-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9 0 0-2.8-1.1-2.8-4.1ZM13.9 5.1c.7-.8 1.2-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4Z"/></symbol>
     <symbol id="i-windows" viewBox="0 0 24 24"><path fill="currentColor" d="M3 5.4 10.4 4.4v7.1H3Zm8.3-1.1L21 3v8.5h-9.7ZM3 12.4h7.4v7.2L3 18.6Zm8.3 0H21V21l-9.7-1.3Z"/></symbol>
     <symbol id="lodge" viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice">
@@ -702,20 +691,32 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     <div class="wrap bench">
       <div class="bench-title">
         <h2 id="bench-h">One Google Doc. Three agents.</h2>
-        <p>On the same editing task, the crazyAgent extension finished in <strong>3 minutes 39 seconds</strong> for under <strong>3 cents</strong> in model usage.</p>
+        <p>crazyAgent finished the editing task in <strong>3 minutes 39 seconds</strong> for under <strong>3 cents</strong> in model usage.</p>
       </div>
       <div class="results">
-        <table aria-label="Extension benchmark on a single Google Docs task">
+        <table aria-label="Time and model cost for the same Google Docs task">
           <thead><tr><th scope="col">Browser agent</th><th scope="col">Time</th><th scope="col">Model cost</th></tr></thead>
           <tbody>
-            <tr><th scope="row">crazyAgent <small>Extension · DeepSeek V4.1 Flash</small></th><td><span style="--ratio:37.76%"></span>3m 39s</td><td><span style="--ratio:1.81%"></span>$0.027</td></tr>
-            <tr><th scope="row">GPT <small>Codex computer use</small></th><td><span style="--ratio:89.48%"></span>8m 39s</td><td><span style="--ratio:58.39%"></span>$0.87</td></tr>
-            <tr><th scope="row">Claude <small>Claude in Chrome</small></th><td><span style="--ratio:100%"></span>9m 40s</td><td><span style="--ratio:100%"></span>$1.49</td></tr>
+            <tr>
+              <th scope="row">crazyAgent</th>
+              <td><div class="metric"><span style="--ratio:37.76%"></span>3m 39s</div></td>
+              <td><div class="metric"><span style="--ratio:1.81%"></span>$0.027</div></td>
+            </tr>
+            <tr>
+              <th scope="row">GPT <small>Codex computer use</small></th>
+              <td><div class="metric"><span style="--ratio:89.48%"></span>8m 39s</div></td>
+              <td><div class="metric"><span style="--ratio:58.39%"></span>$0.87</div></td>
+            </tr>
+            <tr>
+              <th scope="row">Claude <small>Claude in Chrome</small></th>
+              <td><div class="metric"><span style="--ratio:100%"></span>9m 40s</div></td>
+              <td><div class="metric"><span style="--ratio:100%"></span>$1.49</div></td>
+            </tr>
           </tbody>
         </table>
         <details>
           <summary>About this benchmark</summary>
-          <p>Each row shows elapsed time and model cost in US dollars for one run. These figures come from the extension benchmark, which used DeepSeek V4.1 Flash 1017 through OpenRouter.</p>
+          <p>Each row shows elapsed time and model cost in US dollars for one run. The crazyAgent run predates the v3 desktop app and used DeepSeek V4.1 Flash 1017 through OpenRouter.</p>
         </details>
       </div>
     </div>
@@ -724,16 +725,12 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
   <div class="wrap">
     <section class="sec first handoff" id="scenarios" aria-labelledby="transfer-h">
       <div>
-        <h2 id="transfer-h">Hand off a task from Chrome or Edge</h2>
-        <p>Send crazyAgent a link and tell it what you need. It opens the page in a separate window so you can keep using your tab. Take control to make a change, then hand the task back.</p>
-        <div class="sources" role="group" aria-label="Pick a browser for the handoff demo">
-          <button type="button" aria-pressed="true"><svg aria-hidden="true"><use href="#chrome-logo"/></svg>Chrome</button>
-          <button type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#edge-logo"/></svg>Edge</button>
-        </div>
+        <h2 id="transfer-h">Hand off a task from any browser</h2>
+        <p>Share a link with crazyAgent and tell it what you need. It opens the page in a separate window so you can keep using your tab. Take control to make a change, then hand the task back.</p>
         <p class="handoff-note">Try the handoff demo with a sample page.</p>
       </div>
       <div class="transfer-window" id="transfer-window">
-        <div class="transfer-bar"><svg aria-hidden="true"><use href="#chrome-logo"/></svg><span id="source-name">Chrome</span><span>lakeside.example/events</span><svg aria-hidden="true"><use href="#mark"/></svg></div>
+        <div class="transfer-bar"><svg aria-hidden="true"><use href="#i-globe"/></svg><span id="source-name">Any browser</span><span>lakeside.example/events</span><svg aria-hidden="true"><use href="#mark"/></svg></div>
         <div class="transfer-scene">
           <svg viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#lodge"/></svg>
           <div class="transfer-popup">
@@ -803,11 +800,11 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
       <div class="questions">
         <details open>
           <summary>Do I need a browser extension?</summary>
-          <p>No. You can use the built-in browser or choose your own copy of Chrome or Edge under Settings → Browser → Managed browser. crazyAgent uses a separate profile, leaving your everyday tabs and sign-ins untouched.</p>
+          <p>No. You can share a link from any browser. To open it, crazyAgent can use its built-in browser or a compatible browser you choose under Settings → Browser → Managed browser. Your everyday tabs and sign-ins stay separate.</p>
         </details>
         <details id="install">
           <summary>What do I need on Linux?</summary>
-          <p>Use a Wayland desktop. Open crazyAgent, add your OpenRouter key in Settings and choose a model in chat. For Google sign-in, choose an installed browser such as Chrome or Edge.</p>
+          <p>Use a Wayland desktop. Open crazyAgent, add your OpenRouter key in Settings and choose a model in chat. For Google sign-in, choose a supported browser installed on your computer.</p>
         </details>
         <details>
           <summary>Can I choose the model?</summary>
@@ -1026,23 +1023,19 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
 
   // A tab transfer here changes only the example inside the page.
   (function () {
-    const sources = document.querySelectorAll('.sources button');
     const card = document.getElementById('transfer-window');
     const button = document.getElementById('transfer');
     const title = document.querySelector('#transfer-copy strong');
     const body = document.querySelector('#transfer-copy p');
     const original = body.textContent;
-    function show(browser, sent) {
-      sources.forEach(source => source.setAttribute('aria-pressed', String(source.textContent === browser)));
-      card.classList.toggle('sent', sent);
-      document.getElementById('source-name').textContent = sent ? 'crazyAgent' : browser;
-      card.querySelector('.transfer-bar use').setAttribute('href', sent ? '#mark' : '#' + browser.toLowerCase() + '-logo');
-      title.textContent = sent ? 'Tab received from ' + browser : 'Lakeside Lodge';
+    button.onclick = () => {
+      const sent = card.classList.toggle('sent');
+      document.getElementById('source-name').textContent = sent ? 'crazyAgent' : 'Any browser';
+      card.querySelector('.transfer-bar use').setAttribute('href', sent ? '#mark' : '#i-globe');
+      title.textContent = sent ? 'Tab received' : 'Lakeside Lodge';
       body.textContent = sent ? 'Lakeside Lodge seats 48, so your group of 40 fits. The full day costs $540.' : original;
       button.textContent = sent ? 'Try again' : 'Send tab to crazyAgent';
-    }
-    sources.forEach(source => source.onclick = () => show(source.textContent, false));
-    button.onclick = () => show(document.querySelector('.sources [aria-pressed="true"]').textContent, !card.classList.contains('sent'));
+    };
   })();
 
   /* ---- scenarios ---- */
