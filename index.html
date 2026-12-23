@@ -4,7 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>crazyAgent</title>
-<meta name="description" content="crazyAgent v3 runs browser tasks in the background on Linux. Research across tabs, update Google Docs and Sheets, schedule recurring work and check in from Android.">
+<meta name="description" content="Connect crazyAgent to your own browser on Linux. Hand off research, forms and spreadsheet updates, take control when you need to and hand the task back.">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..900&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet">
@@ -129,7 +132,7 @@ h1 .crazy {
   font-weight: 790; letter-spacing: -.038em; white-space: nowrap;
 }
 h1 .rest { display: block; max-width: 5.5em; }
-.lede { margin-top: 24px; font-size: clamp(1.0625rem, 1.42vw, 1.25rem); line-height: 1.55; color: var(--muted); max-width: 25em; }
+.lede { margin-top: 24px; font-size: clamp(1.0625rem, 1.42vw, 1.25rem); line-height: 1.55; color: var(--muted); max-width: 25em; text-wrap: pretty; }
 .lede strong { color: var(--ink); font-weight: 650; }
 .hero-actions { display: flex; gap: 10px; margin-top: 28px; }
 .platform {
@@ -593,7 +596,7 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     <div class="hero">
       <div>
         <h1><span class="crazy">Crazy good</span> <span class="rest">browser agent.</span></h1>
-        <p class="lede"><strong>crazyAgent</strong> does your research, fixes your spreadsheets and fills out forms. It works in its own browser so you can keep using yours.</p>
+        <p class="lede"><strong>crazyAgent</strong> connects to your own browser so you can seamlessly hand off tasks. Let it compare venues, update your budget and draft the invite while you keep browsing.</p>
         <div class="hero-actions" id="download" role="group" aria-label="Download crazyAgent">
           <a class="platform" href="https://github.com/conan-8/crazyAgent/releases" aria-label="Download for Linux on GitHub">
             <svg aria-hidden="true"><use href="#s-download"/></svg>
@@ -721,8 +724,8 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
   <div class="wrap">
     <section class="sec first handoff" id="scenarios" aria-labelledby="transfer-h">
       <div>
-        <h2 id="transfer-h">Hand off a tab from Chrome or Edge</h2>
-        <p>Already on the right page? Send it to crazyAgent with a short instruction. It opens the link in its own window, leaving your original tab right where it was.</p>
+        <h2 id="transfer-h">Hand off a task from Chrome or Edge</h2>
+        <p>Send crazyAgent a link and tell it what you need. It opens the page in a separate window so you can keep using your tab. Take control to make a change, then hand the task back.</p>
         <div class="sources" role="group" aria-label="Pick a browser for the handoff demo">
           <button type="button" aria-pressed="true"><svg aria-hidden="true"><use href="#chrome-logo"/></svg>Chrome</button>
           <button type="button" aria-pressed="false"><svg aria-hidden="true"><use href="#edge-logo"/></svg>Edge</button>
@@ -800,11 +803,11 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
       <div class="questions">
         <details open>
           <summary>Do I need a browser extension?</summary>
-          <p>No. The desktop app opens Microsoft Edge with a separate profile. Sign in to the sites you need there. Your regular browser’s tabs and logins stay separate.</p>
+          <p>No. You can use the built-in browser or choose your own copy of Chrome or Edge under Settings → Browser → Managed browser. crazyAgent uses a separate profile, leaving your everyday tabs and sign-ins untouched.</p>
         </details>
         <details id="install">
           <summary>What do I need on Linux?</summary>
-          <p>Use a Wayland desktop with Microsoft Edge installed. Open crazyAgent, add your OpenRouter key in Settings and choose a model in chat. You can skip sign-in for public pages.</p>
+          <p>Use a Wayland desktop. Open crazyAgent, add your OpenRouter key in Settings and choose a model in chat. For Google sign-in, choose an installed browser such as Chrome or Edge.</p>
         </details>
         <details>
           <summary>Can I choose the model?</summary>
