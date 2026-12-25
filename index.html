@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>crazyAgent</title>
-<meta name="description" content="Connect crazyAgent to your own browser on Linux. Hand off research, forms and spreadsheet updates, take control when you need to and hand the task back.">
+<meta name="description" content="crazyAgent is its own desktop browser for Linux with an AI agent built in. Work in flexible split and multi-pane layouts, step in anytime, or hand off tabs from any browser.">
 <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
@@ -469,7 +469,307 @@ a.platform:active { transform: translateY(0); }
 .transfer-popup strong { font-size: 1rem; display: block; }
 .transfer-popup p { color: #c7c7c7; margin: 6px 0 14px; font-size: .875rem; line-height: 1.5; }
 .transfer-popup button { width: 100%; min-height: 42px; font-size: .9rem; justify-content: center; }
+.transfer-popup button svg { width: 15px; height: 15px; flex: none; }
 .transfer-window.sent .transfer-popup { border-color: var(--accent); box-shadow: 0 14px 36px rgba(0, 0, 0, .55); }
+.transfer-window.sent .transfer-popup .btn-primary {
+  background: #272726; color: #ececec; border-color: #40403c;
+}
+.transfer-window.sent .transfer-popup .btn-primary:hover {
+  background: #333330; border-color: #62625b;
+}
+
+/* ---------- built-in browser workbench ---------- */
+.wb-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px 40px;
+  align-items: end; margin-bottom: 28px;
+}
+.wb-head p { color: var(--muted); max-width: 38em; margin-top: 14px; text-wrap: pretty; }
+.wb-modes {
+  display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 5px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+.wb-mode {
+  appearance: none; border: 1px solid transparent; background: transparent; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 7px;
+  min-height: 40px; padding: 0 13px; border-radius: 10px;
+  color: var(--muted); font: 600 .875rem/1 var(--font-body);
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.wb-mode svg { width: 16px; height: 16px; flex: none; }
+.wb-mode:hover { color: var(--ink); }
+.wb-mode[aria-pressed="true"] {
+  background: var(--ink); color: var(--ground); border-color: var(--ink);
+}
+.workbench {
+  border-radius: 16px; overflow: hidden; background: #131312; border: 1px solid #30302d;
+  box-shadow: var(--shadow); color: #ecece8; color-scheme: dark; font-size: .875rem;
+}
+.workbench :focus-visible { outline-color: var(--accent); }
+.workbench ::selection { background: var(--accent); color: var(--on-accent); }
+.workbench button {
+  appearance: none; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0;
+}
+.wb-titlebar {
+  display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px;
+  background: #171715; border-bottom: 1px solid #2a2a27; font-size: .78rem; color: #a8a7a0;
+}
+.wb-icon-btn {
+  width: 28px; height: 28px; display: grid; place-items: center; border-radius: 7px; flex: none;
+  color: #a8a7a0; transition: background-color 140ms ease, color 140ms ease;
+}
+.wb-icon-btn svg { width: 16px; height: 16px; }
+.wb-icon-btn:hover { background: #292926; color: #f5f5f0; }
+.wb-icon-btn[aria-pressed="true"] { background: #262622; color: var(--accent); }
+.wb-brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 650; color: #f5f5f0; padding-right: 4px; flex: none; }
+.wb-brand svg { width: 14px; height: 14px; }
+.wb-menus { display: inline-flex; gap: 10px; color: #8f8e88; margin-right: 6px; flex: none; }
+.wb-tabs { display: flex; align-items: flex-end; gap: 3px; height: 100%; padding-top: 6px; min-width: 0; overflow: hidden; }
+.wb-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 100%; padding: 0 11px;
+  border-radius: 8px 8px 0 0; font-weight: 500; color: #9c9b94; white-space: nowrap;
+}
+.wb-tab.active { background: #272724; color: #f6f6f2; }
+.wb-tab svg { width: 13px; height: 13px; flex: none; }
+.wb-tab-plus {
+  width: 24px; height: 24px; display: grid; place-items: center; align-self: center;
+  border-radius: 6px; color: #8c8b85; margin-left: 2px;
+}
+.wb-tab-plus svg { width: 13px; height: 13px; }
+.wb-title-right { margin-left: auto; display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.wb-body {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr) 316px;
+  min-height: 410px;
+  transition: grid-template-columns 260ms cubic-bezier(.22, 1, .36, 1);
+}
+.workbench[data-layout="split"] .wb-body { grid-template-columns: 0px minmax(0, 1fr) 340px; }
+.workbench[data-layout="browser"] .wb-body { grid-template-columns: 0px minmax(0, 1fr) 0px; }
+.workbench[data-layout="chat"] .wb-body { grid-template-columns: 230px 0px minmax(0, 1fr); }
+
+.wb-rail, .wb-browser, .wb-agent { min-width: 0; overflow: hidden; }
+.wb-rail {
+  background: #141413; border-right: 1px solid #282825;
+  display: flex; flex-direction: column;
+}
+.workbench[data-layout="split"] .wb-rail,
+.workbench[data-layout="browser"] .wb-rail { border-right-color: transparent; }
+.wb-rail-inner {
+  width: 230px; flex: 1; display: flex; flex-direction: column; padding: 12px 10px 10px; gap: 6px;
+}
+.workbench[data-layout="chat"] .wb-rail-inner { width: 230px; }
+.wb-rail-act {
+  display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px;
+  color: #cfcec8; font-size: .8rem; font-weight: 550; text-align: left; white-space: nowrap;
+  transition: background-color 140ms ease;
+}
+.wb-rail-act:hover { background: #22221f; }
+.wb-rail-act svg { width: 14px; height: 14px; color: #9c9b94; flex: none; }
+.wb-rail-act kbd {
+  margin-left: auto; font: 500 .68rem/1 var(--font-mono); color: #999890;
+}
+.wb-rail-label {
+  font-size: .72rem; font-weight: 600; color: #999890; padding: 10px 9px 2px;
+  display: flex; align-items: center; justify-content: space-between;
+}
+.wb-threads { display: grid; gap: 3px; }
+.wb-thread {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr); align-items: start; gap: 8px;
+  width: 100%; text-align: left; padding: 8px 9px; border-radius: 9px;
+  border: 1px solid transparent; transition: background-color 140ms ease, border-color 140ms ease;
+}
+.wb-thread:hover { background: #1e1e1c; }
+.wb-thread[aria-current="true"] { background: #232320; border-color: #353530; }
+.wb-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 6px; background: #72d1a2; }
+.wb-dot.run { background: var(--accent); }
+.wb-dot.wait { background: #f0a848; }
+.wb-thread strong { display: block; font-size: .8125rem; font-weight: 600; color: #ecece8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wb-thread small { display: block; font-size: .72rem; color: #94938c; margin-top: 1px; }
+.wb-rail-foot {
+  margin-top: auto; padding-top: 10px; border-top: 1px solid #252522;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding-inline: 6px; font-size: .76rem; color: #a7a69f;
+}
+.wb-rail-foot span { display: inline-flex; align-items: center; gap: 6px; }
+.wb-rail-foot svg { width: 14px; height: 14px; color: #8c8b85; }
+.wb-pill-sm {
+  font-size: .7rem; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+  background: #242420; border: 1px solid #34342f; color: #d8d7d0;
+}
+
+.wb-browser { display: flex; flex-direction: column; background: #181816; }
+.wb-toolbar {
+  display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 10px;
+  background: #1a1a18; border-bottom: 1px solid #292926; flex: none;
+}
+.wb-nav-btns { display: inline-flex; align-items: center; gap: 6px; color: #8f8e88; flex: none; }
+.wb-nav-btns svg { width: 14px; height: 14px; }
+.wb-win-count {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px;
+  border-radius: 7px; background: #252522; font: 600 .72rem/1 var(--font-mono); color: #cccac2;
+}
+.wb-addr {
+  flex: 1; min-width: 0; height: 30px; padding: 0 8px 0 10px; border-radius: 9px;
+  background: #242421; border: 1px solid #30302c;
+  display: flex; align-items: center; gap: 7px; font-size: .79rem; color: #deddd7;
+}
+.wb-addr svg { width: 13px; height: 13px; color: #9a9992; flex: none; }
+.wb-addr-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-status-pill {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 3px 8px; border-radius: 999px; font-size: .7rem; font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 16%, #1a1a18); color: var(--accent);
+}
+.wb-status-pill.done { background: rgba(114, 209, 162, .14); color: #72d1a2; }
+.wb-status-pill.wait { background: rgba(240, 168, 72, .16); color: #f0a848; }
+.wb-status-pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: block; }
+.wb-live-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; flex: none;
+  border-radius: 999px; border: 1px solid #363632; background: #20201d; color: #d6d5ce; font-size: .75rem; font-weight: 550;
+}
+.wb-live-pill svg { width: 13px; height: 13px; color: var(--accent); }
+.wb-viewport {
+  flex: 1; position: relative; background: #fffefa; color: #162e27; color-scheme: light;
+  padding: 20px 22px; overflow: hidden; display: flex; flex-direction: column;
+}
+.wb-page-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid #e4e6e0; }
+.wb-page-title { font-size: 1.15rem; font-weight: 700; letter-spacing: -.025em; color: #132a23; }
+.wb-page-sub { font-size: .78rem; color: #54665f; }
+.wb-plans { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.wb-plan {
+  border: 1px solid #dce1dc; border-radius: 10px; padding: 12px; background: #fff;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.wb-plan.hl { border-color: #21664c; background: #edf7f2; position: relative; }
+.wb-plan b { font-size: .85rem; color: #132a23; }
+.wb-plan .wb-price { font: 700 1.2rem/1.1 var(--font-mono); font-variant-numeric: tabular-nums; color: #132a23; }
+.wb-plan small { font-size: .72rem; color: #53665e; line-height: 1.35; }
+.wb-cursor-badge {
+  position: absolute; right: 10px; bottom: 8px; width: 20px; height: 20px; pointer-events: none;
+  filter: drop-shadow(0 2px 2px rgba(0, 0, 0, .25));
+}
+.wb-doc-body { margin-top: 16px; display: grid; gap: 10px; font-size: .84rem; color: #2a3e37; }
+.wb-doc-block { padding: 11px 13px; border-radius: 9px; border: 1px solid #dce1dc; background: #fff; }
+.wb-doc-block.hl { border-color: #21664c; background: #edf7f2; }
+.wb-doc-block strong { display: block; font-size: .82rem; color: #132a23; margin-bottom: 4px; }
+.wb-doc-block span { font-size: .79rem; color: #465b53; line-height: 1.45; display: block; }
+.wb-train-list { display: grid; gap: 8px; margin-top: 16px; }
+.wb-train-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px; border-radius: 9px; border: 1px solid #dce1dc; background: #fff;
+  font-size: .84rem; font-variant-numeric: tabular-nums;
+}
+.wb-train-row.hl { border-color: #21664c; background: #edf7f2; font-weight: 600; }
+.wb-train-row small { color: #51645c; font-weight: 450; font-size: .76rem; }
+.wb-foot-note {
+  margin-top: auto; padding-top: 14px; font-size: .75rem; color: #5a6d65;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+
+.wb-agent {
+  background: #151514; border-left: 1px solid #282825;
+  display: flex; flex-direction: column;
+}
+.workbench[data-layout="browser"] .wb-agent { border-left-color: transparent; }
+.wb-agent-head {
+  height: 44px; padding: 0 14px; border-bottom: 1px solid #282825;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none;
+}
+.wb-agent-head strong { font-size: .84rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wb-open-browser {
+  display: none; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px;
+  background: var(--accent); color: var(--on-accent); font-size: .76rem; font-weight: 650; flex: none;
+  transition: background-color 140ms ease;
+}
+.wb-open-browser:hover { background: #ffd038; }
+.wb-open-browser svg { width: 13px; height: 13px; }
+.workbench[data-layout="chat"] .wb-open-browser { display: inline-flex; }
+.wb-agent-feed {
+  flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+}
+.workbench[data-layout="chat"] .wb-agent-feed { max-width: 680px; width: 100%; margin: 0 auto; padding: 22px 24px; }
+.wb-agent-feed .msg { font-size: .825rem; padding: 9px 12px; }
+.wb-steps { display: grid; gap: 9px; }
+.wb-step { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 8px; font-size: .8125rem; color: #b8b7b0; }
+.wb-step svg { width: 15px; height: 15px; margin-top: 2px; color: #8c8b85; }
+.wb-step.done { color: #ddddd7; }
+.wb-step.done svg { color: #72d1a2; }
+.wb-step.active { color: var(--accent); }
+.wb-step.active svg { color: var(--accent); }
+.wb-decision {
+  margin-top: auto; padding: 10px 12px; border-radius: 11px;
+  background: #1d1c17; border: 1px solid #3d3620; font-size: .8rem;
+}
+.wb-decision strong { display: flex; align-items: center; gap: 6px; color: var(--accent); font-size: .78rem; margin-bottom: 4px; }
+.wb-decision strong svg { width: 14px; height: 14px; }
+.wb-decision p { color: #cccac2; font-size: .78rem; line-height: 1.4; }
+.wb-summary {
+  margin-top: auto; padding-top: 12px; border-top: 1px solid #282825;
+  font-size: .83rem; color: #e2e1db; line-height: 1.45;
+}
+.wb-composer {
+  margin: 0 10px 10px; padding: 9px 11px; border-radius: 14px;
+  background: #1c1c1a; border: 1px solid #2e2e2a;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: .74rem; color: #9c9b94;
+}
+.workbench[data-layout="chat"] .wb-composer { max-width: 632px; width: calc(100% - 20px); margin: 0 auto 14px; }
+.wb-composer-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.wb-composer-left svg { width: 14px; height: 14px; color: #b8b7b0; flex: none; }
+.wb-composer-left span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-composer-pill {
+  padding: 3px 8px; border-radius: 999px; background: #262622; color: #d6d5ce; font-weight: 550; flex: none;
+}
+.wb-meta {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 24px;
+  margin-top: 16px; font-size: .84rem; color: var(--muted);
+}
+.wb-keys { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; }
+.wb-meta kbd {
+  display: inline-block; padding: 2px 6px; margin-right: 5px; border-radius: 6px;
+  background: var(--surface); border: 1px solid var(--line);
+  font: 600 .75rem/1.3 var(--font-mono); color: var(--ink);
+}
+@media (max-width: 1040px) {
+  .wb-head { grid-template-columns: 1fr; gap: 18px; }
+  .wb-modes { justify-self: start; }
+  .wb-menus { display: none; }
+}
+@media (max-width: 960px) {
+  .wb-body { grid-template-columns: 168px minmax(0, 1fr) 236px; }
+  .wb-rail-inner { width: 168px; }
+  .wb-rail-act kbd, .wb-win-count, .wb-live-pill { display: none; }
+  .workbench[data-layout="chat"] .wb-rail-inner { width: 196px; }
+  .workbench[data-layout="split"] .wb-body { grid-template-columns: 0px minmax(0, 1fr) 268px; }
+  .workbench[data-layout="chat"] .wb-body { grid-template-columns: 196px 0px minmax(0, 1fr); }
+  .wb-plans { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .wb-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .wb-mode { justify-content: center; min-height: 44px; }
+  .wb-brand span, .wb-titlebar .window-icons, .wb-rail-act, .wb-rail-label, .wb-rail-foot, .wb-win-count, .wb-live-pill { display: none; }
+  .wb-body,
+  .workbench[data-layout="split"] .wb-body,
+  .workbench[data-layout="browser"] .wb-body,
+  .workbench[data-layout="chat"] .wb-body {
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .wb-rail { border-right: 0; border-bottom: 1px solid #282825; }
+  .wb-rail-inner, .workbench[data-layout="chat"] .wb-rail-inner { width: 100%; padding: 8px 10px; }
+  .wb-threads { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .wb-thread { padding: 7px 8px; gap: 6px; }
+  .wb-thread small { display: none; }
+  .wb-agent { border-left: 0; border-top: 1px solid #282825; }
+  .workbench[data-layout="split"] .wb-rail,
+  .workbench[data-layout="browser"] .wb-rail,
+  .workbench[data-layout="browser"] .wb-agent,
+  .workbench[data-layout="chat"] .wb-browser { display: none; }
+  .wb-viewport { padding: 14px 15px; }
+  .wb-meta { font-size: .8rem; }
+}
+@media (max-width: 440px) {
+  .wb-threads { grid-template-columns: 1fr; }
+  .wb-thread small { display: block; }
+}
 @media (max-width: 980px) {
   .bench, .handoff { grid-template-columns: 1fr; gap: 30px; }
   .bench { padding-block: 52px; }
@@ -596,7 +896,7 @@ footer a { text-decoration: none; transition: color 140ms ease; }
 footer a:hover { color: var(--ink); text-decoration: underline; }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn, .tab, .sc-panel .p-feed > *, .sc-panel .p-steps > *, .results summary svg, .faq-icon .v, .transfer-popup, .copy-prompt { transition: none; }
+  .btn, .tab, .sc-panel .p-feed > *, .sc-panel .p-steps > *, .results summary svg, .faq-icon .v, .transfer-popup, .copy-prompt, .wb-body, .wb-mode, .wb-thread, .wb-icon-btn { transition: none; }
 }
 </style>
 </head>
@@ -608,6 +908,13 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     <symbol id="mark" viewBox="0 0 32 32"><path fill="#ffc300" stroke="#ffc300" stroke-width="2.6" stroke-linejoin="round" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M20 6 9 17l-5-5"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/></g></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9.5 4v16"/></g></symbol>
+    <symbol id="i-chat-pane" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/></g></symbol>
+    <symbol id="i-layout-3" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M8 4v16M15.5 4v16"/></g></symbol>
+    <symbol id="i-layout-1" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M2.5 9h19"/></g></symbol>
+    <symbol id="i-new-chat" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.7 16.6 3 21l5.3-1.3A9 9 0 1 0 4.7 16.6Z"/><path d="M9 11.5h6M12 8.5v6"/></g></symbol>
+    <symbol id="i-plus-sm" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></g></symbol>
     <symbol id="i-doc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></g></symbol>
@@ -692,10 +999,11 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
   <header class="top">
     <a class="brand" href="#top" aria-label="crazyAgent v3 home"><svg aria-hidden="true"><use href="#mark"/></svg>crazyAgent<span class="ver">v3</span></a>
     <nav class="nav" aria-label="Page">
+      <a href="#workspace">Workspace</a>
       <a href="#bench">Benchmark</a>
       <a class="hide-sm" href="#scenarios">Handoff</a>
       <a class="hide-xs" href="#examples">Examples</a>
-      <a href="#faq">FAQ</a>
+      <a class="hide-xs" href="#faq">FAQ</a>
       <a class="gh" aria-label="GitHub" href="https://github.com/conan-8/crazyAgent">
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><use href="#i-github"/></svg>
         <span>GitHub</span>
@@ -710,7 +1018,7 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     <div class="hero">
       <div>
         <h1><span class="crazy">Crazy good</span> <span class="rest">browser agent.</span></h1>
-        <p class="lede"><strong>crazyAgent</strong> connects to your own browser so you can seamlessly hand off tasks. Let it compare venues, update your budget and draft the invite while you keep browsing.</p>
+        <p class="lede"><strong>crazyAgent</strong> is its own desktop browser built around an AI agent. Work across tabs in a flexible agent workspace, take over with a click, or hand off links from any browser.</p>
         <div class="hero-actions" id="download" role="group" aria-label="Download crazyAgent">
           <a class="platform" href="https://github.com/conan-8/crazyAgent/releases" aria-label="Download for Linux on GitHub">
             <svg aria-hidden="true"><use href="#s-download"/></svg>
@@ -853,7 +1161,92 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
   </section>
 
   <div class="wrap">
-    <section class="sec first handoff" id="scenarios" aria-labelledby="transfer-h">
+    <section class="sec first" id="workspace" aria-labelledby="wb-h">
+      <div class="wb-head">
+        <div>
+          <h2 id="wb-h">Its own browser. Built like an agent workspace.</h2>
+          <p>Browse with native Chromium tabs, bookmarks and profiles, or unfold the chats rail and agent pane beside any page—just like a modern coding workspace.</p>
+        </div>
+        <div class="wb-modes" role="group" aria-label="Workspace layout">
+          <button type="button" class="wb-mode" data-wb-mode="workbench" aria-pressed="true"><svg aria-hidden="true"><use href="#i-layout-3"/></svg><span>3-pane</span></button>
+          <button type="button" class="wb-mode" data-wb-mode="split" aria-pressed="false"><svg aria-hidden="true"><use href="#i-chat-pane"/></svg><span>Split</span></button>
+          <button type="button" class="wb-mode" data-wb-mode="browser" aria-pressed="false"><svg aria-hidden="true"><use href="#i-layout-1"/></svg><span>Browser</span></button>
+          <button type="button" class="wb-mode" data-wb-mode="chat" aria-pressed="false"><svg aria-hidden="true"><use href="#i-sidebar"/></svg><span>Chat</span></button>
+        </div>
+      </div>
+
+      <div class="workbench" id="workbench" data-layout="workbench" role="group" aria-label="Interactive crazyAgent desktop workspace">
+        <div class="wb-titlebar">
+          <button type="button" class="wb-icon-btn" id="wb-toggle-rail" aria-pressed="true" title="Toggle chats rail (Ctrl+B)" aria-label="Toggle chats rail"><svg aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+          <span class="wb-brand" aria-hidden="true"><svg><use href="#mark"/></svg><span>crazyAgent</span></span>
+          <span class="wb-menus" aria-hidden="true"><span>File</span><span>Edit</span><span>View</span><span>Help</span></span>
+          <div class="wb-tabs" id="wb-tabs" aria-hidden="true"></div>
+          <div class="wb-title-right">
+            <button type="button" class="wb-icon-btn" id="wb-toggle-chat" aria-pressed="true" title="Toggle agent pane (Ctrl+Shift+B)" aria-label="Toggle agent pane"><svg aria-hidden="true"><use href="#i-chat-pane"/></svg></button>
+            <span class="window-icons" aria-hidden="true">
+              <svg class="win-ctl" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1 5.5h8"/></svg>
+              <svg class="win-ctl" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg>
+              <svg class="win-ctl" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="m2 2 6 6M8 2 2 8"/></svg>
+            </span>
+          </div>
+        </div>
+
+        <div class="wb-body">
+          <aside class="wb-rail" aria-label="Chat sessions">
+            <div class="wb-rail-inner">
+              <div class="wb-rail-act" aria-hidden="true"><svg><use href="#i-new-chat"/></svg><span>New chat</span><kbd>Ctrl+N</kbd></div>
+              <div class="wb-rail-act" aria-hidden="true"><svg><use href="#s-tab"/></svg><span>New window</span><kbd>Ctrl+Shift+N</kbd></div>
+              <div class="wb-rail-label"><span>Chats</span><span>3</span></div>
+              <div class="wb-threads" id="wb-threads"></div>
+              <div class="wb-rail-foot" aria-hidden="true">
+                <span><svg><use href="#i-profile"/></svg>Profiles</span>
+                <span class="wb-pill-sm">Shared</span>
+              </div>
+            </div>
+          </aside>
+
+          <div class="wb-browser">
+            <div class="wb-toolbar">
+              <span class="wb-nav-btns" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 16a8 8 0 1 1-1.3-9.7L21 9.6M21 3v6.6h-6.6"/></svg>
+              </span>
+              <span class="wb-win-count" aria-hidden="true"><svg width="12" height="12"><use href="#s-tab"/></svg>1</span>
+              <div class="wb-addr">
+                <svg aria-hidden="true"><use href="#i-lock"/></svg>
+                <span class="wb-addr-url" id="wb-url"></span>
+                <span class="wb-status-pill" id="wb-pill"><i></i><span id="wb-pill-text"></span></span>
+              </div>
+              <span class="wb-live-pill" aria-hidden="true"><svg><use href="#i-desktop"/></svg>Live</span>
+            </div>
+            <div class="wb-viewport" id="wb-viewport"></div>
+          </div>
+
+          <div class="wb-agent">
+            <div class="wb-agent-head">
+              <strong id="wb-agent-title"></strong>
+              <button type="button" class="wb-open-browser" id="wb-open-browser"><svg aria-hidden="true"><use href="#i-globe"/></svg><span>Open browser</span></button>
+            </div>
+            <div class="wb-agent-feed" id="wb-agent-feed"></div>
+            <div class="wb-composer" aria-hidden="true">
+              <span class="wb-composer-left"><svg><use href="#i-shield"/></svg><span>Auto · DeepSeek V4.1 Flash</span></span>
+              <span class="wb-composer-pill" id="wb-composer-pill">Running</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="wb-meta">
+        <div class="wb-keys">
+          <span><kbd>Ctrl+B</kbd>Toggle chats rail</span>
+          <span><kbd>Ctrl+Shift+B</kbd>Toggle agent pane</span>
+        </div>
+        <span>Built-in Chromium · Native tabs, address bar &amp; isolated profiles</span>
+      </div>
+    </section>
+
+    <section class="sec handoff" id="scenarios" aria-labelledby="transfer-h">
       <div>
         <h2 id="transfer-h">Hand off a task from any browser</h2>
         <p>Share a link with crazyAgent and tell it what you need. It opens the page in a separate window so you can keep using your tab. Take control to make a change, then hand the task back.</p>
@@ -974,6 +1367,7 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
   <div class="wrap">
     <span class="footer-brand"><svg aria-hidden="true"><use href="#mark"/></svg>crazyAgent<span class="ver">v3</span></span>
     <nav aria-label="Footer">
+      <a href="#workspace">Workspace</a>
       <a href="#bench">Benchmark</a>
       <a href="#scenarios">Handoff</a>
       <a href="#examples">Examples</a>
@@ -1185,14 +1579,276 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
     render();
   })();
 
+  // Interactive desktop workbench layout switcher and session threads.
+  (function () {
+    const wb = document.getElementById('workbench');
+    if (!wb) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    const modeButtons = Array.from(document.querySelectorAll('[data-wb-mode]'));
+    const railToggle = document.getElementById('wb-toggle-rail');
+    const chatToggle = document.getElementById('wb-toggle-chat');
+    const openBrowserBtn = document.getElementById('wb-open-browser');
+    const tabsBox = document.getElementById('wb-tabs');
+    const threadsBox = document.getElementById('wb-threads');
+    const urlEl = document.getElementById('wb-url');
+    const pillEl = document.getElementById('wb-pill');
+    const pillText = document.getElementById('wb-pill-text');
+    const viewport = document.getElementById('wb-viewport');
+    const agentTitle = document.getElementById('wb-agent-title');
+    const agentFeed = document.getElementById('wb-agent-feed');
+    const composerPill = document.getElementById('wb-composer-pill');
+
+    function svgIcon(id, cls) {
+      const svg = document.createElementNS(NS, 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      if (cls) svg.setAttribute('class', cls);
+      const use = document.createElementNS(NS, 'use');
+      use.setAttribute('href', '#' + id);
+      svg.appendChild(use);
+      return svg;
+    }
+    function node(tag, cls, text) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text != null) el.textContent = text;
+      return el;
+    }
+
+    const THREADS = [
+      {
+        title: 'Q3 vendor quotes',
+        meta: 'Running · 3 tabs',
+        dot: 'run',
+        pill: 'Running',
+        pillClass: '',
+        composer: 'Running',
+        url: 'northstar.example/plans',
+        tabs: [['s-tab', 'Pricing', true], ['s-table', 'Q3 sheet', false], ['i-doc', 'Notes', false]],
+        prompt: 'Compare Team plans across all 3 vendors and add annual totals to our Q3 sheet.',
+        steps: [
+          ['done', 'i-check', 'Read Starter, Team and Scale tiers'],
+          ['active', 'i-search', 'Checking 40-seat annual discount'],
+          ['', 's-table', 'Update Q3 vendor sheet']
+        ],
+        footer: { kind: 'none' },
+        renderPage(box) {
+          const top = node('div', 'wb-page-top');
+          top.append(node('p', 'wb-page-title', 'Northstar Plans'), node('span', 'wb-page-sub', 'Annual billing · 40 seats'));
+          const plans = node('div', 'wb-plans');
+          [
+            ['Starter', '$12', 'Per seat / mo · Up to 15 users', false],
+            ['Team', '$29', 'Per seat / mo · SSO, exports & audit log', true],
+            ['Scale', '$68', 'Per seat / mo · Dedicated cluster', false]
+          ].forEach(([name, price, desc, hl]) => {
+            const card = node('div', 'wb-plan' + (hl ? ' hl' : ''));
+            card.append(node('b', null, name), node('span', 'wb-price', price), node('small', null, desc));
+            if (hl) {
+              const cur = document.createElementNS(NS, 'svg');
+              cur.setAttribute('class', 'wb-cursor-badge');
+              cur.setAttribute('aria-hidden', 'true');
+              cur.setAttribute('viewBox', '0 0 32 32');
+              const p = document.createElementNS(NS, 'path');
+              p.setAttribute('fill', '#ffc300');
+              p.setAttribute('stroke', '#151513');
+              p.setAttribute('stroke-width', '1.8');
+              p.setAttribute('stroke-linejoin', 'round');
+              p.setAttribute('d', 'M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z');
+              cur.appendChild(p);
+              card.appendChild(cur);
+            }
+            plans.appendChild(card);
+          });
+          const foot = node('div', 'wb-foot-note');
+          foot.append(node('span', null, 'Agent cursor active on Team tier'), node('span', null, 'Tab 1 of 3'));
+          box.append(top, plans, foot);
+        }
+      },
+      {
+        title: 'Weekly status doc',
+        meta: 'Needs approval',
+        dot: 'wait',
+        pill: 'Approval',
+        pillClass: 'wait',
+        composer: 'Paused',
+        url: 'docs.example/weekly-status',
+        tabs: [['i-doc', 'Status doc', true], ['s-table', 'Launch tracker', false]],
+        prompt: 'Update “This week” from Launch tracker, then ask me before sharing the doc.',
+        steps: [
+          ['done', 'i-check', 'Read 20 rows from Launch tracker'],
+          ['done', 'i-check', 'Updated “This week” and verified export'],
+          ['active', 'i-shield', 'Waiting for approval to share doc']
+        ],
+        footer: {
+          kind: 'decision',
+          heading: 'Approval requested',
+          text: 'Share “Weekly Launch Status” with Product Team (view access)?'
+        },
+        renderPage(box) {
+          const top = node('div', 'wb-page-top');
+          top.append(node('p', 'wb-page-title', 'Weekly Launch Status'), node('span', 'wb-page-sub', 'Edited just now'));
+          const body = node('div', 'wb-doc-body');
+          const b1 = node('div', 'wb-doc-block hl');
+          b1.append(node('strong', null, 'This week · Updated from Launch tracker'), node('span', null, '18 of 20 milestones ready. Two blockers flagged: Wayland tray icon and billing webhook retries.'));
+          const b2 = node('div', 'wb-doc-block');
+          b2.append(node('strong', null, 'Last week · Unchanged'), node('span', null, '14 of 20 milestones complete. Beta cohort expanded to 40 Linux testers.'));
+          body.append(b1, b2);
+          const foot = node('div', 'wb-foot-note');
+          foot.append(node('span', null, 'Verified against fresh document export'), node('span', null, 'Tab 1 of 2'));
+          box.append(top, body, foot);
+        }
+      },
+      {
+        title: 'Friday trains',
+        meta: 'Done · 1 tab',
+        dot: 'done',
+        pill: 'Idle',
+        pillClass: 'done',
+        composer: 'Ready',
+        url: 'rail.example/friday-direct',
+        tabs: [['s-tab', 'Rail timetable', true]],
+        prompt: 'Find direct Friday trains after 5 pm with window seats. Don’t book yet.',
+        steps: [
+          ['done', 'i-check', 'Filtered direct departures after 5 pm'],
+          ['done', 'i-check', 'Checked seat map for 6:15 pm train']
+        ],
+        footer: {
+          kind: 'summary',
+          text: 'The 6:15 pm direct train has open window seats in car 4. No tickets have been booked.'
+        },
+        renderPage(box) {
+          const top = node('div', 'wb-page-top');
+          top.append(node('p', 'wb-page-title', 'Direct Friday Departures'), node('span', 'wb-page-sub', 'After 17:00 · 1 passenger'));
+          const list = node('div', 'wb-train-list');
+          [
+            ['17:45 → 19:20', 'Direct · Aisle only', '$38', false],
+            ['18:15 → 19:48', 'Direct · Window seats in car 4', '$34', true],
+            ['19:05 → 20:42', 'Direct · Window seats in car 2', '$41', false]
+          ].forEach(([time, info, price, hl]) => {
+            const row = node('div', 'wb-train-row' + (hl ? ' hl' : ''));
+            const left = node('div');
+            left.append(node('div', null, time), node('small', null, info));
+            row.append(left, node('span', null, price));
+            list.appendChild(row);
+          });
+          const foot = node('div', 'wb-foot-note');
+          foot.append(node('span', null, 'Page left open for your review'), node('span', null, 'Tab 1 of 1'));
+          box.append(top, list, foot);
+        }
+      }
+    ];
+
+    let layout = 'workbench';
+    let activeThread = 0;
+
+    function setLayout(next) {
+      layout = next;
+      wb.dataset.layout = next;
+      modeButtons.forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.wbMode === next)));
+      const railOpen = next === 'workbench' || next === 'chat';
+      const chatOpen = next !== 'browser';
+      railToggle.setAttribute('aria-pressed', String(railOpen));
+      chatToggle.setAttribute('aria-pressed', String(chatOpen));
+    }
+
+    function renderThread(idx) {
+      activeThread = idx;
+      const t = THREADS[idx];
+      threadsBox.querySelectorAll('.wb-thread').forEach((btn, i) => {
+        btn.setAttribute('aria-current', i === idx ? 'true' : 'false');
+      });
+      tabsBox.textContent = '';
+      t.tabs.forEach(([ic, label, active]) => {
+        const tab = node('span', 'wb-tab' + (active ? ' active' : ''));
+        tab.append(svgIcon(ic), node('span', null, label));
+        tabsBox.appendChild(tab);
+      });
+      const plus = node('span', 'wb-tab-plus');
+      plus.appendChild(svgIcon('i-plus-sm'));
+      tabsBox.appendChild(plus);
+
+      urlEl.textContent = t.url;
+      pillEl.className = 'wb-status-pill' + (t.pillClass ? ' ' + t.pillClass : '');
+      pillText.textContent = t.pill;
+      composerPill.textContent = t.composer;
+
+      viewport.textContent = '';
+      t.renderPage(viewport);
+
+      agentTitle.textContent = t.title;
+      agentFeed.textContent = '';
+      agentFeed.appendChild(node('div', 'msg', t.prompt));
+      const steps = node('div', 'wb-steps');
+      t.steps.forEach(([state, ic, text]) => {
+        const row = node('div', 'wb-step' + (state ? ' ' + state : ''));
+        row.append(svgIcon(ic), node('span', null, text));
+        steps.appendChild(row);
+      });
+      agentFeed.appendChild(steps);
+
+      if (t.footer.kind === 'decision') {
+        const box = node('div', 'wb-decision');
+        const h = node('strong');
+        h.append(svgIcon('i-shield'), node('span', null, t.footer.heading));
+        box.append(h, node('p', null, t.footer.text));
+        agentFeed.appendChild(box);
+      } else if (t.footer.kind === 'summary') {
+        agentFeed.appendChild(node('div', 'wb-summary', t.footer.text));
+      }
+    }
+
+    THREADS.forEach((t, i) => {
+      const btn = node('button', 'wb-thread');
+      btn.type = 'button';
+      const dot = node('span', 'wb-dot ' + t.dot);
+      dot.setAttribute('aria-hidden', 'true');
+      const copy = node('span');
+      copy.append(node('strong', null, t.title), node('small', null, t.meta));
+      btn.append(dot, copy);
+      btn.addEventListener('click', () => renderThread(i));
+      threadsBox.appendChild(btn);
+    });
+
+    modeButtons.forEach(btn => {
+      btn.addEventListener('click', () => setLayout(btn.dataset.wbMode));
+    });
+    railToggle.addEventListener('click', () => {
+      if (layout === 'workbench') setLayout('split');
+      else if (layout === 'split') setLayout('workbench');
+      else if (layout === 'browser') setLayout('workbench');
+      else setLayout('split');
+    });
+    chatToggle.addEventListener('click', () => {
+      if (layout === 'browser') setLayout('split');
+      else setLayout('browser');
+    });
+    openBrowserBtn.addEventListener('click', () => setLayout('workbench'));
+
+    renderThread(0);
+    setLayout('workbench');
+  })();
+
   // A tab transfer here changes only the example inside the page.
   (function () {
+    const NS = 'http://www.w3.org/2000/svg';
     const card = document.getElementById('transfer-window');
     const button = document.getElementById('transfer');
     const title = document.querySelector('#transfer-copy strong');
     const body = document.querySelector('#transfer-copy p');
     const badge = document.getElementById('transfer-badge');
     const original = body.textContent;
+    function setButtonReplay(sent) {
+      button.textContent = '';
+      if (sent) {
+        const svg = document.createElementNS(NS, 'svg');
+        svg.setAttribute('aria-hidden', 'true');
+        const use = document.createElementNS(NS, 'use');
+        use.setAttribute('href', '#i-replay');
+        svg.appendChild(use);
+        button.append(svg, document.createTextNode('Replay demo'));
+      } else {
+        button.textContent = 'Send tab to crazyAgent';
+      }
+    }
     button.onclick = () => {
       const sent = card.classList.toggle('sent');
       document.getElementById('source-name').textContent = sent ? 'crazyAgent' : 'Any browser';
@@ -1200,7 +1856,7 @@ footer a:hover { color: var(--ink); text-decoration: underline; }
       badge.hidden = !sent;
       title.textContent = sent ? 'Tab received' : 'Lakeside Lodge';
       body.textContent = sent ? 'Lakeside Lodge seats 48, so your group of 40 fits. The full day costs $540.' : original;
-      button.textContent = sent ? 'Try again' : 'Send tab to crazyAgent';
+      setButtonReplay(sent);
     };
   })();
 
