@@ -183,21 +183,21 @@ h1 .rest { display: block; max-width: 5.5em; }
 .platforms { margin-top: 13px; color: var(--muted); font-size: .875rem; }
 .vignette { margin: 0; min-width: 0; }
 
-/* The two demos share the desktop title bar, address field and floating composer. */
+/* Shared desktop chrome for the film and the interactive workspace. */
 [hidden] { display: none !important; }
 .browser {
   position: relative; container-type: inline-size; isolation: isolate;
   border-radius: 16px; overflow: clip; background: #050505; box-shadow: var(--shadow);
   color: #ececec; color-scheme: dark; font-size: .875rem; line-height: 1.45;
 }
-.browser button, .vignette figcaption button {
+.browser button {
   cursor: pointer; color: inherit; font: inherit; background: none; padding: 0; border: 0;
 }
 .browser :focus-visible, .band :focus-visible, .transfer-window :focus-visible { outline-color: var(--accent); }
-.browser :where(svg:not(.landscape, .agent-cursor)), .transfer-window svg, .vignette figcaption svg {
+.browser :where(svg:not(.landscape, .agent-cursor)), .transfer-window svg {
   width: 16px; height: 16px; flex: none;
 }
-.window-bar, .app-name, .app-menu, .app-tab, .chrome, .address, .win-count, .window-icons, .dock-bar, .dock-action, .chat-head, .progress-rows div, #saved {
+.window-bar, .app-name, .app-menu, .app-tab, .chrome, .address, .win-count, .window-icons, .dock-bar, .dock-action, .chat-head, .progress-rows div {
   display: flex; align-items: center; gap: 8px;
 }
 .window-bar {
@@ -210,8 +210,7 @@ h1 .rest { display: block; max-width: 5.5em; }
   min-width: 0; gap: 6px; padding: 0 10px; align-self: end; height: calc(100% - 5px);
   border-radius: 9px 9px 0 0; font-weight: 500;
 }
-.window-bar .app-tab:hover { background-color: #242424; color: #fff; }
-.window-bar .app-tab[aria-pressed=true], .window-bar .app-tab.active { background: #141414; color: #fff; }
+.window-bar .app-tab.active { background: #141414; color: #fff; }
 .window-bar .app-tab svg { width: 13px; height: 13px; }
 .app-tab svg:first-child { color: var(--accent); }
 #demo .app-tab:nth-of-type(2) svg { color: #70c99b; }
@@ -223,7 +222,7 @@ h1 .rest { display: block; max-width: 5.5em; }
   height: 34px; min-width: 34px; border-radius: 8px;
 }
 .window-bar .chrome-btn { color: var(--accent); margin-left: auto; }
-.window-bar .chrome-btn:hover, .window-bar .chrome-btn[aria-expanded=true], .dock button:hover { background: #303030; }
+.window-bar button.chrome-btn:hover, .window-bar .chrome-btn[aria-expanded=true], .dock button:hover { background: #303030; }
 .chrome { height: 44px; padding: 0 12px; gap: 10px; background: #141414; color: #9c9c9c; }
 .chrome .win-count { gap: 4px; font-size: .72rem; color: #ccc; }
 .address {
@@ -234,44 +233,109 @@ h1 .rest { display: block; max-width: 5.5em; }
 .address svg { color: #999; }
 .browser .back { transform: rotate(-90deg); }
 .browser .forward { transform: rotate(90deg); }
-.window-bar .app-tab:disabled { cursor: default; }
+/* The opening animation shares a single coordinate system across all three tabs. */
+#demo { user-select: none; }
+#demo .window-bar, #demo .chrome, .offsite { pointer-events: none; }
+.film-tabs { display: flex; align-self: stretch; min-width: 0; }
+.film-tabs .app-tab { position: relative; }
+.film-tabs .app-tab:first-child { background: #141414; color: #fff; }
+.film-tabs .app-tab i {
+  position: absolute; inset: auto 10px 0; height: 2px; background: var(--accent);
+  transform: scaleX(0); transform-origin: left;
+}
+.film-urls, .film-titles, .film-status { display: grid; overflow: clip; }
+.film-urls > *, .film-heading strong, .film-status > * { grid-area: 1 / 1; }
+.film-urls > :not(:first-child), .film-titles > :not(:first-child), .film-status > :not(:first-child) { transform: translateY(100%); }
+.lunch, .sum, .film-letter, .rate-check { opacity: 0; }
 
-/* Keep the three steps in the same track so the page stays still during playback. */
-.site {
-  position: relative; display: grid; grid-template-rows: auto 1fr; overflow: clip;
-  background: #fffefa; color: #143a30; color-scheme: light;
+.offsite {
+  position: relative; isolation: isolate; overflow: clip; padding: clamp(100px, 22cqw, 156px) 0 88px;
+  background: #061f1d; color: #12372e;
 }
-.landscape { width: 100%; display: block; height: clamp(86px, 23cqw, 168px); }
-.work-page { grid-area: 2 / 1; padding: 18px 6% 84px; }
-.work-page[inert] { visibility: hidden; }
-.page-heading { display: flex; align-items: baseline; gap: 4px 14px; flex-wrap: wrap; justify-content: space-between; }
-.work-page .mock-title { font-size: 1.38rem; font-weight: 680; line-height: 1.2; letter-spacing: -.03em; }
-.site .sub { font-size: .82rem; color: #53675e; }
-#venue-options { display: grid; padding: 0; gap: 7px; margin: 14px 0 0; min-width: 0; border: none; }
-#venue-options label {
-  display: flex; align-items: center; gap: 12px; line-height: 1.3; border: 1px solid #dce2de;
-  background: #fff; color: #163d32; padding: 11px 15px; font-size: .93rem; font-weight: 600; border-radius: 9px;
-  transition: background-color 140ms ease, border-color 140ms ease; cursor: pointer;
+.landscape { position: absolute; width: 100%; height: 100%; inset: 0; z-index: -1; }
+.itinerary {
+  width: min(77%, 488px); margin: auto; padding: 18px 22px 14px;
+  border-radius: 15px; background: #fffef8;
+  box-shadow: 0 14px 36px -6px #001f1baa, 0 2px 4px #061f1d26;
 }
-#venue-options input { margin: 0; appearance: none; border-radius: 50%; border: 1px solid #80938a; width: 15px; height: 15px; flex: none; cursor: pointer; }
-#venue-options input:checked { border: 5px solid #215a44; }
-#venue-options small { font-size: .81rem; font-weight: 450; color: #52655c; }
-#venue-options b { margin-left: auto; font-weight: 650; font-variant-numeric: tabular-nums; }
-#venue-options label:hover { background: #f3f8f6; border-color: #83a798; }
-#venue-options label:has(:checked) { background: #e7f4ec; border-color: #27664e; }
-#venue-options label:has(:focus-visible) { outline: 2px solid #225543; outline-offset: 1px; }
-#budget table { table-layout: fixed; border-collapse: collapse; width: 100%; margin-top: 14px; }
-#budget th, #budget td { text-align: left; padding: 6px 12px; height: 35px; border: 1px solid #d9e1de; }
-#budget th { color: white; background: #1d5845; }
-#budget td:last-child, #budget th:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-#budget tbody tr:last-child { background: #e9f5ef; font-weight: 700; }
-#budget .focus-cell { outline: 2px solid #217c56; outline-offset: -1px; }
-#letter { margin-top: 12px; line-height: 1.6; white-space: pre-line; max-width: 58ch; }
-#saved { color: #215a44; font-weight: 600; font-size: .825rem; margin-top: 12px; }
-.agent-cursor {
-  position: absolute; left: 0; top: 0; width: 22px; height: 22px; pointer-events: none;
-  filter: drop-shadow(0 2px 2px #0005); transition: transform .38s cubic-bezier(.22,.72,.28,1);
+.film-heading {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; margin: 0 4px 12px;
 }
+.film-heading strong { font-size: clamp(1.25rem, 3.6cqw, 1.55rem); line-height: 1.16; letter-spacing: -.035em; font-weight: 670; }
+.film-heading span, .film-row small { font-size: .82rem; font-weight: 440; color: #52665c; }
+.film-rows {
+  display: grid; grid-template-rows: repeat(3, minmax(48px, 1fr));
+  grid-template-columns: minmax(0, 1fr); position: relative;
+}
+.film-row {
+  display: flex; align-items: center; gap: 10px; padding: 0 12px;
+  font-size: .94rem; font-weight: 565; border-radius: 8px;
+}
+.film-row:first-child { grid-area: 1 / 1; }
+.lodge-row, .lunch { grid-area: 2 / 1; }
+.film-row:nth-child(3), .sum { grid-area: 3 / 1; }
+.film-row > svg { fill: none; stroke: #477564; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.itinerary .film-row > svg { width: 20px; height: 20px; }
+.film-row b { margin-left: auto; font-weight: 660; font-variant-numeric: tabular-nums; }
+.film-row small { margin-left: 3px; }
+.lodge-row { position: relative; background: #e0f3e8; }
+.rate-check {
+  display: grid; place-items: center; width: 18px; height: 18px; background: #237450;
+  color: #fff; border-radius: 50%; position: absolute; right: 68px;
+}
+.rate-check svg { max-width: 12px; }
+.sum { background: #fff0b6; }
+.sum b { font-size: 1.25rem; letter-spacing: -.02em; }
+.film-letter {
+  grid-area: 1 / 1 / -1 / -1; padding: 10px 5px 0; border-top: 1px solid #d8ded8;
+  font-size: 1rem; line-height: 1.48;
+}
+.film-letter p + p { margin-top: 6px; }
+.film-letter p span { display: inline-block; }
+.saved { display: flex; align-items: center; gap: 5px; margin-top: 12px; font-size: .86rem; font-weight: 590; color: #237450; }
+.pointer-path { position: absolute; inset: 0; container-type: size; }
+.film-pointer { position: absolute; transform: translate(64cqw, 53cqh); }
+.agent-cursor { width: 23px; height: 23px; display: block; filter: drop-shadow(0 2px 2px #001f1b44); transform-origin: 2px 2px; }
+.click-ring {
+  position: absolute; width: 28px; height: 28px; left: -13px; top: -13px;
+  border-radius: 50%; border: 2px solid #e8ac00; opacity: 0;
+}
+.film-bar {
+  position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; width: min(85%, 540px); min-height: 52px; gap: 12px;
+  padding: 6px 8px 6px 19px; border-radius: 28px; background: #161616;
+  box-shadow: 0 6px 16px #0004, inset 0 0 0 1px #ffffff30;
+}
+#demo .film-bar > svg { width: 20px; height: 20px; }
+.film-status { flex: 1; min-width: 0; font-size: .94rem; font-weight: 480; text-wrap: pretty; line-height: 1.25; }
+#run-toggle {
+  width: 40px; height: 40px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; color: #eee; background: #303030;
+}
+#run-toggle:hover { color: var(--accent); background: #403c2c; }
+#run-toggle:focus-visible { outline-offset: 1px; }
+@container (max-width: 615px) {
+  .itinerary { width: 86%; }
+  .film-bar { width: 91%; }
+}
+@container (max-width: 490px) {
+  .offsite { padding-top: 26cqw; padding-bottom: 80px; }
+  .itinerary { width: 89%; padding: 15px 11px 10px; }
+  .film-heading { grid-template-columns: 1fr; gap: 4px; margin: 0 7px 7px; }
+  .film-row { font-size: .85rem; gap: 6px; padding-inline: 7px; }
+  .film-row small { margin: 0; font-size: .74rem; }
+  .agent-cursor { width: 18px; height: 18px; }
+  .film-letter { font-size: .9rem; }
+  .rate-check { display: none; }
+  .film-bar { width: calc(100% - 24px); gap: 8px; bottom: 13px; padding-left: 13px; }
+  .film-status { font-size: .82rem; }
+}
+@container (max-width: 365px) {
+  .film-row > svg { display: none; }
+  .film-row small { font-size: .7rem; }
+  .film-row { padding-inline: 5px; }
+}
+
 .dock {
   position: absolute; bottom: 16px; right: max(5%, (100% - 880px) / 2); width: min(90%, 880px);
   border-radius: 27px; background: #171717; color: #ececec; color-scheme: dark;
@@ -288,11 +352,9 @@ h1 .rest { display: block; max-width: 5.5em; }
 .browser .task-input::placeholder { opacity: 1; color: #bababa; }
 .dock-bar .task-input { border-left: 1px solid #414141; padding-left: 12px; }
 .dock:has(.task-input:focus), .start-page #sample-prompt:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
-.dock .dock-stop, .dock .dock-send { background: #292929; border-radius: 50%; }
-.dock .dock-send { color: #aaa; }
+.dock .dock-send { background: #292929; border-radius: 50%; color: #aaa; }
 .dock .dock-send:enabled { background: var(--accent); color: #151513; }
 .dock .dock-send:disabled { cursor: default; }
-.dock-stop::before { content: ""; width: 11px; height: 11px; border-radius: 3px; background: #f85149; }
 .dock .minimize { position: relative; margin-left: 8px; color: #ddd; border-radius: 50%; }
 .dock .minimize::before { content: ""; position: absolute; left: -5px; height: 20px; width: 1px; background: #414141; }
 .dock[data-view=minimized] { width: 48px; height: 48px; right: 16px; }
@@ -336,10 +398,6 @@ h1 .rest { display: block; max-width: 5.5em; }
 .browser .prompt-popover button:hover, .browser .prompt-popover button:focus-visible { background: #323232; }
 .browser .prompt-popover button.primary { color: var(--accent); font-weight: 600; }
 .dock:has(.prompt-popover:not([hidden])) :is(.reveal, .logo-mic) { display: none; }
-.dock .hand-back { padding: 0 13px; border-radius: 18px; font-size: .81rem; font-weight: 650; }
-.dock :is(.hand-back, .resume), .dock :is(.hand-back, .resume):hover { color: #151513; background: var(--accent); }
-.dock .resume { border-radius: 50%; }
-.dock :is(.hand-back, .resume):hover { background: #ffd038; }
 .dock .reveal {
   position: relative; margin-inline: 16px; padding: 15px 4px; border-bottom: 1px solid #303030;
   overflow-wrap: anywhere;
@@ -357,24 +415,6 @@ h1 .rest { display: block; max-width: 5.5em; }
 .dock .answer { margin-top: 12px; }
 .dock .brief { display: block; width: 100%; height: auto; text-align: left; padding-right: 32px; }
 .dock .brief:hover { background: none; color: white; }
-.vignette figcaption { display: flex; gap: 12px; align-items: center; margin-top: 12px; color: var(--muted); font-size: .84rem; }
-.vignette figcaption button { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; color: var(--ink); font-weight: 590; }
-.vignette figcaption button:hover { color: var(--accent-ink); }
-.vignette figcaption #take { margin-left: auto; }
-.vignette figcaption #run-toggle { justify-content: center; background: var(--surface); border: 1px solid var(--line); border-radius: 50%; width: 36px; flex: none; }
-.vignette figcaption #run-toggle:hover { border-color: currentColor; }
-.demo-party { display: inline-flex; align-items: center; gap: 5px; }
-#guest-count {
-  cursor: pointer; font: inherit; font-weight: 590; color: var(--ink);
-  background: transparent; border: 0; padding-block: 6px;
-}
-#guest-count:hover { color: var(--accent-ink); }
-#venue-options input:disabled, #venue-options label:has(:disabled) { cursor: default; }
-#venue-options label:has(:disabled) { background: transparent; color: #68766f; border-color: #e4e7e3; }
-#demo-cost:not(:empty)::after { content: " with lunch"; }
-@media (max-width: 1100px) {
-  .demo-party .caption-extra { display: none; }
-}
 @media (min-width: 981px) and (max-width: 1100px) {
   .hero-actions .btn { gap: 8px; padding-inline: 14px; font-size: .93rem; }
 }
@@ -391,9 +431,6 @@ h1 .rest { display: block; max-width: 5.5em; }
   .hero-actions { gap: 8px; margin-top: 16px; }
   .hero-actions .btn { padding-inline: 13px; font-size: .93rem; gap: 7px; }
   .platforms { margin-top: 10px; font-size: .81rem; }
-  .vignette figcaption { gap: 8px; font-size: .81rem; }
-  .vignette figcaption #demo-hint:has(+ .demo-party:not([hidden])) { display: none; }
-  #demo-cost:not(:empty)::after { content: none; }
 }
 @media (max-width: 400px) {
   .hero-actions .btn { flex: 1; white-space: nowrap; padding: 0 6px; justify-content: center; font-size: .86rem; }
@@ -410,23 +447,12 @@ h1 .rest { display: block; max-width: 5.5em; }
   .window-bar .app-tab { padding: 0 7px; gap: 4px; font-size: .72rem; }
   .chrome { padding-inline: 8px; gap: 7px; height: 38px; }
   .chrome .address { height: 28px; }
-  .work-page { padding: 14px 14px 82px; }
-  .work-page .mock-title { font-size: 1.2rem; }
-  .page-heading { flex-direction: column; gap: 3px; }
-  #venue-options { gap: 6px; margin-top: 10px; }
-  #venue-options label { padding: 10px; gap: 8px; font-size: .875rem; }
-  #venue-options small { font-size: .73rem; }
-  #budget th, #budget td { height: 32px; padding: 4px 8px; }
-  #letter { line-height: 1.45; }
-  #saved { margin-top: 6px; }
   .dock { bottom: 12px; right: 10px; width: calc(100% - 20px); font-size: .82rem; }
   .dock .dock-action { min-width: 30px; padding-inline: 4px; }
   .dock .dock-action span { display: none; }
-  .dock .hand-back { font-size: .78rem; padding-inline: 9px; }
   .dock .dock-bar { gap: 1px; }
   .dock .dock-bar button { min-width: 30px; }
   .dock .dock-bar .task-input { padding-left: 7px; font-size: .875rem; }
-  .dock-bar:has(.hand-back:not([hidden])) .samples { display: none; }
   .dock .reveal { margin-inline: 12px; }
   .dock[data-view=chat] .reveal { max-height: 252px; }
   .dock-bar { padding-inline: 7px; }
@@ -434,8 +460,6 @@ h1 .rest { display: block; max-width: 5.5em; }
 }
 @container (max-width: 365px) {
   .window-bar .app-tab svg, .window-bar > .add-tab { display: none; }
-  .work-page { padding-inline: 10px; }
-  #venue-options label { font-size: .81rem; gap: 6px; }
   .dock .dock-bar .samples { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -443,7 +467,7 @@ h1 .rest { display: block; max-width: 5.5em; }
   @keyframes reveal { from { transform: translateY(6px); opacity: .4; } }
 }
 @media (prefers-reduced-motion: reduce) {
-  .agent-cursor, .nav a, #venue-options label { transition: none; }
+  .nav a { transition: none; }
 }
 
 /* ---------- measured results ---------- */
@@ -509,7 +533,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 }
 #workspace { padding-block: clamp(52px, 6vw, 88px); }
 .wb-head { display: grid; justify-items: center; text-align: center; gap: 18px; margin: 0 auto 30px; }
-#wb-tip, .handoff p, .faq-side p {
+#wb-tip, .faq-side p {
   font-size: clamp(1rem, 1.45vw, 1.19rem); line-height: 1.52; color: var(--muted); text-wrap: pretty;
 }
 #wb-tip { text-wrap: balance; max-width: 40em; }
@@ -535,49 +559,83 @@ h1 .rest { display: block; max-width: 5.5em; }
   .wb-mode { flex: 1; flex-direction: column; padding: 6px 1px; gap: 5px; font-size: .75rem; white-space: nowrap; }
 }
 
-/* ---------- tab handoff ---------- */
-.handoff {
-  position: relative; isolation: isolate; display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 44px;
-  align-items: center; min-height: 472px; padding: clamp(28px, 4vw, 58px);
+/* ---------- Chrome extension preview ---------- */
+.tour #scenarios { scroll-margin-top: 10px; }
+.transfer-window {
+  --gutter: 18px; --spacing: 14px;
+  background: #202124; color: #e8eaed; border-radius: 16px; overflow: clip;
+  box-shadow: 0 0 0 1px #ffffff26;
 }
-.handoff p { margin-top: 20px; max-width: 22em; }
-.handoff .scenery {
-  position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; border-radius: 24px;
-  mask-image: linear-gradient(to right, transparent 4%, #0002 40%, #000 74%);
-}
-.transfer-window { align-self: center; min-height: 330px; color: #eee; }
 .transfer-window .chrome {
-  background: #131313; height: 50px; font-size: .87rem; border-radius: 14px;
-  color: #eee; padding-inline: 14px 9px; box-shadow: 0 6px 18px #0003;
+  height: 54px; width: 100%; gap: var(--spacing); padding: 0 var(--gutter);
+  background: #292a2d; color: #e3e3e3;
 }
+.transfer-window .chrome svg { width: 19px; height: 19px; }
+.chrome-nav { display: flex; align-items: center; gap: 18px; margin-right: 4px; }
+.chrome-nav .back { transform: rotate(-90deg); }
+.chrome-nav .forward { transform: rotate(90deg); color: #929395; }
+.transfer-window .address {
+  height: 36px; border: 0; border-radius: 20px; padding-inline: 6px 13px;
+  background: #1b1c1f; color: #f2f2f2; font: 400 .9rem Arial, sans-serif;
+}
+.transfer-window .address .site-controls { width: 25px; height: 25px; color: #ddd; border-radius: 50%; background: #333438; padding: 5px; }
+.transfer-window .address svg, .url-path { color: #b4b6bd; }
 #transfer-toggle {
-  display: grid; place-items: center; cursor: pointer; background: #252525; border: 0;
-  border-radius: 9px; width: 34px; height: 34px; flex: none;
+  width: 36px; height: 36px; flex: none; display: grid; place-items: center;
+  cursor: pointer; background: transparent; border: 0; border-radius: 50%; padding: 0;
 }
-#transfer-toggle:hover, #transfer-toggle[aria-expanded=true] { background: #403619; }
+#transfer-toggle:hover, #transfer-toggle[aria-expanded=true] { background: #45464b; }
+.chrome-profile { display: grid; place-items: center; color: #34475d; background: #b2cff5; width: 25px; height: 25px; flex: none; border-radius: 50%; }
+.lodge-page { position: relative; isolation: isolate; display: flex; align-items: end; min-height: clamp(380px, 36vw, 454px); }
+.lodge-page .scenery { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; }
+.lodge-page::before {
+  content: ""; position: absolute; z-index: -1; inset: 0;
+  background: linear-gradient(0deg, #031d19e6 0%, #031d19b5 24%, transparent 54%);
+}
+.lodge-title { padding: 0 0 3.5% 5%; color: #fff9e9; }
+.lodge-title span { display: block; font: 500 clamp(2.6rem, 4.8vw, 4.4rem)/1.1 Georgia, serif; letter-spacing: -.035em; }
+.lodge-title p { font-size: clamp(1rem, 1.5vw, 1.2rem); margin-top: 6px; }
 .transfer-popup {
-  position: relative; width: min(330px,100%); margin: 9px 0 0 auto; padding: 18px;
-  background: #171717; border-radius: 15px; box-shadow: 0 14px 32px #0006;
+  position: absolute; top: 0; right: var(--gutter); width: min(350px, 100% - 2 * var(--gutter));
+  padding: 20px; background: #171717; border-radius: 0 0 15px 15px; box-shadow: 0 12px 32px #0005;
 }
-.transfer-brand { display: flex; align-items: center; gap: 8px; font-size: .89rem; font-weight: 600; border-bottom: 1px solid #333; padding-bottom: 12px; margin-bottom: 12px; }
-#transfer-badge { margin-left: auto; color: var(--accent); font-size: .75rem; }
-.transfer-popup label { display: block; font-size: 1rem; font-weight: 600; }
-.transfer-popup textarea, .transfer-popup p { display: block; width: 100%; font: 400 .93rem/1.45 var(--font-body); color: #e5e5e5; margin: 10px 0 14px; }
+.transfer-popup #transfer-h {
+  display: flex; gap: 10px; align-items: center; color: #f6f6f6; font-size: 1.08rem;
+  font-weight: 600; line-height: 1.3; letter-spacing: -.02em;
+  padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid #333;
+}
+.transfer-popup #transfer-h svg { width: 20px; height: 20px; }
+.transfer-popup label { display: block; font-size: .9rem; font-weight: 510; }
+#transfer-badge { display: flex; align-items: center; gap: 7px; color: #95dcad; font-size: .9rem; font-weight: 550; }
+.transfer-popup textarea, .transfer-popup p { display: block; width: 100%; font: 400 .94rem/1.45 var(--font-body); color: #e5e5e5; margin: 10px 0 16px; }
 .transfer-popup textarea { resize: none; background: #262626; border: 1px solid #393939; border-radius: 9px; caret-color: var(--accent); padding: 10px; }
 .transfer-popup button { width: 100%; justify-content: center; font-size: .92rem; min-height: 44px; }
+.transfer-popup .btn-primary:disabled { background: #464646; color: #ccc; cursor: default; }
 .transfer-popup .btn-ghost { background: #292929; color: white; border-color: #444; }
 .transfer-popup .btn-ghost:hover { background: #383838; }
-@media (max-width: 820px) {
-  .handoff { grid-template-columns: minmax(0, 1fr); gap: 32px; padding: 34px 20px 24px; text-align: center; }
-  .handoff p { margin: 16px auto 0; max-width: 29em; }
-  .handoff .scenery { mask-image: linear-gradient(transparent 15%, #0002 36%, #000 66%); }
-  .transfer-window { width: min(100%, 500px); margin-inline: auto; text-align: left; }
+.handoff-note { color: var(--muted); text-align: center; font-size: .92rem; margin-top: 18px; text-wrap: balance; }
+@media (max-width: 760px) {
+  .transfer-window { --gutter: 10px; --spacing: 8px; }
+  .lodge-page { min-height: 440px; }
+  .lodge-title { padding-bottom: 32px; }
+  .transfer-popup { padding: 16px; }
+  .chrome-nav { gap: 10px; }
+  .chrome-profile { display: none; }
 }
-@media (max-width: 440px) {
-  .handoff { padding-inline: 10px; }
-  .transfer-window .chrome { gap: 6px; font-size: .78rem; padding-left: 9px; }
+@media (max-width: 520px) {
+  .transfer-window .chrome { height: 48px; }
+  .transfer-window .address { font-size: .8rem; height: 31px; padding-right: 7px; gap: 6px; }
+  .chrome-nav .forward, .transfer-window .address svg:last-child, .chrome-more { display: none; }
+  .chrome-nav { margin: 0; }
+  .lodge-title span { font-size: clamp(2rem, 9vw, 2.6rem); }
+  .transfer-popup #transfer-h { font-size: 1rem; }
+  .handoff-note { font-size: .83rem; }
+}
+@media (max-width: 375px) {
+  .chrome-nav { display: none; }
   .transfer-popup { padding: 14px; }
+  .transfer-popup label { font-size: .8rem; }
+  .transfer-popup textarea { font-size: .88rem; }
 }
 
 #workbench { --rail: clamp(178px, 17.5cqw, 216px); }
@@ -914,7 +972,6 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></g></symbol>
     <symbol id="i-doc" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></g></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></g></symbol>
-    <symbol id="s-click" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 9 5 12 1.8-5.2L21 14Z"/><path d="M7.2 2.2 8 5.1M5.1 8l-2.9-.8M14 4.1 12 6.2M6.2 12l-2.1 2"/></g></symbol>
     <symbol id="s-table" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 4v16"/></g></symbol>
     <symbol id="s-download" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></g></symbol>
     <symbol id="s-tab" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M8 5v5"/></g></symbol>
@@ -1002,7 +1059,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     <div class="hero">
       <div>
         <h1><span class="crazy">Crazy good</span> <span class="rest">browser agent.</span></h1>
-        <p class="lede"><strong>crazyAgent</strong> is a desktop browser with AI built in. Type or say what you need, watch it work across tabs, and click the page to take over.</p>
+        <p class="lede"><strong>crazyAgent</strong> is a desktop browser with AI built in. Ask it to compare venues, add lunch to the budget and draft an invitation.</p>
         <div class="hero-actions" id="download">
           <a class="btn btn-primary" href="#workspace">Try it out<svg aria-hidden="true" class="down"><use href="#i-arrow-up"/></svg></a>
           <a class="btn btn-ghost" href="https://github.com/conan-8/crazyAgent/releases">View releases<svg aria-hidden="true"><use href="#s-open"/></svg></a>
@@ -1011,74 +1068,107 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       </div>
 
       <figure class="vignette" aria-labelledby="demo-caption">
-        <div class="browser" id="demo" role="group" aria-label="Interactive desktop demo">
-          <div class="window-bar">
-            <svg class="sidebar-icon" aria-hidden="true"><use href="#i-sidebar-open"/></svg>
-            <span class="app-name" aria-hidden="true"><svg><use href="#mark"/></svg>crazyAgent</span>
-            <span class="app-menu" aria-hidden="true">File &nbsp; Edit &nbsp; View &nbsp; Help</span>
-            <button type="button" class="app-tab" aria-pressed="true"><svg aria-hidden="true"><use href="#i-globe"/></svg>Venues</button>
-            <button type="button" class="app-tab" aria-pressed="false"><svg aria-hidden="true"><use href="#s-table"/></svg>Budget</button>
-            <button type="button" class="app-tab" aria-pressed="false"><svg aria-hidden="true"><use href="#i-doc"/></svg>Invite</button>
-            <svg class="add-tab" aria-hidden="true"><use href="#i-plus-sm"/></svg>
-            <button class="chrome-btn toggle-chat" type="button" aria-label="Toggle demo chat" title="Toggle chat" aria-expanded="false"><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
-            <span class="window-icons" aria-hidden="true">
+        <div class="browser" id="demo">
+          <div class="window-bar" aria-hidden="true">
+            <svg class="sidebar-icon"><use href="#i-sidebar-open"/></svg>
+            <span class="app-name"><svg><use href="#mark"/></svg>crazyAgent</span>
+            <span class="app-menu">File &nbsp; Edit &nbsp; View &nbsp; Help</span>
+            <div class="film-tabs">
+              <span class="app-tab"><svg><use href="#i-globe"/></svg>Venues<i></i></span>
+              <span class="app-tab"><svg><use href="#s-table"/></svg>Budget<i></i></span>
+              <span class="app-tab"><svg><use href="#i-doc"/></svg>Invite<i></i></span>
+            </div>
+            <svg class="add-tab"><use href="#i-plus-sm"/></svg>
+            <span class="chrome-btn"><svg><use href="#i-chat"/></svg></span>
+            <span class="window-icons">
               <svg><use href="#i-win-min"/></svg><svg><use href="#i-win-max"/></svg><svg><use href="#i-close"/></svg>
             </span>
           </div>
           <div class="chrome" aria-hidden="true">
             <svg class="back"><use href="#i-arrow-up"/></svg><svg class="forward"><use href="#i-arrow-up"/></svg><svg><use href="#i-replay"/></svg>
             <span class="win-count"><svg><use href="#i-tabs"/></svg>1</span>
-            <div class="address"><svg><use href="#i-globe"/></svg><span class="url">venues.example</span><svg><use href="#i-star"/></svg></div>
+            <div class="address">
+              <svg><use href="#i-globe"/></svg>
+              <span class="film-urls"><span>venues.example</span><span>budget.example</span><span>invite.example</span></span>
+              <svg><use href="#i-star"/></svg>
+            </div>
           </div>
-          <div id="site" class="site">
-            <svg class="landscape" viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#lodge"/></svg>
-            <div class="work-page" id="venues">
-              <div class="page-heading">
-                <p class="mock-title">Team offsite venues</p>
-                <p class="sub">March 14 · 40 guests · Full day</p>
+
+          <div class="offsite" aria-hidden="true">
+            <svg class="landscape" viewBox="0 10 400 250" preserveAspectRatio="xMidYMin slice">
+              <defs>
+                <linearGradient id="deep-water" x2="0" y2="1">
+                  <stop stop-color="#5a9387"/><stop offset="1" stop-color="#103932"/>
+                </linearGradient>
+              </defs>
+              <path fill="url(#deep-water)" d="M0 138h400v122H0z"/>
+              <use href="#lodge" width="400" height="140"/>
+              <path fill="#103932" d="M0 129l154 8 43 16-91 8 32 6L0 190Zm400-20-131 25-34 14 96 13-41 9 110 16Z"/>
+              <path fill="#0c332d" d="M0 120l122 21 25 14L0 180Zm400 0-30 13-76 5-22 25 128 17Z"/>
+              <g fill="#082c29">
+                <use href="#grove" transform="translate(0 98) scale(2.25)"/>
+                <use href="#grove" transform="translate(310 83) scale(2.8)"/>
+                <path d="M0 163l88 27 129 31 183-65v104H0Z"/>
+              </g>
+              <g fill="#061f1d">
+                <use href="#pine" transform="translate(14 114) scale(3.6)"/>
+                <use href="#pine" transform="translate(375 147) scale(2.8)"/>
+                <path d="M0 194q218 66 400 0v66H0Z"/>
+              </g>
+            </svg>
+            <div class="itinerary">
+              <div class="film-heading">
+                <div class="film-titles"><strong>Offsite venues</strong><strong>Offsite budget</strong><strong>Team invitation</strong></div>
+                <span>March 14 · 40 guests</span>
               </div>
-              <fieldset id="venue-options" aria-label="Choose a venue to take control of the demo">
-                <label><input name="venue" type="radio" value="760"><span>Pine House</span><small>52 seats</small><b>$760</b></label>
-                <label><input name="venue" type="radio" value="540"><span>Lakeside Lodge</span><small>48 seats</small><b>$540</b></label>
-                <label><input name="venue" type="radio" value="695"><span>Summit Hall</span><small>60 seats</small><b>$695</b></label>
-              </fieldset>
-            </div>
-            <div class="work-page" id="budget" inert>
-              <div class="page-heading">
-                <p class="mock-title">Offsite budget</p>
-                <p class="sub" id="budget-sub"></p>
+              <div class="film-rows">
+                <div class="film-row alternate">
+                  <svg viewBox="0 0 24 24"><path d="M9 3 3 12h3l-4 6h14l-4-6h3ZM9 18v4m8-14 4 6h-2l3 5h-4"/></svg>
+                  Pine House <small>52 seats</small><b>$760</b>
+                </div>
+                <div class="film-row lodge-row">
+                  <svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7M5 9v8h14V9m-9 8v-5h4v5M2 21q2-2 5 0t5 0 5 0 5 0"/></svg>
+                  Lakeside Lodge <small>48 seats</small><b>$540</b>
+                  <span class="rate-check"><svg><use href="#i-check"/></svg></span>
+                </div>
+                <div class="film-row alternate">
+                  <svg viewBox="0 0 24 24"><path d="M1 19 10 4l9 15Zm13-9 3-4 6 13h-4M6 11l3 1 2-2 3 1"/></svg>
+                  Summit Hall <small>60 seats</small><b>$695</b>
+                </div>
+                <div class="film-row lunch">
+                  <svg viewBox="0 0 24 24"><path d="M2 17h20M4 17a8 8 0 0 1 16 0M12 9V5m-2 0h4M5 20h14"/></svg>
+                  Lunch <small>40 × $12</small><b>$480</b>
+                </div>
+                <div class="film-row sum">Total for 40<b>$1,020</b></div>
+                <div class="film-letter">
+                  <p>Hi team,</p>
+                  <p>Join us at <strong>Lakeside Lodge</strong> on March 14 at 10 am. We’ll provide lunch.</p>
+                  <span class="saved"><svg><use href="#i-check"/></svg>Draft saved</span>
+                </div>
+                <div class="pointer-path">
+                  <div class="film-pointer">
+                    <i class="click-ring"></i>
+                    <svg class="agent-cursor" viewBox="0 0 32 32"><path fill="#ffc300" stroke="#151513" stroke-width="1.6" stroke-linejoin="round" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/></svg>
+                  </div>
+                </div>
               </div>
-              <table aria-label="Offsite costs"><thead><tr><th>Expense</th><th>Cost</th></tr></thead><tbody>
-                <tr><td>Venue</td><td id="rental"></td></tr>
-                <tr><td>Lunch × 40</td><td id="lunch"></td></tr>
-                <tr><td>Total</td><td id="total"></td></tr>
-              </tbody></table>
             </div>
-            <div class="work-page" id="invite" inert>
-              <div class="page-heading">
-                <p class="mock-title">Team offsite</p>
-                <p class="sub">Invitation · March 14</p>
-              </div>
-              <p id="letter"></p>
-              <p id="saved" hidden><svg aria-hidden="true"><use href="#i-check"/></svg>Draft saved</p>
+          </div>
+
+          <div class="film-bar">
+            <svg aria-hidden="true"><use href="#mark"/></svg>
+            <div class="film-status" aria-hidden="true">
+              <span>Comparing venues for 40 guests</span>
+              <span>Lakeside Lodge has the best rate</span>
+              <span>Adding lunch at $12 per person</span>
+              <span>$1,020 for the venue and lunch</span>
+              <span>Drafting the invitation</span>
+              <span>Invite saved. Total cost is $1,020.</span>
             </div>
-            <svg class="agent-cursor" id="agent-cursor" aria-hidden="true" viewBox="0 0 32 32"><path fill="#ffc300" stroke="#151513" stroke-width="1.5" stroke-linejoin="round" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/></svg>
+            <button type="button" id="run-toggle" aria-label="Pause animation" hidden><svg aria-hidden="true"><use href="#pause-icon"/></svg></button>
           </div>
         </div>
-        <figcaption id="demo-caption">
-          <button id="run-toggle" aria-label="Pause demo" title="Pause demo" type="button"><svg aria-hidden="true"><use href="#pause-icon"/></svg></button>
-          <span id="demo-hint">Interactive demo</span>
-          <span class="demo-party">
-            <span class="caption-extra">· Offsite for</span>
-            <select id="guest-count" aria-label="Offsite guest count">
-              <option value="40">40 guests</option>
-              <option value="50">50 guests</option>
-              <option value="60">60 guests</option>
-            </select>
-            <span id="demo-cost" role="status"></span>
-          </span>
-          <button id="take" type="button"><svg aria-hidden="true"><use href="#s-click"/></svg><span>Take control</span></button>
-        </figcaption>
+        <figcaption id="demo-caption" class="sr-only">Offsite planning animation. crazyAgent selects Lakeside Lodge for 40 guests, adds lunch for a total of $1,020 and saves a draft invitation.</figcaption>
       </figure>
     </div>
   </div>
@@ -1105,13 +1195,10 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       <form class="dock-bar">
         <button class="dock-action" type="button" aria-label="Show conversation and activity" title="Show conversation and activity" aria-expanded="false"><svg aria-hidden="true"><use href="#mark"/></svg><span></span></button>
         <button class="logo-mic" type="button" tabindex="-1" aria-label="Dictate from the logo"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-        <input type="text" class="task-input" autocomplete="off" maxlength="400" aria-label="Enter a demo instruction" placeholder="Steer this task…">
+        <input type="text" class="task-input" autocomplete="off" maxlength="400" aria-label="Enter a demo instruction" placeholder="Ask a follow-up…">
         <button class="samples" type="button" aria-label="Sample prompts" title="Sample prompts" aria-expanded="false"><svg aria-hidden="true"><use href="#i-plus-sm"/></svg></button>
         <button class="mic" type="button" aria-label="Dictate a demo prompt" aria-pressed="false" title="Dictate a demo prompt"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-        <button class="dock-stop" type="button" aria-label="Pause task" title="Pause task"></button>
-        <button class="resume" type="button" aria-label="Resume task" title="Resume task" hidden><svg aria-hidden="true"><use href="#i-play"/></svg></button>
-        <button class="dock-send" type="submit" title="Send instruction" aria-label="Send instruction" hidden><svg aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
-        <button class="hand-back" type="button" hidden>Hand back</button>
+        <button class="dock-send" type="submit" title="Send instruction" aria-label="Send instruction" disabled><svg aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
         <button class="minimize" type="button" aria-label="Minimize composer" title="Minimize composer"><svg aria-hidden="true"><use href="#i-win-min"/></svg></button>
       </form>
     </div>
@@ -1264,26 +1351,45 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       </div>
     </section>
 
-    <section class="handoff" id="scenarios" aria-labelledby="transfer-h">
-      <svg class="scenery" viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#lodge"/></svg>
-      <div>
-        <h2 id="transfer-h">Continue in crazyAgent</h2>
-        <p>Send a Chrome tab along with a question. Try changing the group size to 55 in this demo. Will everyone fit?</p>
-      </div>
+    <section class="handoff" id="scenarios" aria-label="Continue in crazyAgent">
       <div class="transfer-window" id="transfer-window">
         <div class="chrome">
-          <svg aria-hidden="true"><use href="#i-globe"/></svg><span id="source-name">Chrome</span>
-          <div class="address"><span>lakeside.example/events</span></div>
-          <button type="button" id="transfer-toggle" aria-controls="transfer-popup" aria-expanded="true" aria-label="Toggle crazyAgent popup" title="Continue in crazyAgent"><svg aria-hidden="true"><use href="#mark"/></svg></button>
+          <span class="chrome-nav" aria-hidden="true">
+            <svg class="back"><use href="#i-arrow-up"/></svg><svg class="forward"><use href="#i-arrow-up"/></svg><svg><use href="#i-replay"/></svg>
+          </span>
+          <div class="address">
+            <svg class="site-controls" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M4 7h3m5 0h8M4 17h8m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>
+            </svg>
+            <span>lakeside.example<span class="url-path">/events</span></span>
+            <svg aria-hidden="true"><use href="#i-star"/></svg>
+          </div>
+          <button type="button" id="transfer-toggle" aria-controls="transfer-popup" aria-expanded="true" aria-label="Toggle crazyAgent extension" title="Continue in crazyAgent"><svg aria-hidden="true"><use href="#mark"/></svg></button>
+          <svg class="extensions" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+            <path d="M5 5h4a2.5 2.5 0 1 1 5 0h4a1 1 0 0 1 1 1v4a2.5 2.5 0 1 1 0 5v4a1 1 0 0 1-1 1h-4a2.5 2.5 0 0 0-5 0H5a1 1 0 0 1-1-1v-4a2.5 2.5 0 0 0 0-5V6a1 1 0 0 1 1-1Z"/>
+          </svg>
+          <span class="chrome-profile" aria-hidden="true"><svg viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="6.5" r="3.5"/><path d="M3 18v-2c0-5 14-5 14 0v2Z"/></svg></span>
+          <svg class="chrome-more" aria-hidden="true" viewBox="0 0 20 20" fill="currentColor">
+            <circle cx="10" cy="4" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="10" cy="16" r="1.6"/>
+          </svg>
         </div>
-        <form class="transfer-popup" id="transfer-popup">
-          <div class="transfer-brand"><svg aria-hidden="true"><use href="#mark"/></svg>crazyAgent<span id="transfer-badge" hidden>Tab received</span></div>
-          <label for="transfer-input">Lakeside Lodge</label>
-          <textarea aria-label="Task to send with the sample tab" rows="3" id="transfer-input" maxlength="300">Will 40 people fit here? Check the full-day rate.</textarea>
-          <p id="transfer-copy" role="status" hidden></p>
-          <button class="btn btn-primary" id="transfer" type="submit">Send tab to crazyAgent</button>
-        </form>
+        <div class="lodge-page">
+          <svg class="scenery" viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#lodge"/></svg>
+          <div class="lodge-title">
+            <span>Lakeside Lodge</span>
+            <p>Private events &amp; retreats</p>
+          </div>
+          <form class="transfer-popup" id="transfer-popup">
+            <h2 id="transfer-h"><svg aria-hidden="true"><use href="#mark"/></svg>Continue in crazyAgent</h2>
+            <label for="transfer-input">What should I check on this page?</label>
+            <textarea rows="3" id="transfer-input" maxlength="300">Will 40 people fit here? Check the full-day rate.</textarea>
+            <span id="transfer-badge" hidden><svg aria-hidden="true"><use href="#i-check"/></svg>Tab received</span>
+            <p id="transfer-copy" role="status" hidden></p>
+            <button class="btn btn-primary" id="transfer" type="submit">Send tab to crazyAgent</button>
+          </form>
+        </div>
       </div>
+      <p class="handoff-note">Chrome extension preview · Try changing the group size before sending the tab.</p>
     </section>
 
     <section id="examples" aria-label="Example tasks">
@@ -1685,7 +1791,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
   window.addEventListener('pagehide', () => cancelVoice?.());
   document.addEventListener('visibilitychange', () => { if (document.hidden) cancelVoice?.(); });
 
-  function makeComposer(browser, onChange, suggestions, submit, onEdit) {
+  function makeComposer(browser, onChange, suggestions, submit) {
     const dock = get('composer-template').content.firstElementChild.cloneNode(true);
     browser.append(dock);
     const find = selector => dock.querySelector(selector);
@@ -1697,16 +1803,9 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     logo.setAttribute('aria-controls', reveal.id);
 
     const bar = find('.dock-bar');
-    let state = 'done';
-    function sync() {
-      const draft = bar.classList.contains('has-draft');
-      find('.dock-stop').hidden = draft || state !== 'running';
-      find('.resume').hidden = draft || state !== 'paused';
-      find('.hand-back').hidden = draft || state !== 'editing';
-      find('.dock-send').hidden = !draft && state !== 'done';
-      find('.dock-send').disabled = !draft;
-    }
-    const editor = bindPrompt(bar, suggestions, submit, () => { sync(); onEdit?.(); });
+    const editor = bindPrompt(bar, suggestions, submit, () => {
+      find('.dock-send').disabled = !bar.classList.contains('has-draft');
+    });
     find('.logo-mic').onclick = editor.voice;
     function show(view) {
       if (view === 'minimized' || view === 'home') editor.reset();
@@ -1752,7 +1851,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       }
     };
     cornerMic.onclick = () => { change('bar'); editor.voice(); };
-    function update({ title, prompt, activity, steps, answer, state: nextState }) {
+    function update({ title, prompt, activity, steps, answer }) {
       find('.chat-head strong').textContent = title;
       find('.msg').textContent = prompt;
       find('.dock-action span').textContent = activity;
@@ -1766,264 +1865,158 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       }));
       find('.answer').textContent = find('.brief').textContent = answer;
       find('.answer').hidden = !answer;
-      state = nextState;
-      editor.input.placeholder = state === 'done' ? 'Ask a follow-up…' : state === 'editing' ? 'Your turn' : 'Steer this task…';
-      sync();
     }
     show('bar');
     return { dock, find, update, show, editor };
   }
 
+  // A 15-second film. Every track shares one clock, including pause and resume.
   (function () {
-    const demo = get('demo');
-    const options = get('venue-options');
-    const venues = Array.from(options.querySelectorAll('input'));
-    const capacity = v => parseInt(v.closest('label').querySelector('small').textContent, 10);
-    const byPrice = [...venues].sort((a, b) => a.value - b.value);
-    const cheapestFor = count => byPrice.find(v => capacity(v) >= count);
-    const guestCount = get('guest-count');
-    const presetCount = guestCount.length;
-    const pages = ['venues', 'budget', 'invite'];
-    const tabs = demo.querySelectorAll('.app-tab');
-    const toggle = get('run-toggle');
-    const defaultPrompt = 'Pick the cheapest venue for 40. Add $12 per person for lunch, update the budget and draft the invite.';
-    let prompt = defaultPrompt;
-    let guests = 40;
-    let lunchRate = 12;
-    let response = '';
-    const dollars = amount => '$' + amount.toLocaleString('en-US');
+    const film = get('demo');
+    const control = get('run-toggle');
+    if (!film.animate) return;
+
+    const duration = 15000;
+    const tracks = [];
+    const ease = 'cubic-bezier(.2,.78,.23,1)';
+    function animate(target, frames) {
+      const keys = frames.map(([ms, props, easing = ease]) => ({ offset: ms / duration, easing, ...props }));
+      const elements = typeof target === 'string' ? film.querySelectorAll(target) : [target];
+      for (const element of elements) {
+        tracks.push(element.animate(keys, { duration, iterations: Infinity }));
+      }
+    }
+    function show(target, start, end, rise = 0) {
+      const visible = { opacity: 1, transform: 'translateY(0)' };
+      const hidden = { opacity: 0, transform: 'translateY(' + rise + 'px)' };
+      const frames = start ? [[0, hidden], [start, hidden], [start + 300, visible]] : [[0, visible]];
+      frames.push([end - 180, visible], [end, hidden]);
+      if (!start) frames.push([14700, hidden], [duration, visible]);
+      else frames.push([duration, hidden]);
+      animate(target, frames);
+    }
+
+    // Adjacent labels travel together through a single masked line. The first
+    // label rolls back in before the repeat, so the loop has no blank frame.
+    function roll(target, start, end) {
+      const below = { transform: 'translateY(100%)' };
+      const here = { transform: 'translateY(0)' };
+      const above = { transform: 'translateY(-100%)' };
+      const keys = start ? [[0, below], [start - 240, below], [start, here]] : [[0, here]];
+      keys.push([end - 240, here], [end, above]);
+      if (!start) keys.push([end, below], [14460, below], [14700, here], [duration, here]);
+      else keys.push([duration, above]);
+      animate(target, keys);
+    }
+
+    // Move the selected rate itself to the top of the budget.
+    const starts = [0, 4250, 8650, 14700];
+    const tabs = film.querySelectorAll('.app-tab');
+    const urls = film.querySelectorAll('.film-urls span');
+    const headings = film.querySelectorAll('.film-heading strong');
+    tabs.forEach((tab, i) => {
+      const start = starts[i], end = starts[i + 1];
+      const on = { color: '#fff', backgroundColor: '#1c1c1c' };
+      const off = { color: '#adadad', backgroundColor: 'transparent' };
+      const active = i ? [[0, off], [start - 180, off], [start, on]] : [[0, on]];
+      active.push([end - 180, on], [end, off]);
+      if (!i) active.push([14520, off], [14700, on]);
+      active.push([duration, i ? off : on]);
+      animate(tab, active);
+      animate(tab.querySelector('i'), [
+        [0, { transform: 'scaleX(0)' }], [start, { transform: 'scaleX(0)' }, 'linear'],
+        [end - 120, { transform: 'scaleX(1)', opacity: 1 }], [end, { opacity: 0 }],
+        [duration, { opacity: 0 }]
+      ]);
+      roll(urls[i], start, end);
+      roll(headings[i], start, end);
+    });
+    show('.alternate', 0, 4200);
+    const neutral = { backgroundColor: 'transparent', transform: 'translateY(0)', opacity: 1 };
+    const picked = { ...neutral, backgroundColor: '#e0f3e8' };
+    const carried = { ...neutral, transform: 'translateY(-100%)' };
+    animate('.lodge-row', [
+      [0, neutral], [2120, neutral], [2360, picked], [4230, picked],
+      [4770, carried], [8430, carried], [8650, { ...carried, opacity: 0 }],
+      [14700, { ...neutral, opacity: 0 }], [duration, neutral]
+    ]);
+    show('.rate-check', 2150, 4300, 3);
+    show('.lunch', 4800, 8650, 10);
+    show('.lunch b', 5470, 8650, 5);
+    show('.sum', 6000, 8650, 8);
+    show('.sum b', 6470, 8650, 6);
+
+    // Reveal the invitation in reading order, with its final line breaks reserved.
+    show('.film-letter', 8570, 14700, 6);
+    const letter = film.querySelector('.film-letter');
+    const words = document.createTreeWalker(letter, NodeFilter.SHOW_TEXT);
+    const runs = [];
+    while (words.nextNode()) {
+      const node = words.currentNode;
+      if (node.textContent.trim() && !node.parentElement.closest('.saved')) runs.push(node);
+    }
+    let time = 8890;
+    for (const node of runs) {
+      node.replaceWith(...node.textContent.split(/(\s+)/).map(word => {
+        if (!word.trim()) return word;
+        const span = document.createElement('span');
+        span.textContent = word;
+        const untyped = { clipPath: 'inset(0 100% 0 0)' };
+        const typed = { clipPath: 'inset(0 0 0 0)' };
+        animate(span, [[0, untyped], [time, untyped, 'linear'], [time + 40 + word.length * 12, typed], [duration, typed]]);
+        time += 102 + word.length * 12;
+        return span;
+      }));
+    }
+    show('.saved', 12200, 14730, 4);
+
+    // Coordinates are relative to the three equal-height rows, even on resize.
+    function point(ms, x, y, opacity = 1) {
+      // Keep the cursor clear of the price column in compact layouts.
+      const gap = ms >= 6000 ? 94 : 68;
+      return [ms, { transform: `translate(min(${x}cqw, 100cqw - ${gap}px), ${y}cqh)`, opacity }];
+    }
+    animate('.film-pointer', [
+      point(0, 5, 117, 0), point(300, 37, 66), point(820, 76, 17), point(1080, 76, 17),
+      point(1460, 69, 83), point(1660, 69, 83), point(2090, 72, 54),
+      point(2490, 72, 54), point(3040, 68, 56), point(4220, 68, 56),
+      point(4760, 68, 22), point(5320, 80, 51), point(5730, 80, 51),
+      point(6380, 72, 84), point(7300, 72, 84), point(7930, 36, 86), point(8410, 5, 117, 0),
+      point(duration, 5, 117, 0)
+    ]);
+    animate('.agent-cursor', [
+      [2070, { transform: 'scale(1)' }], [2160, { transform: 'scale(.78)' }], [2330, { transform: 'scale(1)' }]
+    ]);
+    animate('.click-ring', [
+      [0, { opacity: 0 }], [2120, { opacity: 0 }], [2130, { opacity: .85, transform: 'scale(.2)' }],
+      [2600, { opacity: 0, transform: 'scale(1.4)' }], [duration, { opacity: 0 }]
+    ]);
+    const captions = [0, 2370, 4250, 6500, 8650, 12200, 14700];
+    film.querySelectorAll('.film-status span').forEach((span, i) => roll(span, captions[i], captions[i + 1]));
+    animate('.landscape', [[0, {transform: 'scale(1)'}], [8500, {transform: 'scale(1.045)'}], [duration, {transform: 'scale(1)'}]]);
     let paused = motion.matches;
-    let visible = false;
-    let editing = false;
-    let custom = false;
-    let step = 0;
-    let timer;
-    const composer = makeComposer(demo, schedule, [
-      'Switch to Summit Hall and draft the invite',
-      'Find the cheapest venue for 50 guests',
-      'Set lunch to $20 per person'
-    ], steer, schedule);
-    composer.find('.dock-bar').addEventListener('focusout', () => requestAnimationFrame(schedule));
-    const frames = [
-      [0, 1900, 'Comparing venues for 40 guests', venues[0]],
-      [0, 1300, 'Checking the day rates', venues[2]],
-      [0, 2000, 'Lakeside Lodge is the best price', 'choice'],
-      [1, 850, 'Opening the offsite budget', 'rental'],
-      [1, 900, 'Adding the venue cost', 'lunch'],
-      [1, 850, 'Adding the lunch cost', 'total'],
-      [1, 1500, 'Checking the total', 'total'],
-      [2, 750, 'Opening the draft', 'letter'],
-      [2, 1100, 'Writing the invitation', 'letter'],
-      [2, 900, 'Finishing the draft', 'letter'],
-      [2, 4800, 'Draft saved', 'saved']
-    ];
-    const last = frames.length - 1;
-    const selected = () => options.querySelector(':checked') || cheapestFor(guests);
-    function point() {
-      const target = frames[step][3];
-      const option = target === 'choice' ? selected() : typeof target === 'string' ? null : target;
-      const rect = (option ? option.parentElement : get(target)).getBoundingClientRect();
-      const origin = get('site').getBoundingClientRect();
-      const x = rect.left - origin.left + rect.width * (option ? .74 : .67);
-      const y = rect.top - origin.top + rect.height * .56;
-      get('agent-cursor').style.transform = 'translate(' + x + 'px,' + y + 'px)';
+    let onscreen = false;
+    function sync() {
+      const play = !paused && onscreen && !document.hidden;
+      for (const track of tracks) play ? track.play() : track.pause();
+      control.title = paused ? 'Play animation' : 'Pause animation';
+      control.setAttribute('aria-label', control.title);
+      control.querySelector('use').setAttribute('href', paused ? '#i-play' : '#pause-icon');
     }
-    function render() {
-      const [current, , action] = frames[step];
-      const chosen = selected();
-      const name = chosen.nextElementSibling.textContent;
-      const price = Number(chosen.value);
-      const lunch = guests * lunchRate;
-      const total = dollars(price + lunch);
-      const finished = step === last;
-      const completed = [name + ' · ' + dollars(price), 'Budget updated · ' + total, 'Invitation saved'];
-      const activity = editing ? 'You’re in control' : custom && current === 0 ? 'Using ' + name : action;
-      const steps = pages.slice(0, current + 1).map((_, i) => {
-        if (!editing && step >= [2, 6, last][i]) return ['i-check', completed[i]];
-        return [['i-search', 's-table', 'i-doc'][i], activity];
-      });
-      pages.forEach((id, i) => {
-        get(id).inert = i !== current;
-        tabs[i].setAttribute('aria-pressed', String(i === current));
-        tabs[i].disabled = editing;
-      });
-      demo.querySelector('.url').textContent = pages[current] + '.example';
-      for (const venue of venues) venue.disabled = capacity(venue) < guests;
-      // Typed instructions can specify a count outside the three presets.
-      const guestLabel = guests + (guests === 1 ? ' guest' : ' guests');
-      if (guestCount.value !== String(guests)) {
-        guestCount.length = presetCount;
-        guestCount.value = guests;
-        if (!guestCount.value) guestCount.add(new Option(guestLabel, guests, false, true));
-      }
-      get('demo-cost').textContent = custom && !editing ? '· ' + total : '';
-      get('venues').querySelector('.sub').textContent = 'March 14 · ' + guestLabel + ' · Full day';
-      get('budget-sub').textContent = name + ' · ' + guestLabel;
-      get('lunch').previousElementSibling.textContent = 'Lunch × ' + guests;
-      const amounts = [dollars(price), dollars(lunch), total];
-      ['rental', 'lunch', 'total'].forEach((id, i) => {
-        get(id).textContent = step >= 4 + i ? amounts[i] : '';
-        get(id).classList.toggle('focus-cell', step === 3 + i);
-      });
-      const invite = 'Join us at ' + name + ' on March 14 at 10 am.';
-      get('letter').textContent = step < 8 ? '' : invite + (step < 9 ? '' : ' Lunch is included!');
-      get('saved').hidden = !finished;
-      get('agent-cursor').toggleAttribute('hidden', editing || finished || !!response);
-      composer.update({
-        title: 'Team offsite',
-        prompt,
-        steps, activity: finished || editing || response ? '' : activity,
-        answer: response || (finished ? name + ' with lunch is ' + total + '. Invite drafted.' : ''),
-        state: editing ? 'editing' : finished ? 'done' : paused ? 'paused' : 'running'
-      });
-      get('take').querySelector('span').textContent = editing ? 'Hand back' : 'Take control';
-      get('demo-hint').textContent = editing ? 'Choose a venue' : 'Interactive demo';
-      get('demo-hint').nextElementSibling.hidden = editing;
-      toggle.hidden = editing;
-      toggle.title = finished ? 'Replay demo' : paused ? 'Resume demo' : 'Pause demo';
-      toggle.setAttribute('aria-label', toggle.title);
-      toggle.querySelector('use').setAttribute('href', finished ? '#i-replay' : paused ? '#i-play' : '#pause-icon');
-      if (!editing) point();
+    function preference() {
+      paused = motion.matches;
+      sync();
+      if (paused) for (const track of tracks) track.currentTime = 3400;
     }
-    function schedule() {
-      clearTimeout(timer);
-      if (guestCount.matches(':focus') || demo.querySelector('.has-draft, .prompt-popover:not([hidden]), .mic[aria-pressed=true], .task-input:focus')) return;
-      if (!visible || document.hidden || paused || editing || composer.dock.dataset.view === 'chat') return;
-      timer = setTimeout(() => {
-        // Leave the result open after a visitor has made a choice.
-        step = (step + 1) % frames.length;
-        if (step === 2) cheapestFor(guests).checked = true;
-        if (step === last) {
-          if (custom || motion.matches) paused = true;
-          if (composer.dock.dataset.view === 'bar') composer.show('reply');
-        }
-        if (!step) {
-          for (const v of venues) v.checked = false;
-          if (composer.dock.dataset.view === 'reply') composer.show('bar');
-        }
-        render();
-        schedule();
-      }, frames[step][1]);
-    }
-    // Use the same venue, capacity and cost as the visible radio buttons.
-    function steer(text) {
-      const group = text.match(/\b(\d+)\s*(?:guests?|people|attendees?|seats?|persons?)\b/i)
-        || text.match(/\b(?:for|group of)\s+(\d+)\b/i);
-      const rate = /lunch/i.test(text) && text.match(/\$(\d+(?:\.\d{1,2})?)|\b(\d+(?:\.\d{1,2})?)\s*(?:dollars|per person)/i);
-      const requested = venues.find(v => text.toLowerCase().includes(v.nextElementSibling.textContent.split(' ')[0].toLowerCase()));
-      if (!(group || rate || requested || /\b(venues?|cheapest|budget|lunch|invite|invitation|offsite|total|prices?|costs?|draft)\b/i.test(text))) return false;
-      const count = group ? Number(group[1]) : guests;
-      const cheapest = cheapestFor(count);
-      const choice = requested || (group || /cheapest/i.test(text) ? cheapest : selected());
-      if (!count || (rate && Number(rate[1] || rate[2]) > 999)) return false;
-      if (!choice || capacity(choice) < count) {
-        paused = true;
-        response = !cheapest ? 'The largest venue seats 60. Try a smaller group.'
-          : choice.nextElementSibling.textContent + ' seats ' + capacity(choice) + '. Try ' + cheapest.nextElementSibling.textContent + ' for ' + count + ' guests.';
-        prompt = text;
-        composer.show('reply');
-        render();
-        schedule();
-        return true;
-      }
-      prompt = text;
-      guests = count;
-      if (rate) lunchRate = Number(rate[1] || rate[2]);
-      choice.checked = true;
-      editing = false;
-      custom = paused = true;
-      const name = choice.nextElementSibling.textContent;
-      const cost = Number(choice.value);
-      const total = dollars(cost + guests * lunchRate);
-      if (/\b(invite|invitation|draft)\b/i.test(text)) {
-        step = last;
-        response = '';
-      } else if (rate || /\b(budget|total|lunch)\b/i.test(text)) {
-        step = 6;
-        response = name + ' costs ' + dollars(cost) + '. Lunch for ' + guests + ' brings the total to ' + total + '.';
-      } else {
-        step = 2;
-        response = name + ' seats ' + capacity(choice) + ' and costs ' + dollars(cost) + ' for the day.';
-      }
-      composer.show('reply');
-      render();
-      schedule();
-      return true;
-    }
-    function takeControl() {
-      response = '';
-      clearTimeout(timer);
-      editing = true;
-      custom = true;
-      step = 0;
-      selected().checked = true;
-      composer.show('bar');
-      render();
-      selected().focus({preventScroll: true});
-    }
-    function handBack() {
-      editing = false;
-      step = 2;
-      response = '';
-      paused = false;
-      composer.show('bar');
-      render();
-      schedule();
-      toggle.focus({preventScroll: true});
-    }
-    options.addEventListener('click', e => {
-      if (!editing && e.target.matches('input')) takeControl();
-    });
-    get('take').onclick = () => editing ? handBack() : takeControl();
-    guestCount.onfocus = guestCount.onblur = schedule;
-    guestCount.onchange = () => {
-      guests = Number(guestCount.value);
-      cheapestFor(guests).checked = true;
-      prompt = 'Pick the cheapest venue for ' + guests + ' guests and include $' + lunchRate + ' per person for lunch.';
-      custom = paused = true;
-      response = '';
-      step = 2;
-      composer.show('bar');
-      render();
-      schedule();
-    };
-    composer.find('.hand-back').onclick = handBack;
-    tabs.forEach((tab, i) => tab.onclick = () => {
-      paused = true;
-      response = '';
-      step = [2, 6, last][i];
-      selected().checked = true;
-      composer.show(step === last ? 'reply' : 'bar');
-      render();
-      schedule();
-    });
-    toggle.onclick = () => {
-      response = '';
-      if (step === last) {
-        prompt = defaultPrompt;
-        guests = 40;
-        lunchRate = 12;
-        step = 0;
-        custom = false;
-        paused = false;
-        for (const v of venues) v.checked = false;
-      } else paused = !paused;
-      composer.show('bar');
-      render();
-      schedule();
-    };
-    composer.find('.dock-stop').onclick = composer.find('.resume').onclick = () => {
-      toggle.click();
-      composer.find(paused ? '.resume' : '.dock-stop').focus({preventScroll: true});
-    };
-    motion.addEventListener('change', () => { paused = motion.matches; render(); schedule(); });
-    document.addEventListener('visibilitychange', schedule);
-    new IntersectionObserver(entries => {
-      visible = entries[0].isIntersecting && entries[0].intersectionRatio >= .25;
-      schedule();
-    }, {threshold: .25}).observe(demo);
-    new ResizeObserver(point).observe(get('site'));
-    render();
+    preference();
+    control.hidden = false;
+    control.onclick = () => { paused = !paused; sync(); };
+    motion.addEventListener('change', preference);
+    document.addEventListener('visibilitychange', sync);
+    new IntersectionObserver(([entry]) => {
+      onscreen = entry.isIntersecting && entry.intersectionRatio >= .2;
+      sync();
+    }, {threshold: .2}).observe(film);
   })();
 
   // The app shows the centered prompt on new tabs and a floating conversation on pages.
@@ -2157,7 +2150,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       const thread = threads[selected];
       composer.find('details').open = false;
       composer.update({
-        title: chats[index].textContent, prompt: thread.prompt, state: 'done', activity: '',
+        title: chats[index].textContent, prompt: thread.prompt, activity: '',
         steps: thread.steps.map(label => ['i-check', label]), answer: thread.answer
       });
       setView(view);
@@ -2199,8 +2192,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       const count = Number(input.value.match(/\b(\d+)\b/)?.[1] || 40);
       input.hidden = sent;
       reply.hidden = get('transfer-badge').hidden = !sent;
-      get('source-name').textContent = sent ? 'crazyAgent' : 'Chrome';
-      get('transfer-window').querySelector('.chrome use').setAttribute('href', sent ? '#mark' : '#i-globe');
+      popup.querySelector('label').hidden = sent;
       reply.textContent = 'The lodge seats 48 and costs $540 per day. ' + (count <= 48
         ? 'Your group of ' + count + ' fits.' : 'You’re ' + (count - 48) + ' seats short.');
       button.classList.toggle('btn-ghost', sent);
