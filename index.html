@@ -1126,12 +1126,17 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       </div>
       <div class="results">
         <table aria-label="Time and model cost for the same Google Docs task">
-          <thead><tr><th scope="col">Browser agent</th><th scope="col">Time</th><th scope="col">Model cost</th></tr></thead>
+          <thead><tr><th scope="col">Participant</th><th scope="col">Time</th><th scope="col">Model cost</th></tr></thead>
           <tbody>
             <tr>
               <th scope="row">crazyAgent</th>
               <td><div class="metric"><span style="--ratio:37.76%"></span>3m 39s</div></td>
               <td><div class="metric"><span style="--ratio:1.81%"></span>$0.027</div></td>
+            </tr>
+            <tr>
+              <th scope="row">Human baseline <small>(five testers averaged)</small></th>
+              <td><div class="metric"><span style="--ratio:84.83%"></span>8m 12s</div></td>
+              <td aria-label="Not applicable">—</td>
             </tr>
             <tr>
               <th scope="row">GPT-6.2 Sol <small>Codex computer use</small></th>
@@ -1148,7 +1153,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
         <details>
           <summary><svg aria-hidden="true"><use href="#i-chevron"/></svg>About this benchmark</summary>
           <p>Each agent got the same 32-item checklist for a new Google Doc. Tasks included styling headings, merging table cells, wrapping text around an image, suggesting edits and setting sharing permissions.</p>
-          <p>Each row shows elapsed time and model cost (USD) for one run. The pre-v3 crazyAgent run used DeepSeek V4.1 Flash 1017 via OpenRouter.</p>
+          <p>The human baseline is the average time across five testers. Each agent’s time and model cost (USD) come from one run. The pre-v3 crazyAgent run used DeepSeek V4.1 Flash 1017 via OpenRouter.</p>
         </details>
       </div>
     </div>
