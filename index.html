@@ -311,7 +311,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 .saved { display: flex; align-items: center; gap: 5px; margin-top: 12px; font-size: .86rem; font-weight: 590; color: #237450; }
 .pointer-path { position: absolute; inset: 0; container-type: size; }
 .film-pointer { position: absolute; transform: translate(64cqw, 53cqh); }
-.agent-cursor { width: 23px; height: 23px; display: block; filter: drop-shadow(0 2px 2px #001f1b44); transform-origin: 2px 2px; }
+.agent-cursor { width: 22px; height: 22px; display: block; filter: drop-shadow(0 1px 2px #5558); transform-origin: 2px 2px; }
 .click-ring {
   position: absolute; width: 28px; height: 28px; left: -13px; top: -13px;
   border-radius: 50%; border: 2px solid #e8ac00; opacity: 0;
@@ -340,7 +340,6 @@ h1 .rest { display: block; max-width: 5.5em; }
   .film-heading { grid-template-columns: 1fr; gap: 4px; margin: 0 7px 7px; }
   .film-row { font-size: .85rem; gap: 6px; padding-inline: 7px; }
   .film-row small { margin: 0; font-size: .74rem; }
-  .agent-cursor { width: 18px; height: 18px; }
   .film-letter { font-size: .9rem; }
   .rate-check { display: none; }
   .film-bar { width: calc(100% - 24px); gap: 8px; bottom: 13px; padding-left: 13px; }
@@ -986,7 +985,8 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
 
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
-    <symbol id="mark" viewBox="0 0 32 32"><path fill="#ffc300" stroke="#ffc300" stroke-width="2.6" stroke-linejoin="round" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/></symbol>
+    <path id="cursor-shape" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/>
+    <symbol id="mark" viewBox="0 0 32 32"><use href="#cursor-shape" fill="#ffc300" stroke="#ffc300" stroke-width="2.6" stroke-linejoin="round"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></g></symbol>
     <symbol id="i-tabs" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="14" height="14" rx="3"/><path d="M16 4V3.5A2.5 2.5 0 0 0 13.5 1H6A3 3 0 0 0 3 4v10a2.5 2.5 0 0 0 1 2"/></g></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M4.7 16.6 3 21l5.3-1.3A9 9 0 1 0 4.7 16.6Z"/></g></symbol>
@@ -1184,7 +1184,10 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
                 <div class="pointer-path">
                   <div class="film-pointer">
                     <i class="click-ring"></i>
-                    <svg class="agent-cursor" viewBox="0 0 32 32"><path fill="#ffc300" stroke="#151513" stroke-width="1.6" stroke-linejoin="round" d="M2.2 2.2 29.8 15.8 15.2 17.4 12.4 29.8Z"/></svg>
+                    <svg class="agent-cursor" viewBox="0 0 32 32" overflow="visible" stroke-linejoin="round">
+                      <use href="#cursor-shape" fill="#000" stroke="#000" stroke-width="5.8"/>
+                      <use href="#mark"/>
+                    </svg>
                   </div>
                 </div>
               </div>
