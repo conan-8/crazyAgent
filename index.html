@@ -360,7 +360,12 @@ h1 .rest { display: block; max-width: 5.5em; }
 .dock-bar { padding: 8px 10px; min-height: 52px; gap: 4px; }
 .dock .dock-action { padding: 0 9px 0 7px; max-width: 46%; gap: 9px; text-align: left; line-height: 1.25; font-size: .81rem; font-weight: 510; }
 .dock .dock-action svg, .dock .restore svg { height: 20px; width: 20px; }
-.dock-action[aria-expanded=true] span, .dock-bar:has(.task-input:focus) .dock-action span, .dock-bar.has-draft .dock-action span { display: none; }
+.dock-action span:empty, .dock-bar.has-draft .dock-action span { display: none; }
+.dock-action span { min-width: 0; font-size: .89rem; color: #f5f5f5; }
+#workbench[data-progress] .dock-action span::after {
+  content: ""; display: inline-block; width: 15px; height: 5px; margin-left: 2px;
+  background: radial-gradient(circle, var(--accent) 1.4px, transparent 1.7px) 0 0 / 5px 5px;
+}
 .browser .task-input {
   background: none; min-width: 0; flex: 1; font: inherit; color: #f7f7f7; caret-color: var(--accent);
   border: 0; padding: 0; border-radius: 0; outline: none; text-overflow: ellipsis;
@@ -413,11 +418,13 @@ h1 .rest { display: block; max-width: 5.5em; }
 }
 .browser .prompt-popover button:hover, .browser .prompt-popover button:focus-visible { background: #323232; }
 .browser .prompt-popover button.primary { color: var(--accent); font-weight: 600; }
-.dock:has(.prompt-popover:not([hidden])) :is(.reveal, .logo-mic) { display: none; }
+.dock:has(.prompt-popover:not([hidden])) :is(.reply-slide, .logo-mic) { display: none; }
+.reply-slide { overflow: clip; }
 .dock .reveal {
   position: relative; margin-inline: 16px; padding: 15px 4px; border-bottom: 1px solid #303030;
   overflow-wrap: anywhere;
 }
+.dock .reveal:focus-visible { outline-offset: -2px; }
 .dock[data-view=chat] .reveal { max-height: 300px; overflow: hidden auto; }
 .reveal .close { position: absolute; right: 0; top: 8px; color: #bbb; }
 .chat-head { font-weight: 600; margin: 0 34px 16px 0; justify-content: space-between; }
@@ -454,7 +461,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 }
 @container (max-width: 675px) {
   .app-menu { display: none; }
-  .dock-bar:not(:has(.task-input:focus)):not(.has-draft) .dock-action:has(span:not(:empty))[aria-expanded=false] ~ .samples { display: none; }
+  #workbench[data-progress] .dock-bar:not(.has-draft) .samples { display: none; }
 }
 @container (max-width: 535px) {
   .app-name { font-size: 0; padding: 0 4px; gap: 0; }
@@ -465,7 +472,8 @@ h1 .rest { display: block; max-width: 5.5em; }
   .chrome .address { height: 28px; }
   .dock { bottom: 12px; right: 10px; width: calc(100% - 20px); font-size: .82rem; }
   .dock .dock-action { min-width: 30px; padding-inline: 4px; }
-  .dock .dock-action span { display: none; }
+  #workbench[data-progress] .dock-action { max-width: calc(100% - 110px); }
+  #workbench[data-progress] .dock-bar:not(.has-draft) .task-input::placeholder { color: transparent; }
   .dock .dock-bar { gap: 1px; }
   .dock .dock-bar button { min-width: 30px; }
   .dock .dock-bar .task-input { padding-left: 7px; font-size: .875rem; }
@@ -479,8 +487,14 @@ h1 .rest { display: block; max-width: 5.5em; }
   .dock .dock-bar .samples { display: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .dock .reveal, .dock .corner { animation: reveal 220ms cubic-bezier(.2,.8,.2,1); }
+  .dock .corner { animation: reveal 220ms cubic-bezier(.2,.8,.2,1); }
   @keyframes reveal { from { transform: translateY(6px); opacity: .4; } }
+  #workbench[data-progress] .dock-action span::after { animation: thinking 820ms steps(1) infinite; }
+  @keyframes thinking {
+    0% { clip-path: inset(0 10px 0 0); }
+    33% { clip-path: inset(0 5px 0 0); }
+    66% { clip-path: inset(0); }
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .nav a { transition: none; }
@@ -553,6 +567,7 @@ h1 .rest { display: block; max-width: 5.5em; }
   font-size: clamp(1rem, 1.45vw, 1.19rem); line-height: 1.52; color: var(--muted); text-wrap: pretty;
 }
 #wb-tip { text-wrap: balance; max-width: 40em; }
+@media (max-width: 620px) { #wb-tip { min-height: 2lh; } }
 #run-sample {
   background: none; border: 0; padding: 0; cursor: pointer; font: inherit;
   color: var(--accent); font-weight: 520; text-decoration: underline; text-underline-offset: .2em;
@@ -667,7 +682,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 #workbench:not([data-view=home]) .start-page { display: none; }
 #workbench .window-icons { margin-left: auto; }
 #workbench:not([data-view=home]) .window-icons { margin-left: 6px; }
-.wb-body { position: relative; display: flex; min-height: clamp(510px, 46cqw, 580px); }
+.wb-body { position: relative; display: flex; min-height: clamp(548px, 52cqw, 636px); }
 #wb-rail {
   display: flex; flex-direction: column; padding: 9px 8px; width: var(--rail); flex: none;
   border-right: 1px solid #303030; background: #0b0b0b;
@@ -779,6 +794,11 @@ h1 .rest { display: block; max-width: 5.5em; }
   font-size: .84rem; font-variant-numeric: tabular-nums;
 }
 .wb-train-row.hl { border-color: #21664c; background: #edf7f2; font-weight: 600; }
+#workbench[data-progress=thinking] .hl { background: #fff; border-color: #dce1dc; }
+#workbench[data-progress=thinking] .wb-train-row.hl { font-weight: inherit; }
+@media (prefers-reduced-motion: no-preference) {
+  #workbench[data-progress=checking] .hl { transition: background-color 260ms, border-color 260ms; }
+}
 .wb-train-row small { color: #51645c; font-weight: 450; font-size: .76rem; }
 @container (min-width: 760px) {
   .wb-viewport { padding: 32px 6%; }
@@ -1195,18 +1215,20 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
         <button class="restore" type="button" aria-label="Restore composer" title="Restore composer"><svg aria-hidden="true"><use href="#mark"/></svg></button>
         <button class="corner-mic" type="button" aria-label="Dictate from the corner" title="Dictate from the corner"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
       </div>
-      <div class="reveal" role="group" aria-label="Conversation" hidden>
-        <button class="close" type="button" aria-label="Collapse conversation" title="Collapse conversation"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-        <div class="conversation">
-          <div class="chat-head"><strong></strong><span aria-hidden="true"><svg><use href="#i-plan"/></svg><svg><use href="#i-new-chat"/></svg></span></div>
-          <p class="msg"></p>
-          <details>
-            <summary>Activity</summary>
-            <div class="progress-rows"></div>
-          </details>
-          <p class="answer"></p>
+      <div class="reply-slide">
+        <div class="reveal" role="group" aria-label="Conversation" hidden>
+          <button class="close" type="button" aria-label="Collapse conversation" title="Collapse conversation"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          <div class="conversation">
+            <div class="chat-head"><strong></strong><span aria-hidden="true"><svg><use href="#i-plan"/></svg><svg><use href="#i-new-chat"/></svg></span></div>
+            <p class="msg"></p>
+            <details>
+              <summary>Activity</summary>
+              <div class="progress-rows"></div>
+            </details>
+            <p class="answer"></p>
+          </div>
+          <button type="button" class="brief" title="Show conversation and activity"></button>
         </div>
-        <button type="button" class="brief" title="Show conversation and activity"></button>
       </div>
       <form class="dock-bar">
         <button class="dock-action" type="button" aria-label="Show conversation and activity" title="Show conversation and activity" aria-expanded="false"><svg aria-hidden="true"><use href="#mark"/></svg><span></span></button>
@@ -1276,6 +1298,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       </div>
 
       <div class="browser" id="workbench" data-view="home" data-rail="true" role="group" aria-label="Interactive crazyAgent desktop workspace">
+        <span id="wb-status" class="sr-only" role="status"></span>
         <div class="window-bar">
           <button class="chrome-btn" id="wb-toggle-rail" type="button" aria-expanded="true" aria-controls="wb-rail" title="Toggle chat history (Ctrl+B)" aria-label="Toggle chat history"><svg aria-hidden="true"><use href="#i-sidebar-close"/></svg></button>
           <span class="app-name" aria-hidden="true"><svg><use href="#mark"/></svg>crazyAgent</span>
@@ -1813,6 +1836,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const find = selector => dock.querySelector(selector);
     const logo = find('.dock-action');
     const chat = browser.querySelector('.toggle-chat');
+    const slide = find('.reply-slide');
     const reveal = find('.reveal');
     reveal.id = browser.id + '-conversation';
     chat.setAttribute('aria-controls', reveal.id);
@@ -1823,8 +1847,12 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       find('.dock-send').disabled = !bar.classList.contains('has-draft');
     });
     find('.logo-mic').onclick = editor.voice;
+    // Grow just the answer area, keeping the input and bottom edge stationary.
+    let lift;
     function show(view) {
       if (view === 'minimized' || view === 'home') editor.reset();
+      const from = slide.getBoundingClientRect().height;
+      lift?.cancel();
       const expanded = view === 'chat';
       dock.dataset.view = view;
       reveal.tabIndex = expanded ? 0 : -1;
@@ -1832,6 +1860,15 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       reveal.scrollTop = 0;
       find('.conversation').hidden = !expanded;
       find('.brief').hidden = expanded;
+      if (!reveal.hidden && !motion.matches) {
+        const to = slide.getBoundingClientRect().height;
+        if (to > from) {
+          lift = slide.animate([
+            { height: from + 'px', opacity: from ? 1 : 0 },
+            { height: to + 'px', opacity: 1 }
+          ], { duration: 380, easing: 'cubic-bezier(.2,.8,.2,1)' });
+        }
+      }
       logo.title = expanded ? 'Collapse conversation' : 'Show conversation and activity';
       labelActivity();
       for (const button of [chat, logo]) button.setAttribute('aria-expanded', String(expanded));
@@ -1872,6 +1909,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       find('.msg').textContent = prompt;
       find('.dock-action span').textContent = activity;
       labelActivity();
+      find('details').hidden = !steps.length;
       find('summary').textContent = steps.length + (steps.length === 1 ? ' action' : ' actions');
       find('.progress-rows').replaceChildren(...steps.map(([symbol, label]) => {
         const row = document.createElement('div');
@@ -2046,18 +2084,21 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const threads = [
       {
         url: 'northstar.example/plans',
+        activity: 'Comparing plans',
         prompt: homeForm.querySelector('input').placeholder,
         steps: ['Compared the three plans', 'Checked the seat limit and SSO', 'Calculated the annual total'],
         answer: 'Team includes SSO at $29 per seat each month. For 40 people, that comes to $13,920 a year.'
       },
       {
         url: 'docs.example/weekly-status',
+        activity: 'Reading the update',
         prompt: 'What’s blocking this week’s launch?',
         steps: ['Opened the weekly update', 'Checked the two unfinished milestones'],
         answer: '18 of 20 milestones are ready. The tray icon and billing webhook retries are still blocking the launch.'
       },
       {
         url: 'rail.example/friday-direct',
+        activity: 'Checking seats',
         prompt: 'Find a direct Friday train after 5 pm with window seats. Don’t book yet.',
         steps: ['Filtered Friday departures', 'Checked the seat maps'],
         answer: 'The 6:15 pm train has window seats in car 4 and costs $34. No tickets have been booked.'
@@ -2067,12 +2108,16 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const tasks = threads.map(thread => thread.prompt);
     const tip = get('wb-tip');
     const homeTip = Array.from(tip.childNodes);
-    get('run-sample').onclick = () => {
-      ask(tasks[2], true);
-      wb.scrollIntoView({ block: 'nearest' });
-    };
+    get('run-sample').onclick = () => ask(tasks[2], true);
     const homeEditor = bindPrompt(homeForm, tasks, text => ask(text, true));
     const composer = makeComposer(wb, setView, tasks, text => ask(text, false));
+    const status = get('wb-status');
+    let progressTimer;
+    function clearProgress() {
+      clearTimeout(progressTimer);
+      delete wb.dataset.progress;
+      status.textContent = '';
+    }
     function showHistory(open) {
       if (open && wb.dataset.view !== 'home') composer.editor.reset();
       wb.dataset.rail = String(open);
@@ -2082,12 +2127,17 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     }
     function setView(view) {
       const home = view === 'home';
+      if (home && wb.dataset.progress) {
+        clearProgress();
+        displayThread();
+      }
       if (!home) homeEditor.reset();
       wb.dataset.view = view;
       showHistory(home && wb.clientWidth > 730);
       composer.dock.hidden = home;
       if (composer.dock.dataset.view !== view) composer.show(view);
-      modes.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.wbMode === view)));
+      const mode = view === 'reply' ? 'bar' : view;
+      modes.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.wbMode === mode)));
       chats.forEach((button, i) => button.setAttribute('aria-current', String(!home && selected === i)));
       pages.forEach((page, i) => page.hidden = home || selected !== i);
       wb.querySelector('.url').textContent = home ? 'Search Google or enter a web address' : threads[selected].url;
@@ -2095,6 +2145,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       if (home) tip.replaceChildren(...homeTip);
       else tip.textContent = {
         bar: 'Type a follow-up in the bar, or click the yellow cursor to read the chat.',
+        reply: 'Select the reply to see the steps, or type a follow-up.',
         chat: 'Open the action list to see what crazyAgent checked on the page.',
         minimized: 'Hover over the yellow cursor for the mic, or click it to type.'
       }[view];
@@ -2156,19 +2207,43 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
         steps = ['Read the Friday timetable', 'Checked departures and available seats'];
       }
       threads[index] = { ...thread, prompt: text, answer, steps };
-      openThread(index, 'chat');
+      runDemo(index);
       composer.editor.input.focus({ preventScroll: true });
+      if (fromHome) composer.dock.scrollIntoView({ block: 'nearest' });
       return true;
     }
-    function openThread(index, view) {
+
+    // Only new requests have a simulated delay. History and view changes stay immediate.
+    function runDemo(index) {
+      openThread(index, 'bar', 'thinking');
+      const thread = threads[index];
+      progressTimer = setTimeout(() => {
+        wb.dataset.progress = 'checking';
+        displayThread(thread.activity);
+        progressTimer = setTimeout(() => {
+          clearProgress();
+          displayThread();
+          status.textContent = thread.answer;
+          if (wb.dataset.view === 'bar' && wb.dataset.rail === 'false') setView('reply');
+        }, 1000);
+      }, 750);
+    }
+    function displayThread(activity = '') {
+      const thread = threads[selected];
+      if (activity) status.textContent = activity + '…';
+      composer.update({
+        title: chats[selected].textContent, prompt: thread.prompt, activity,
+        steps: activity ? [] : thread.steps.map(label => ['i-check', label]),
+        answer: activity ? '' : thread.answer
+      });
+    }
+    function openThread(index, view, progress) {
+      clearProgress();
       if (index !== selected) composer.editor.reset();
       selected = index;
-      const thread = threads[selected];
+      if (progress) wb.dataset.progress = progress;
       composer.find('details').open = false;
-      composer.update({
-        title: chats[index].textContent, prompt: thread.prompt, activity: '',
-        steps: thread.steps.map(label => ['i-check', label]), answer: thread.answer
-      });
+      displayThread(progress ? 'Thinking' : '');
       setView(view);
     }
     modes.forEach(button => button.onclick = () => setView(button.dataset.wbMode));
