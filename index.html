@@ -259,7 +259,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 #film-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #demo .app-tab svg:last-child { color: #aaa; margin-left: 5px; }
 .film-stage {
-  position: relative; height: clamp(428px, 64cqw, 445px); overflow: clip;
+  position: relative; height: clamp(436px, 64cqw, 445px); overflow: clip;
   color-scheme: light; background: #fafafa;
 }
 .scene { position: absolute; inset: 0; font-size: .875rem; }
@@ -276,11 +276,19 @@ h1 .rest { display: block; max-width: 5.5em; }
 .film-bar {
   position: absolute; z-index: 3; bottom: 16px; left: 50%; transform: translateX(-50%);
   display: flex; align-items: center; width: min(87%, 540px); min-height: 52px; gap: 12px;
-  padding: 6px 8px 6px 19px; border-radius: 28px; background: #161616;
+  padding: 10px 10px 10px 19px; border-radius: 24px; background: #161616;
   box-shadow: 0 6px 16px #0004, inset 0 0 0 1px #ffffff30;
 }
-#demo .film-bar > svg { width: 20px; height: 20px; }
-.film-status { flex: 1; min-width: 0; font-size: .94rem; font-weight: 480; line-height: 1.25; }
+.film-dialog { flex: 1; min-width: 0; display: grid; gap: 3px; line-height: 1.25; }
+.film-request, .film-reply { display: grid; grid-template-columns: 25px 1fr; align-items: center; gap: 10px; }
+.film-request { align-items: baseline; color: white; font-size: .94rem; font-weight: 520; }
+.film-request b { font-size: .8rem; font-weight: 620; color: var(--accent); }
+/* Reserve the wrapped lines before typing so the first line stays put on phones. */
+.film-request span, .film-request::after { grid-area: 1 / 2; }
+.film-request::after { content: attr(data-prompt); visibility: hidden; }
+.film-request .typing::after { position: absolute; background: var(--accent); }
+.film-reply { color: #c4c4c4; font-size: .87rem; }
+#demo .film-reply svg { width: 17px; height: 17px; justify-self: center; }
 #run-toggle {
   width: 40px; height: 40px; border-radius: 50%; flex: none;
   display: grid; place-items: center; color: #eee; background: #303030;
@@ -415,8 +423,10 @@ h1 .rest { display: block; max-width: 5.5em; }
   .event-heading b { font-size: 1.09rem; }
   .event-heading span { display: none; }
   .session-choice div { margin-top: 4px; }
-  .film-bar { width: calc(100% - 24px); gap: 8px; bottom: 13px; padding-left: 13px; }
-  .film-status { font-size: .82rem; }
+  .film-bar { width: calc(100% - 24px); gap: 8px; bottom: 13px; padding: 8px 8px 8px 13px; }
+  .film-request, .film-reply { grid-template-columns: 22px 1fr; gap: 7px; }
+  .film-request { font-size: .82rem; }
+  .film-request b, .film-reply { font-size: .77rem; }
   .scene-picker { gap: 5px; }
   .scene-picker button { font-size: .8rem; gap: 5px; }
   .issues { font-size: .79rem; }
@@ -439,10 +449,12 @@ h1 .rest { display: block; max-width: 5.5em; }
   .event-editor { width: 84%; left: 8%; font-size: .81rem; padding: 16px; }
 }
 @container (max-width: 365px) {
+  .film-stage { height: 434px; }
+  .film-bar { min-height: 72px; border-radius: 22px; }
   .festival strong { font-size: clamp(1.72rem, 9.5cqw, 2rem); }
   .repo-tabs span:nth-last-child(2) { display: none; }
   .issue-list small { font-size: .7rem; }
-  .scene-picker button { flex-direction: column; }
+  .scene-picker button { flex-direction: column; font-size: clamp(.75rem, 4.1cqw, .8rem); }
 }
 
 .dock {
@@ -1270,8 +1282,10 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
             </div>
           </div>
           <div class="film-bar">
-            <svg aria-hidden="true"><use href="#mark"/></svg>
-            <div class="film-status" aria-hidden="true">Filling in the registration form</div>
+            <div class="film-dialog" aria-hidden="true">
+              <div class="film-request"><b>You</b><span>Fill out the 2 pm workshop form.</span></div>
+              <div class="film-reply"><svg><use href="#mark"/></svg><span class="film-status">Filling in your details…</span></div>
+            </div>
             <button type="button" id="run-toggle" aria-label="Pause animation" hidden><svg aria-hidden="true"><use href="#pause-icon"/></svg></button>
           </div>
         </div>
@@ -1982,8 +1996,13 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const pointer = film.querySelector('.film-pointer');
     const arrow = film.querySelector('.agent-cursor');
     const ring = film.querySelector('.click-ring');
-    const caption = film.querySelector('.film-status');
-    const duration = 7800;
+    const request = film.querySelector('.film-request');
+    const prompt = request.querySelector('span');
+    const reply = film.querySelector('.film-reply');
+    const caption = reply.querySelector('.film-status');
+    const duration = 6200;
+    const sendAt = 760;
+    const actionSpeed = 1.6;
     const clamp = n => Math.min(1, Math.max(0, n));
     const ease = n => n * n * (3 - 2 * n);
     const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -1996,6 +2015,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
 
     const stories = [
       {
+        prompt: 'Fill out the 2 pm workshop form.',
         description: 'The agent fills in the workshop form and selects the afternoon session.',
         moves: [[650, 'signup-name'], [2650, 'signup-email'], [5100, 'afternoon', .09]],
         draw(t) {
@@ -2005,20 +2025,22 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
           name.classList.toggle('active', t >= 650 && t < 2650);
           email.classList.toggle('active', t >= 2650 && t < 5100);
           get('afternoon').classList.toggle('chosen', t >= 5100);
-          return t < 4450 ? 'Filling in the registration form' : t < 5540 ? 'Choosing the 2 pm workshop' : 'Form filled. Ready for your review.';
+          return t < 4450 ? 'Filling in your details…' : t < 5540 ? 'Selecting 2 pm…' : 'Form ready for review.';
         }
       },
       {
+        prompt: 'Show me all open bugs.',
         description: 'The agent filters a GitHub issue list to find two open bugs.',
         moves: [[800, 'issue-search', .8]],
         draw(t) {
           type(get('issue-filter'), ' label:bug', t, 1070, 2670, 'is:issue is:open');
           scenes[1].classList.toggle('filtered', t >= 3070);
           setText(get('open-count'), t >= 3070 ? '2 Open' : '4 Open');
-          return t < 3100 ? 'Searching for open bugs' : t < 4900 ? 'Checking the matching issues' : 'Found 2 open bugs in this project.';
+          return t < 3100 ? 'Filtering issues…' : t < 4900 ? 'Checking the matches…' : 'Found 2 open bugs.';
         }
       },
       {
+        prompt: 'Add a team sync on Wed at 10 am.',
         description: 'The agent adds a team meeting on Wednesday at 10 am.',
         moves: [[940, 'cal-slot'], [4050, 'save-event']],
         draw(t) {
@@ -2029,7 +2051,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
           type(get('event-title'), 'Team sync', t, 1580, 2850);
           scenes[2].classList.toggle('picking', t >= 940 && t < 4140);
           scenes[2].classList.toggle('booked', t >= 4140);
-          return t < 1150 ? 'Finding Wednesday at 10 am' : t < 4450 ? 'Adding the meeting to the calendar' : 'Team sync saved for Wed at 10 am.';
+          return t < 1150 ? 'Checking your calendar…' : t < 4450 ? 'Adding the meeting…' : 'Team sync added for 10 am.';
         }
       }
     ];
@@ -2043,7 +2065,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     // Measure once per scene or resize. Targets stay aligned when the form stacks on phones.
     function measure() {
       const box = stage.getBoundingClientRect();
-      path = [{ time: 0, x: box.width * .84, y: box.height - 98 }];
+      path = [{ time: 0, x: box.width * .84, y: box.height - 116 }];
       for (const [time, id, anchor = .68] of stories[current].moves) {
         const r = get(id).getBoundingClientRect();
         path.push({ time, x: r.left - box.left + r.width * anchor, y: r.top - box.top + r.height * .6 });
@@ -2070,9 +2092,21 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       ring.style.transform = 'scale(' + (.15 + pulse * 1.25) + ')';
       ring.style.opacity = 1 - pulse;
     }
+    // Finish typing the request, then lift it to make room for the agent's reply.
+    // Use the playback clock for both lines so pause and reduced motion stay in sync.
+    function actionTime() {
+      return Math.max(0, elapsed - sendAt) * actionSpeed;
+    }
     function render() {
-      setText(caption, stories[current].draw(elapsed));
-      move(elapsed);
+      const story = stories[current];
+      const sent = ease(clamp((elapsed - sendAt) / 200));
+      // Start mid-sentence so the request is visible on the very first frame.
+      type(prompt, story.prompt, elapsed, -700, 540);
+      request.style.transform = 'translateY(' + (1 - sent) * 10 + 'px)';
+      reply.style.opacity = clamp(2 * sent - 1);
+      const t = actionTime();
+      setText(caption, story.draw(t));
+      move(t);
       choices[current].style.setProperty('--progress', elapsed / duration);
     }
     function select(index) {
@@ -2086,10 +2120,11 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       const scene = scenes[index];
       setText(get('film-title'), scene.dataset.title);
       setText(get('film-url'), scene.dataset.url);
-      setText(get('film-description'), stories[index].description);
+      request.dataset.prompt = stories[index].prompt;
+      setText(get('film-description'), 'You ask “' + stories[index].prompt + '” ' + stories[index].description);
       film.querySelector('.app-tab use').setAttribute('href', '#' + scene.dataset.icon);
       // Reset the destination layout before measuring it, including when replaying a scene.
-      stories[index].draw(elapsed);
+      stories[index].draw(actionTime());
       measure();
       render();
     }
@@ -2132,8 +2167,9 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
       visible = entry.isIntersecting && entry.intersectionRatio >= .2;
       sync();
     }, { threshold: .2 }).observe(film);
-    new ResizeObserver(() => { measure(); move(elapsed); }).observe(stage);
-    document.fonts.ready.then(() => { measure(); move(elapsed); });
+    function realign() { measure(); move(actionTime()); }
+    new ResizeObserver(realign).observe(stage);
+    document.fonts.ready.then(realign);
   })();
 
   // The app shows the centered prompt on new tabs and a floating conversation on pages.
