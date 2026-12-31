@@ -285,6 +285,7 @@ h1 .rest { display: block; max-width: 5.5em; }
 .film-request b { font-size: .8rem; font-weight: 620; color: var(--accent); }
 /* Reserve the wrapped lines before typing so the first line stays put on phones. */
 .film-request span, .film-request::after { grid-area: 1 / 2; }
+.film-request span:empty { align-self: start; }
 .film-request::after { content: attr(data-prompt); visibility: hidden; }
 .film-request .typing::after { position: absolute; background: var(--accent); }
 .film-reply { color: #c4c4c4; font-size: .87rem; }
@@ -2000,9 +2001,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const prompt = request.querySelector('span');
     const reply = film.querySelector('.film-reply');
     const caption = reply.querySelector('.film-status');
-    // Only accelerate the agent's actions. Keep the prompt timing and at least two seconds to read the result.
-    const duration = 4500;
-    const sendAt = 760;
+    const promptCharMs = 100;
     const actionSpeed = 3.2;
     const clamp = n => Math.min(1, Math.max(0, n));
     const ease = n => n * n * (3 - 2 * n);
@@ -2058,6 +2057,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     ];
     let current = 0;
     let elapsed = 0;
+    let promptEnd, sendAt, duration;
     let paused = motion.matches;
     let visible = false;
     let frame, previousTime;
@@ -2101,8 +2101,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     function render() {
       const story = stories[current];
       const sent = ease(clamp((elapsed - sendAt) / 200));
-      // Start mid-sentence so the request is visible on the very first frame.
-      type(prompt, story.prompt, elapsed, -700, 540);
+      type(prompt, story.prompt, elapsed, 0, promptEnd);
       request.style.transform = 'translateY(' + (1 - sent) * 10 + 'px)';
       reply.style.opacity = clamp(2 * sent - 1);
       const t = actionTime();
@@ -2112,6 +2111,10 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     }
     function select(index) {
       current = index;
+      // Longer requests get more typing time without changing the action or result timing.
+      promptEnd = stories[index].prompt.length * promptCharMs;
+      sendAt = promptEnd + 220;
+      duration = sendAt + 3740;
       elapsed = paused ? duration : 0;
       scenes.forEach((scene, i) => {
         scene.hidden = i !== index;
