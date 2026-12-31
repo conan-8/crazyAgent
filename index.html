@@ -2000,9 +2000,10 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
     const prompt = request.querySelector('span');
     const reply = film.querySelector('.film-reply');
     const caption = reply.querySelector('.film-status');
-    const duration = 6200;
+    // Only accelerate the agent's actions. Keep the prompt timing and at least two seconds to read the result.
+    const duration = 4500;
     const sendAt = 760;
-    const actionSpeed = 1.6;
+    const actionSpeed = 3.2;
     const clamp = n => Math.min(1, Math.max(0, n));
     const ease = n => n * n * (3 - 2 * n);
     const setText = (node, value) => { if (node.textContent !== value) node.textContent = value; };
@@ -2025,7 +2026,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
           name.classList.toggle('active', t >= 650 && t < 2650);
           email.classList.toggle('active', t >= 2650 && t < 5100);
           get('afternoon').classList.toggle('chosen', t >= 5100);
-          return t < 4450 ? 'Filling in your details…' : t < 5540 ? 'Selecting 2 pm…' : 'Form ready for review.';
+          return t < 5540 ? 'Filling in your details…' : 'Form ready for review.';
         }
       },
       {
@@ -2036,7 +2037,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
           type(get('issue-filter'), ' label:bug', t, 1070, 2670, 'is:issue is:open');
           scenes[1].classList.toggle('filtered', t >= 3070);
           setText(get('open-count'), t >= 3070 ? '2 Open' : '4 Open');
-          return t < 3100 ? 'Filtering issues…' : t < 4900 ? 'Checking the matches…' : 'Found 2 open bugs.';
+          return t < 4900 ? 'Filtering issues…' : 'Found 2 open bugs.';
         }
       },
       {
@@ -2051,7 +2052,7 @@ footer nav a:hover { color: var(--ink); text-decoration: underline; }
           type(get('event-title'), 'Team sync', t, 1580, 2850);
           scenes[2].classList.toggle('picking', t >= 940 && t < 4140);
           scenes[2].classList.toggle('booked', t >= 4140);
-          return t < 1150 ? 'Checking your calendar…' : t < 4450 ? 'Adding the meeting…' : 'Team sync added for 10 am.';
+          return t < 4450 ? 'Adding the meeting…' : 'Team sync added for 10 am.';
         }
       }
     ];
